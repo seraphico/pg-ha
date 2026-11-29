@@ -20,11 +20,14 @@ The response comes from `CascadeManager::build_cascade_topology`. Roles are lowe
     {"name": "node1", "role": "primary", "upstream": null},
     {"name": "node2", "role": "replica", "upstream": "node1"},
     {"name": "node3", "role": "replica", "upstream": "node1"}
-  ]
+  ],
+  "sync": null,
+  "election": {"stalled": false, "leaderless_stuck": false},
+  "recovery": null
 }
 ```
 
-`/cluster` also has a `sync` field. Every request reads DCS `/sync` again:
+`/cluster` also has three more fields: `sync` (every request reads DCS `/sync` again), `election` (see "Replica check") and `recovery` (an unexpired quorum recovery grant, see `pg-ha-ctl recover`; `null` when there is none). When the DCS read fails, `members` is an empty array, `sync` is `null` and there is no `recovery` field. An example of `sync`:
 ```json
 "sync": {"kind": "quorum", "voters": ["node2", "node3"], "quorum": 2, "n": 1, "settled": false}
 ```
@@ -32,7 +35,7 @@ The response comes from `CascadeManager::build_cascade_topology`. Roles are lowe
 - `voters`: the names in `/sync` (in quorum mode the voter set V, without the leader).
 - `quorum`: `q`, the `/sync.quorum` value. `null` for `priority` (the field is a leftover there and has no effect).
 - `n`: the `ANY n` PostgreSQL enforces, as the leader's quorum executor read it from `SHOW synchronous_standby_names` in its last cycle. **Only the leader's `/cluster` has it.** It is `null` on other nodes, for `priority`, and before the leader has read SHOW.
-- `settled`: `q == |voters| - n` and `n >= 1` (voters exist but `n` is still 0 means PostgreSQL has not switched to `ANY` yet, which is also not settled). `false` with `n` still 0 only means PostgreSQL has not switched to `ANY` yet (right after enabling quorum); `/sync` already holds the low `q` and a candidate can win the vote. `false` with `n >= 1` means `q` has not been relaxed yet, and no candidate can win the vote (see the known limitation under "Synchronous replication"). `null` when `n` is unknown. Because only the leader reads `n`, `settled` is `null` on every other node and on a cluster without a leader; compare `quorum` with the number of `voters` there.
+- `settled`: `q == |voters| - n` and `n >= 1` (voters exist but `n` is still 0 means PostgreSQL has not switched to `ANY` yet, which is also not settled). `false` with `n` still 0 means PostgreSQL has not switched to `ANY` yet (right after enabling quorum); `/sync` already holds the low `q` and a candidate can win the vote. `false` with `n >= 1` means `q` has not been relaxed yet, and no candidate can win the vote (see the known limitation under "Synchronous replication"). `null` when `n` is unknown. Because only the leader reads `n`, `settled` is `null` on every other node and on a cluster without a leader; compare `quorum` with the number of `voters` there.
 A script that has to wait for quorum to settle polls the leader's `/cluster` until `sync.settled` is `true`.
 A node's own runtime state, timeline, WAL, lag, pause, and pending-restart flags are on **this node's** `/patroni`, not in `/cluster`:
 
@@ -51,7 +54,18 @@ curl -s http://localhost:8008/patroni | jq .
   "replication_lag": 0,
   "paused": false,
   "pending_restart": false,
-  "tags": {}
+  "pg_in_recovery": false,
+  "tags": {
+    "clonefrom": false,
+    "failover_priority": 1,
+    "noclone": false,
+    "nofailover": false,
+    "noloadbalance": false,
+    "nostream": false,
+    "nosync": false,
+    "replicatefrom": null,
+    "sync_priority": 0
+  }
 }
 ```
 
@@ -59,7 +73,7 @@ curl -s http://localhost:8008/patroni | jq .
 
 Every `role` / `state` value the API returns is lowercase (snake_case for several words, e.g. `standby_leader`). `/patroni`, `/cluster`, the 503 bodies of the health endpoints and the `/metrics` labels all use the same strings. Older versions returned the capitalised forms (`Primary`, `Replica`, `Running`) on `/patroni`; this is a breaking change, so external scripts that match the old forms must switch to lowercase.
 
-Health checks (`/primary`, `/replica`, `/health`, `/liveness`, `/sync`, `/async`, `/cluster`, `/patroni`, `/metrics`, `/history`) and `/wal` (the live WAL position peers read during a quorum vote, see "Quorum synchronous replication") do not require authentication. `/switchover`, `/failover`, `/restart`, `/reinitialize`, `/config`, and `POST /vote` (the quorum vote request, which peers send with this node's REST credentials) require HTTP Basic Auth when `restapi.username` is set in the YAML. The Docker entrypoint defaults to username `admin` and password `secret`.
+Health checks (`/primary`, `/replica`, `/health`, `/liveness`, `/standby-leader`, `/sync`, `/async`, `/cluster`, `/patroni`, `/metrics`, `/history`) and `/wal` (the live WAL position peers read during a quorum vote, see "Quorum synchronous replication") do not require authentication. `/switchover` (including `DELETE`), `/failover`, `/restart`, `/reinitialize`, `/config`, `/recovery` (`GET` / `POST` / `DELETE`, used by `pg-ha-ctl recover`), and `POST /vote` (the quorum vote request, which peers send with this node's REST credentials) require HTTP Basic Auth when `restapi.username` and `restapi.password` are set in the YAML (and a client certificate when REST mTLS is on). `/` and `/read-write` are aliases of `/primary`. The Docker entrypoint defaults to username `admin` and password `secret`.
 
 > **TLS / HTTPS**: The examples below use `http://`, which is the REST API's default cleartext form. After `restapi.tls` (`cert` + `key`) is configured, the REST API switches to HTTPS. In every example, replace `http://` with `https://` and supply the trust root with `--cacert <ca.crt>`. When mTLS is on (`require_client_cert: true`), also pass `--cert <client.crt> --key <client.key>`. Proxy probes of `/primary` and `/replica` use the same material: on HTTPS they trust `ca_cert`, and on mTLS they present this node's own server certificate. **Basic Auth credentials are protected in transit only after TLS is enabled** — on cleartext HTTP, credentials and management commands are both sent in the clear. In production, enable TLS for the REST API (see "REST API TLS / mTLS" in the deployment guide).
 
@@ -79,7 +93,7 @@ curl -s http://localhost:8008/primary | jq .
 ```bash
 # 200 means this node is a healthy replica
 curl -s -o /dev/null -w "%{http_code}" http://localhost:8008/replica
-# 200 → healthy replica, 503 → not a replica, or unhealthy
+# 200 → healthy replica, 503 → not a replica, unhealthy, or tagged noloadbalance ("reason": "noloadbalance")
 
 # Lag-threshold check (unit: bytes)
 curl -s http://localhost:8008/replica?lag=1048576 | jq .
@@ -93,7 +107,7 @@ curl -s http://localhost:8008/replica?lag=1048576 | jq .
 - this node, as a candidate, had two consecutive votes refused (`InsufficientVotes`, `HigherTimeline`, `BehindPeer`; refusals that waiting fixes, such as a writable primary answering, do not count);
 - the DCS could not be read for a whole `ttl` (one failed read does not count).
 
-A new leader clears it on the next cycle (at most `loop_wait`) and `/replica` is 200 again. `/primary`, `/health`, `/sync` and `/async` are not affected. The `election` object of `GET /cluster` gives this node's view: `stalled` (its last two votes were both refused) and `leaderless_stuck` (any of the three cases). While stuck it also carries a `hint` that points to the "Quorum synchronous replication" section of this guide.
+A new leader clears it on the next cycle (at most `loop_wait`) and `/replica` is 200 again. `/primary`, `/health`, `/sync` and `/async` are not affected. The `election` object of `GET /cluster` gives this node's view: `stalled` (its last two votes were both refused) and `leaderless_stuck` (any of the three cases). While stuck it also carries a `hint` whose value is `pg-ha-ctl recover`; the procedure is in "Scenario 4b" of this guide (`recover` without flags only reads).
 
 ### Synchronous / asynchronous standby checks
 
@@ -133,7 +147,7 @@ curl -s http://localhost:8008/metrics
 Output (when the values of `pg_ha_replication_lag_bytes` and `pg_ha_timeline` are unknown, the corresponding sample lines are omitted and only the HELP/TYPE lines are kept: there is no timeline when PostgreSQL is not running, and there is no lag when a replica has no leader record or a position is missing):
 
 ```
-# HELP pg_ha_node_role Current role of this node
+# HELP pg_ha_node_role Current role of this node (1 = active for the labeled role)
 # TYPE pg_ha_node_role gauge
 pg_ha_node_role{role="primary"} 1
 # HELP pg_ha_pg_state Current PostgreSQL state (1 = active for the labeled state)
@@ -597,7 +611,7 @@ The candidate does not ask a voter for a plain read. On `POST /vote` the voter, 
 `GET /wal` returns this node's live WAL position, read from PostgreSQL at request time (not the copy published in the member record):
 
 ```json
-{"name": "node2", "scope": "prod-cluster", "timeline": 3, "wal_position": 83886080, "pg_in_recovery": true, "pg_ha_version": "0.1.25",
+{"name": "node2", "scope": "prod-cluster", "timeline": 3, "wal_position": 83886080, "pg_in_recovery": true, "pg_ha_version": "0.1.26",
  "timeline_history": [{"timeline": 1, "switchpoint": 67108960}, {"timeline": 2, "switchpoint": 75497568}]}
 ```
 - `timeline_history` is this node's own `pg_wal/<timeline>.history` for the timeline it reports: each ancestor timeline and the LSN where it ended. It is absent on timeline 1 and when the file is missing or unreadable. `pg-ha-ctl recover` uses the candidate's entry, so the explain counts older-timeline voters with the same prefix rule as the candidate's own vote, whichever node serves the explain.
@@ -616,7 +630,7 @@ Raising `q` or adding a voter is done immediately and first. Lowering `q` is gat
 - `q` is lowered to `q'` only when the voters that have not flushed up to the mark number at most `q'`. The test is strict: `flush_lsn >= mark`, with no `maximum_lag_on_syncnode` slack. A voter with no row in `pg_stat_replication` has not caught up.
 - A mark taken in the current cycle never allows a relaxation, so there is one more observation cycle after every PostgreSQL change. `q` is also not lowered while the value in force cannot be read as `(S, n)` (an unparseable value, one containing `*`, or one that blocks every commit); the executor replaces such a value with its own.
 
-What an operator sees: after enabling quorum or after a membership change, `GET /cluster` on the leader shows `sync.settled: false` for some seconds (15 to 25 s in the container tests) and then `true`. While `q > |V| − n` no candidate can win the vote.
+What an operator sees: after enabling quorum or after a membership change, `GET /cluster` on the leader shows `sync.settled: false` until it turns `true` (about three HA cycles: 14 s after the PATCH on the dev cluster, where `loop_wait` is 5 s). While `q > |V| − n` no candidate can win the vote.
 
 #### Enabling and disabling
 
@@ -658,7 +672,7 @@ A larger count raises commit latency (the n-th fastest voter) and the number of 
 In quorum mode the leader logs these WARN lines when the condition appears and again every 30 executor cycles while it stays:
 
 - `synchronous_node_count is 1 with <k> eligible voters; a failover then needs almost every voter online (raise synchronous_node_count)`: `n = 1` with 3 or more eligible voters.
-- `synchronous_mode quorum without a watchdog (watchdog.mode is off): a hung primary is not fenced (zombie-primary risk)`: `watchdog.mode` is `off` (the default). Quorum does not require a watchdog and does not refuse to run without one (D12). The WARN stays: a hung primary does not fence itself, and the voters' fence only blocks its commits while PostgreSQL keeps running; see the zombie section below.
+- `synchronous_mode quorum without a watchdog (watchdog.mode is off): a hung primary is not fenced (zombie-primary risk)`: `watchdog.mode` is `off` (the default; the other values are `automatic` and `required`). Quorum does not require a watchdog and does not refuse to run without one (D12). The WARN stays: a hung primary does not fence itself, and the voters' fence only blocks its commits while PostgreSQL keeps running; see the zombie section below.
 - `every eligible voter is tagged nofailover; they vote but none of them can be elected`.
 
 #### What the guarantee covers
@@ -672,7 +686,7 @@ In quorum mode the leader logs these WARN lines when the condition appears and a
 
 An old primary that is cut off from the voters, or hung while the others elect a new primary, is a zombie until it is fenced.
 
-- **Fencing.** While its HA loop runs, a primary that cannot renew the lock fences itself (immediate stop) before the lease ends, which is earlier than the lock expiry other nodes wait for. A hung process (SIGSTOP, a frozen VM, a blocked loop) cannot do that, and PostgreSQL keeps running and stays writable. Only the watchdog resets the host in that case. The default is still `watchdog.mode: off`; it is advised for quorum clusters but not required (D12).
+- **Fencing.** While its HA loop runs, a primary that cannot renew the lock fences itself (immediate stop) before the lease ends, which is earlier than the lock expiry other nodes wait for. A hung process (SIGSTOP, a frozen VM, a blocked loop) cannot do that, and PostgreSQL keeps running and stays writable. Only the watchdog resets the host in that case. The default is still `watchdog.mode: off`; setting it to `automatic` or `required` is advised for quorum clusters but not required (D12).
 - **Voter fence (SB-40).** A voter stops streaming from the old primary and confirms it before it answers `POST /vote`. Once a candidate has `q` votes, at most `|V| − q − 1` standbys (fewer than `n`) can still stream from the zombie, so the zombie cannot collect `n` acknowledgements and its COMMITs block. Every acknowledgement it got earlier came from `n` voters that held the commit, and `n + q + 1 > |V|` means the candidate or a fenced voter holds it, so the candidate's WAL position is not before that commit.
 - **What clients see on the zombie.** A COMMIT waits for `n` voters and none will answer, so it hangs. Another session on the zombie can already read that row, because PostgreSQL makes the commit visible locally before the wait ends. If the client cancels the wait, or the primary is shut down, PostgreSQL returns the COMMIT with the warning "The transaction has already committed locally, but might not have been replicated to the standby". See the PostgreSQL discussions of [synchronous replication edge cases](https://wiki.postgresql.org/wiki/PgCon_2020_Developer_Unconference/Edge_cases_of_synchronous_replication_in_HA_solutions). That commit was never acknowledged by the voters and can be lost. Treat the warning as an unknown outcome. Reads on the zombie can also miss commits made on the new primary.
 - **Why the guarantee still holds for acknowledged commits.** Such a commit is acknowledged only after `n` voters flushed it. The new primary was elected only after a candidate saw `q` voters that are not ahead of it, and the vote is refused if any answering node is a writable primary. The overlap argument above then means the new primary has every acknowledged commit. Commits the zombie writes after the split cannot be acknowledged by voters that now follow the new primary.
@@ -680,10 +694,23 @@ An old primary that is cut off from the voters, or hung while the others elect a
 
 #### Known limitation: the window after a failover or a late rejoin, and recovery
 
-**When `q` is temporarily `|V|`.** Two situations still raise `q` to `|V|` and relax it later, about 15 to 25 s (5 nodes: about 24 s in the container tests):
+**When `q` is temporarily `|V|`.** Two situations still raise `q` to `|V|`. In PG 18 container runs with 3 and 5 nodes it takes about 15 s from the moment `q = |V|` appears until a candidate can win the vote again (the dev cluster has `loop_wait` 5 s; the window scales with `loop_wait`):
 
 1. Right after a failover, while the surviving standbys have not yet started streaming from the new primary. The new primary has no eligible standby yet, so the planner writes `q = |V|`, empties the list and rebuilds it.
 2. A voter whose member record has expired comes back. The record lives `ttl` seconds after the node's last heartbeat. A voter that is offline for a shorter time stays in V and its return does not change `q`. After the record expires it is dropped, and its return is an "add voter" step, which raises `q` by one.
+
+A real timeline (3 nodes, PG 18, dev cluster with `loop_wait` 5 s, primary killed; the new primary's `GET /cluster` `sync` was read every second, changes only):
+
+```text
++0s   {"kind":"quorum","n":null,"quorum":1,"settled":null,"voters":["node2","node3"]}
++5s   {"kind":"quorum","n":1,"quorum":2,"settled":false,"voters":["node1","node3"]}
++10s  {"kind":"quorum","n":0,"quorum":2,"settled":false,"voters":["node1","node3"]}
++15s  {"kind":"quorum","n":0,"quorum":0,"settled":true,"voters":[]}
++20s  {"kind":"quorum","n":0,"quorum":0,"settled":false,"voters":["node3"]}
++25s  {"kind":"quorum","n":1,"quorum":0,"settled":true,"voters":["node3"]}
+```
+
+The window runs from `+5s` to `+20s`: first `q = |V|` (`+5s`), then `/sync` is emptied (`+15s`; `settled: true` with empty `voters` is only the empty set matching, and no node can be promoted then), and after a voter is back (`+20s`) it takes one more cycle until `n` is 1 again. The `+0s` line is the `/sync` the old primary left (the new primary has not written yet).
 
 The cases SB-36 closed are not affected: enabling quorum and a short voter outage no longer open this window.
 
@@ -700,7 +727,7 @@ How to detect it:
 
 What does not help (checked in the code, and in the container tests for the restart): restarting pg-ha or PostgreSQL on any node, restarting the old primary (the cluster had no primary 214 s later, `/sync` unchanged), `POST /failover` (refused with 409 when a candidate is named, and the vote still refuses without one), `POST /switchover` (needs a leader), and `PUT`/`PATCH /config` with another `synchronous_mode` (the executor only runs on a leader, and a quorum `/sync` with voters keeps the vote and the membership rule in force whatever the mode says). `/sync` is written only by the leader (invariant C2). No REST endpoint or CLI command writes `/sync`. What does help, when voters are gone for good, is `pg-ha-ctl recover` (below): it writes a one-shot `/recovery` grant, not `/sync`.
 
-**The self-heal election starts inside this window too.** After a failover or a return, the election that heals a cluster without a primary ends with a new leader whose `q` is `|V|` for about the next 10 to 20 s. If that new leader is fenced or lost during this time, the cluster stays without a primary, as described above. The usual cause is a stall that keeps the leader from renewing its lock for longer than `ttl − watchdog.safety_margin` (10 s with the development cluster's 15 s ttl and 5 s margin, 25 s with the defaults): the leader logs `Leader lease expired before the lock renewal completed` and stops PostgreSQL, or a DCS write fails with `DCS write timed out`. A host or VM pause, a suspend/resume or a clock step does this. In the container tests (3 nodes, PG 18) pausing the containers for 6 to 25 s, starting 8 s after the new primary appeared, left the cluster without a primary in 6 of 6 runs; the same pause 35 s after it appeared (window closed) healed it. Without a stall, 51 runs of the self-heal test (c) all healed. Acknowledged commits are not lost.
+**The self-heal election starts inside this window too.** After a failover or a return, the election that heals a cluster without a primary ends with a new leader for which no candidate can win a vote for about the next 15 s (`q` is `|V|`, then `/sync` is empty). If that new leader is fenced or lost during this time, the cluster stays without a primary, as described above. The usual cause is a stall that keeps the leader from renewing its lock for longer than `ttl − watchdog.safety_margin` (10 s with the development cluster's 15 s ttl and 5 s margin, 25 s with the defaults): the leader logs `Leader lease expired before the lock renewal completed` and stops PostgreSQL, or a DCS write fails with `DCS write timed out`. A host or VM pause, a suspend/resume or a clock step does this. In the container tests (3 nodes, PG 18) pausing the containers for 6 to 25 s, starting 8 s after the new primary appeared, left the cluster without a primary in 6 of 6 runs; the same pause 35 s after it appeared (window closed) healed it. Without a stall, 51 runs of the self-heal test (c) all healed. Acknowledged commits are not lost.
 
 Detect it with the list below: `GET /cluster` on every node has no `primary` member, `sync.quorum` is at least the number of `sync.voters`, and `election.leaderless_stuck` is `true`. The way out is `pg-ha-ctl recover`. Run it against any node. This is the real output in that state (3 nodes, node1 was fenced, node3 is the candidate, node2 is the voter that is up but behind):
 
@@ -760,8 +787,8 @@ node1 is the primary (5 s after the grant)
 2. `recover --lost node5 --digest <digest>` repeats the assessment on the node you call and applies only when the named set equals the voters that cannot be counted now and the digest equals the one computed now (LSNs are not part of the digest; the vote reads them again). It then writes the one-shot DCS key `/recovery` (create-only, TTL = the leader lock TTL, 15 s with the defaults) and waits up to 60 s for `GET /cluster` to show the candidate as primary (`--no-wait` skips the wait). A second apply while a grant exists is refused (exit 4, "already authorized"); `recover --cancel` deletes an unused grant. `GET /cluster` shows an unexpired grant as `recovery` (`candidate`, `lost`, `timeline_loss`, `expires_in_s`) and `/history` records the promotion as `quorum_recovery` with the reason `quorum recovery: accepted loss of node5; timeline loss: no`.
 3. Only the named candidate uses the grant, and only while the leader lock is free and `/sync` and `/timeline` are unchanged since the explain. It runs a fresh `POST /vote` round: every voter outside the named set must answer on its timeline, none ahead, no writable primary anywhere; a voter named as lost that still answers is checked too, and refuses the vote if it is ahead. The new primary sets `ANY 1 (the present voters)` before `pg_ctl promote`. Any acquisition of the lock deletes the grant. If the candidate dies, the grant expires after its TTL and the explain gives a fresh digest.
 **What the loss means.** Commits acknowledged under quorum that only the named voters hold are given up. When the number of lost voters is at most `|V| - q - 1`, none can be lost; `risk.possible` in the explain says which case you are in. The lost node, if it returns, is rewound to the new primary and the rows only it held are gone (checked with `pg_rewind` on real PostgreSQL in the container run). The `n` that the dead primary had in force is not stored in the DCS; its `postgresql.auto.conf` may show it, which is a hint only, because a crash between the file write and the reload can leave it one step off.
-**Every voter is online and `q >= |V|`.** The normal vote needs `q` other voters, so with `q >= |V|` it can never pass, however many voters answer; the dead leader would have relaxed `q`. If it does not return, `recover` offers a way out in exactly this state: every voter answers, none is a writable primary, and the vote can never pass. It names ONE online voter, the one with the lowest position, as given up (`risk.named_online`, the explain says `online voter given up: node4`). What can be lost: no acknowledged commit that any voter holds. The candidate is the best voter, so any other voter that answers on its timeline holds a prefix of its WAL; the vote reads the positions again and refuses with `BehindPeer` / `HigherTimeline` when the named voter (or any voter) is ahead, so a commit only the named voter holds is never discarded silently. Commits that no voter ever held (acknowledged while `/sync` was asynchronous) were not protected by the quorum and are the same loss as in any failover. The rule elsewhere is unchanged: a named voter that answers and could have been counted normally is refused (`the voters that cannot be counted now are [..], not [..]`), and a voter that is ahead and may not campaign blocks the recovery. What happens to the named voter: it is fenced by the vote like every voter, it is left out of the `ANY 1 (...)` that the new primary installs before `pg_ctl promote` (so it can neither acknowledge nor block the first writes), it cannot win (its own vote still needs `q` other voters) and it follows the new primary like any standby; if its WAL diverged it is rewound, and the executor adds it back to the voters once it streams. `/history` records `quorum recovery: accepted online voter node4 (...)`; `GET /cluster` shows `recovery.named_online: true`. An older-timeline voter that holds a prefix of the candidate's WAL (its position at or before the switchpoint in the candidate's history file) is counted, as in the vote. Checked by the unit, HA-loop and model tests (`stuck_q_*`) and on PG 18.7 with 5 nodes (`evidence/pr-b2-accepted-loss-online.md`): a switchover, then the new primary killed while `/sync` was `q=4` over 4 voters; the explain served by a timeline-1 node named one online voter, the apply promoted the candidate, 0 of 61 acknowledged ids were missing, and every node then streamed with the primary's rows.
-**Requirements and limits.** (1) Every node must run the same pg-ha version: the apply refuses when an answering member reports another version or none (`GET /wal` carries `pg_ha_version`), and a candidate ignores a grant written by another version. A cluster upgraded from 0.1.25 must finish the upgrade first. (2) `POST/GET/DELETE /recovery` are behind the same Basic Auth / mTLS as the other management endpoints. (3) The DCS must be readable: with 3 nodes, losing the primary and one voter also loses the Raft majority, so no survivor can write the grant; the container runs of the lost-voter case use 5 nodes (3 nodes: a primary loss alone heals by itself). (4) Every voter answers and the vote still fails (for example `q=3` over 3 voters, all alive, no leader; the capture is `evidence/pr-b-pg18-stuck-q3-v3.md`): only the dead leader could relax `q`, so `recover` proposes giving up one ONLINE voter, the one with the lowest position (ties: the greater name), and prints `online voter given up: node4`. See "Every voter is online and `q >= |V|`" below. (5) Measured on PG 18.7 and PG 16 with 5 nodes: the candidate answered `/primary` about 5 s after the apply, and the first write acknowledged on the new primary came about 14 s after the apply command started; the cause of the extra seconds was not investigated.
+**Every voter is online and `q >= |V|`.** The normal vote needs `q` other voters, so with `q >= |V|` it can never pass, however many voters answer; the dead leader would have relaxed `q`. If it does not return, `recover` offers a way out in exactly this state: every voter answers, none is a writable primary, and the vote can never pass. It names ONE online voter, the one with the lowest position, as given up (`risk.named_online`, the explain says `online voter given up: node4`). What can be lost: no acknowledged commit that any voter holds. The candidate is the best voter, so any other voter that answers on its timeline holds a prefix of its WAL; the vote reads the positions again and refuses with `BehindPeer` / `HigherTimeline` when the named voter (or any voter) is ahead, so a commit only the named voter holds is never discarded silently. Commits that no voter ever held (acknowledged while `/sync` was asynchronous) were not protected by the quorum and are the same loss as in any failover. The rule elsewhere is unchanged: a named voter that answers and could have been counted normally is refused (`the voters that cannot be counted now are [..], not [..]`), and a voter that is ahead and may not campaign blocks the recovery. What happens to the named voter: it is fenced by the vote like every voter, it is left out of the `ANY 1 (...)` that the new primary installs before `pg_ctl promote` (so it can neither acknowledge nor block the first writes), it cannot win (its own vote still needs `q` other voters) and it follows the new primary like any standby; if its WAL diverged it is rewound, and the executor adds it back to the voters once it streams. `/history` records `quorum recovery: accepted online voter node4 (...)`; `GET /cluster` shows `recovery.named_online: true`. An older-timeline voter that holds a prefix of the candidate's WAL (its position at or before the switchpoint in the candidate's history file) is counted, as in the vote. Checked by the unit, HA-loop and model tests (`stuck_q_*`) and on PG 18.7 with 5 nodes: a switchover, then the new primary killed while `/sync` was `q=4` over 4 voters; the explain served by a timeline-1 node named one online voter, the apply promoted the candidate, 0 of 61 acknowledged ids were missing, and every node then streamed with the primary's rows.
+**Requirements and limits.** (1) Every node must run the same pg-ha version: the apply refuses when an answering member reports another version or none (`GET /wal` carries `pg_ha_version`), and a candidate ignores a grant written by another version. A cluster upgraded from 0.1.25 must finish the upgrade first. (2) `GET` / `POST` / `DELETE /recovery` are behind the same Basic Auth / mTLS as the other management endpoints. (3) The DCS must be readable: with 3 nodes, losing the primary and one voter also loses the Raft majority, so no survivor can write the grant; the container runs of the lost-voter case use 5 nodes (3 nodes: a primary loss alone heals by itself). (4) Every voter answers and the vote still fails (for example `q=3` over 3 voters, all alive, no leader): only the dead leader could relax `q`, so `recover` proposes giving up one ONLINE voter, the one with the lowest position (ties: the greater name), and prints `online voter given up: node4`. See "Every voter is online and `q >= |V|`" above. (5) Measured on PG 18.7 and PG 16 with 5 nodes: the candidate answered `/primary` about 5 s after the apply, and the first write acknowledged on the new primary came about 14 s after the apply command started; the cause of the extra seconds was not investigated.
 #### Requirement: the same pg-ha version on every node
 
 Enabling `"quorum"` requires the same pg-ha version on every node. Mixed versions are not supported, and there is no rolling switch. Older versions do not know the `kind` field of `/sync` (an absent `kind` means priority), the vote or `GET /wal`. Upgrade all nodes first, check `GET /wal` on each, and only then PATCH `synchronous_mode`.
@@ -878,8 +905,7 @@ This configuration is written to the DCS only on the cluster's first bootstrap, 
 
 - Implemented: turning it on and off dynamically; automatic computation of `synchronous_standby_names` (`"sync"` uses Priority / `FIRST N`, `"quorum"` uses `ANY N`); automatic updates when nodes change; two-phase writes (DCS `/sync` is always a subset of the PostgreSQL list); the `maximum_lag_on_syncnode` lag threshold; the "actually streaming" filter (the member must appear in `pg_stat_replication`); strict mode really blocking writes with an unsatisfiable placeholder list (not `'*'`); publishing DCS `/sync`; the `/sync` and `/async` health checks; enforcing `/sync` membership on failover / switchover; quorum mode with the live-WAL vote at failover and `GET /wal` (SB-13)
 - Quorum limitation: after a failover, or when a voter whose member record has expired rejoins, `q` is temporarily `|V|`. If the primary is lost then, the cluster has no primary; when voters are gone for good, `pg-ha-ctl recover` names them and accepts the loss (see "Known limitation" under "Quorum synchronous replication")
-- Not yet implemented (tracked in [TODO.md](TODO.md)):
-  - `maximum_lag_on_failover`: the election reads it (SB-11). A node that lags, by more than this many bytes, the largest `wal_position` among the eligible candidates of that round does not take part. `null` or omitted means off
+- `maximum_lag_on_failover` (implemented, SB-11): the election reads it. A node that lags, by more than this many bytes, the largest `wal_position` among the eligible candidates of that round does not take part. `null` or omitted means off. In quorum mode the vote checks the same threshold against the live positions
 
 ---
 
@@ -1167,7 +1193,9 @@ sudo systemctl start pg-ha
 ### Scenario 4: Every node crashes at once (whole-cluster recovery)
 
 ```bash
-# 1. Start every node in order (start the smallest node_id first, so it can bootstrap Raft)
+# 1. Start every node (the order does not matter: node_id comes from the sorted Raft addresses, and every node
+#    tries to bootstrap after a staggered delay; each node waits up to 30 s for a Raft leader,
+#    so start a majority within that time)
 sudo systemctl start pg-ha  # on node1 (node_id=1)
 sleep 5
 sudo systemctl start pg-ha  # on node2
@@ -1223,7 +1251,7 @@ Why rewind cannot be used: the node that was forced to take part is behind, and 
 
 ### Scenario 4b: a quorum cluster has no primary and the vote cannot be won (`pg-ha-ctl recover`)
 
-Use this when `synchronous_mode` is `quorum`, `GET /cluster` shows no leader, and the election keeps refusing the vote. The mechanism and limits are in "Quorum synchronous replication", under "Known limits". `recover` does not write `/sync` and has no `--force`. Each step first explains read-only, and you confirm afterwards.
+Use this when `synchronous_mode` is `quorum`, `GET /cluster` shows no leader, and the election keeps refusing the vote. The mechanism and limits are in "Quorum synchronous replication", under "Known limitation: the window after a failover or a late rejoin, and recovery". `recover` does not write `/sync` and has no `--force`. Each step first explains read-only, and you confirm afterwards.
 
 **Decide which case you are in** (on any live node, compare `quorum` with `voters` in `/sync`, then check which voters answer):
 
@@ -1427,7 +1455,7 @@ sudo -u pgha /usr/lib/postgresql/16/bin/pg_controldata \
 sudo rm -rf /var/lib/pg-ha/raft/*
 
 # 4. Start the nodes (Raft bootstraps again)
-#    Make sure the node with the newest data starts first (or confirm the primary by hand)
+#    The start order does not matter. With the Raft data gone, the `/timeline` record is gone too, and the election waits until the nodes have reported their timelines (see scenario 4a, "the latest timeline is unknown")
 sudo systemctl start pg-ha
 ```
 
@@ -1526,17 +1554,17 @@ environment:
   PG_HA_LOG_FORMAT: json
 ```
 
-Filter JSON logs quickly with jq:
+Filter JSON logs quickly with jq (`journalctl -o cat` drops the journald line prefix, which jq cannot parse; the log text is in `.fields.message`):
 
 ```bash
 # Select ERROR
-journalctl -u pg-ha --no-pager | jq 'select(.level == "ERROR")'
+journalctl -u pg-ha -o cat --no-pager | jq 'select(.level == "ERROR")'
 
 # Select HA-module logs
-journalctl -u pg-ha --no-pager | jq 'select(.target | startswith("pg_ha_core::ha"))'
+journalctl -u pg-ha -o cat --no-pager | jq 'select(.target | startswith("pg_ha_core::ha"))'
 
 # Select recent failover-related logs
-journalctl -u pg-ha --no-pager | jq 'select(.message | contains("failover") or contains("promote"))'
+journalctl -u pg-ha -o cat --no-pager | jq 'select((.fields.message // "") | contains("failover") or contains("promote"))'
 ```
 
 ### Common-error table
@@ -1545,9 +1573,9 @@ journalctl -u pg-ha --no-pager | jq 'select(.message | contains("failover") or c
 |---------|---------|---------|
 | `Raft cluster not ready after 30s` | Port 2380 between the nodes is not open | Check the firewall and DNS resolution |
 | `Cannot resolve Raft RPC address` | DNS resolution failed | Confirm the hostname resolves, or switch to an IP |
-| `Failed to acquire leader lock` | Another node already holds the lock | Normal behavior. Check `/cluster` to confirm |
+| `failed to acquire lock, following new leader` | Another node already holds the lock | Normal behavior. Check `/cluster` to confirm |
 | `pg_rewind failed; PostgreSQL is stopped ...` | WAL is unavailable, or data checksums are not enabled; the node is stopped and waiting for the operator | See "Scenario 3". Afterward, check `wal_keep_size` and confirm that initdb used `--data-checksums` |
-| `DCS write failed` | The Raft cluster has no leader | Check whether the number of Raft nodes is enough for a majority |
+| `DCS error: ...` (for example `Forward to leader failed`), or `PUT /config` returning `DCS write failed: ...` | The Raft cluster has no leader | Check whether the number of Raft nodes is enough for a majority |
 | `Raft storage persistence failed` | The Raft data directory's disk is full or has an IO error, and this node's Raft has stopped | See "Scenario 6". Restart pg-ha after repairing the disk |
 | `unmanaged recovery` / `operator action required` | PostgreSQL is in recovery but has no `standby.signal` (archive recovery via `recovery.signal`, or `standby.signal` was deleted) | See "Scenario 7" |
 | A member's `state` is `unknown`, but the process is running | This round could not observe `pg_is_in_recovery()`, or the node is in a recovery that pg-ha did not create | Look at `pg_in_recovery` from `GET /patroni` and at the logs. If it continues for many rounds, check whether PostgreSQL is stuck |
@@ -1592,7 +1620,7 @@ PG_HA_USERNAME=admin PG_HA_PASSWORD=secret pg-ha-ctl \
 
 `reinitialize` is `POST /reinitialize`. It refuses to run on the leader. On a replica it runs `pg_ctl stop -m immediate` and deletes the data directory (including `pg-ha.rewind_check` and `pg-ha.rewind_failed`); the next HA cycle clones again. The success response's `message` is `Node reinitialized, will clone on next cycle`. This is the standard handling after pg_rewind fails (see "Scenario 3"). When PostgreSQL on the node is running as a primary (and the node does not hold the lock), pg-ha writes `standby.signal` and the marker before it stops PostgreSQL. If the stop fails, it returns the error `Reinitialize: stopping PostgreSQL failed: <error>; data directory not removed (pg-ha keeps fencing it)` and does not delete the data directory.
 
-`GET /history` reads the DCS `/history` key and returns a JSON array, oldest first. Every node returns the same content, and it is still there after a node restart. Each entry has `timestamp` (Unix seconds), `event_type` (`failover` or `switchover`; `promote` is not used currently), `old_leader` (for a switchover, the old primary from the intent; otherwise the previous primary recorded in `/timeline`; null when it is unknown), `new_leader`, `reason`, `timeline`, and `lsn` (the timeline the new primary created and its starting LSN, that is the promote LSN; missing, and null, for an old entry or when it cannot be read). At most 100 entries are kept. Past that, the oldest are dropped.
+`GET /history` reads the DCS `/history` key and returns a JSON array, oldest first. Every node returns the same content, and it is still there after a node restart. Each entry has `timestamp` (Unix seconds), `event_type` (`failover`, `switchover` or `quorum_recovery`; the enum also has `promote`, which is not used currently), `old_leader` (for a switchover, the old primary from the intent; otherwise the previous primary recorded in `/timeline`; null when it is unknown), `new_leader`, `reason`, `timeline`, and `lsn` (the timeline the new primary created and its starting LSN, that is the promote LSN; missing, and null, for an old entry or when it cannot be read). At most 100 entries are kept. Past that, the oldest are dropped.
 
 When it is written: after the new primary acquires the leader lock, the entry is appended on the first Hold cycle after that. If the write fails, it is retried every cycle, and it does not affect primary election or the lease. This is best-effort: if the new primary crashes between acquiring the lock and appending, that entry is lost. Not recorded: the first primary of the cluster's initial bootstrap (a new cluster returns `[]`), and a standby cluster's standby leader. A failed DCS read returns 503. Do not treat it as a complete failover audit log.
 
