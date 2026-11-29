@@ -233,14 +233,15 @@ flowchart LR
 /service/{scope}/
 ├── leader          → "node1"              (TTL 默认 30s，开发集群 Docker 为 15s, CAS 原子操作)
 ├── members/
-│   ├── node1       → {conn_url, api_url, state, role, wal_position, timeline, rewind_check, lineage, tags}  (TTL)
-│   ├── node2       → {conn_url, api_url, state, role, wal_position, timeline, rewind_check, lineage, tags}  (TTL)
-│   └── node3       → {conn_url, api_url, state, role, wal_position, timeline, rewind_check, lineage, tags}  (TTL)
+│   ├── node1       → {conn_url, api_url, state, role, wal_position, timeline, version, rewind_check, lineage, tags}  (TTL)
+│   ├── node2       → {conn_url, api_url, state, role, wal_position, timeline, version, rewind_check, lineage, tags}  (TTL)
+│   └── node3       → {conn_url, api_url, state, role, wal_position, timeline, version, rewind_check, lineage, tags}  (TTL)
 ├── timeline        → {timeline, begin, primary, generation, pending?}  (无 TTL, CAS, 持锁节点写; 见 invariants D6)
 ├── initialize      → "system_id"          (原子创建, 初始化竞争)
 ├── config          → {loop_wait, ttl, synchronous_mode, postgresql: {...}}
-├── failover        → {leader, candidate}  (switchover 请求)
-├── sync            → {leader, sync_standby, quorum}
+├── failover        → {leader, candidate, scheduled_at}  (switchover / failover 请求；非空值带集群 ttl，到期自动消失)
+├── recovery        → {candidate, lost, snapshot, …}  (pg-ha-ctl recover 写入的一次性授权；只能创建，TTL 等于锁 TTL，见 S7)
+├── sync            → {leader, sync_standby, quorum, kind?}  (kind 只在 quorum 模式出现)
 └── history         → [{timestamp, event_type, old_leader, new_leader, reason, timeline?, lsn?}]  (无 TTL, CAS, 最多 100 条, 持锁主库在 promote 后的 Hold 周期追加)
 ```
 
@@ -274,9 +275,9 @@ Primary 在持有 Leader Lock 时读取动态配置：
 
 目标值未变化时跳过重复 `ALTER SYSTEM` + reload。`/sync`、`/async` 健康检查读取 `/sync.sync_standby` 判断节点角色。
 
-当前范围：同步复制配置与状态发布已实现；Failover / Switchover 在 `synchronous_mode` 为 `"sync"` 或 `"quorum"` 时强制候选节点属于 DCS `/sync.sync_standby`（S5）。`"quorum"` 模式下 `/sync.kind` 为 quorum，选举前还会按投票节点的实时 WAL 位置判断候选是否安全（`ha/vote.rs`）；启用 `quorum` 要求所有节点运行相同版本的 pg-ha。
+当前范围：同步复制配置与状态发布已实现；Failover / Switchover 在 `synchronous_mode` 为 `"sync"` 或 `"quorum"` 时强制候选节点属于 DCS `/sync.sync_standby`（[S5](invariants.md)）。`"quorum"` 模式下 `/sync.kind` 为 quorum，选举前还会按投票节点的实时 WAL 位置判断候选是否安全（`ha/vote.rs`）；启用 `quorum` 要求所有节点运行相同版本的 pg-ha。
 
-### Quorum 模式（SB-13）
+### Quorum 模式
 
 `"quorum"` 模式下，`/sync` 里是 `kind: quorum`、投票节点集合 V（只含备库）和 `q`；PostgreSQL 里是 `ANY n (V)`。leader 上的 Quorum 执行器（`ha/quorum_sync.rs`）把变更拆成单步写入，并按安全顺序执行，使 `q = |V| − n`：先扩 V 和 `q`，最后才放宽 `q`，而且必须过 `quorum/mark.rs` 的 mark gate。failover 在申请 leader 锁之前要先过一次实时投票：
 
@@ -286,8 +287,9 @@ sequenceDiagram
     participant P as 投票节点
     participant D as DCS
     C->>C: 读自己的实时 WAL 位置和 timeline
-    C->>P: GET /wal (每个节点 2 秒，整轮 3 秒)
-    P-->>C: timeline, wal_position, pg_in_recovery
+    C->>P: POST /vote (每个节点 2 秒，整轮 3 秒)
+    P->>P: 删除 primary_conninfo，确认 walreceiver 消失，再读实时位置
+    P-->>C: timeline, wal_position, pg_in_recovery, fenced
     C->>C: quorum_vote_decision (拒绝或通过)
     C->>D: 申请 leader 锁（投票通过后才做）
     C->>C: pre_promote_sync: ANY n' (V') 并经 SHOW 确认
@@ -295,9 +297,9 @@ sequenceDiagram
     C->>D: 下一周期写 /sync (V', q)
 ```
 
-- 投票通过开放端点 `GET /wal` 读取各投票节点的实时 WAL 位置（每次调用会打开一个超级用户连接，所以同时最多 8 个，其余返回 503）。纯规则是 `quorum.rs` 的 `quorum_vote_decision`。任何失败都是拒绝。
+- 候选节点向每个投票节点发 `POST /vote`。投票节点先停止从旧主复制并确认，再读实时 WAL 位置并应答；没有确认就没有这一票。`POST /vote` 与 `/switchover` 一样受 Basic Auth 保护，且只在没有 leader 锁时处理。每次调用会打开一个超级用户连接，所以与开放的只读端点 `GET /wal` 合计同时最多 8 个，其余返回 503。纯规则是 `quorum.rs` 的 `quorum_vote_decision`。任何失败都是拒绝。
 - `pre_promote_sync` 在 `pg_ctl promote` 之前先写入新一任的 `ANY n' (V')`，所以新主不会在更弱的设置下接收写入。失败就不晋升，并把锁还回去。
-- 从 async 启用时，先写 `/sync` 的 `(V, q = |V| − n)`，再写 PostgreSQL 的 `ANY n (V)`（SB-36）。failover 之后，或成员记录已过期的投票节点回来时，`q` 暂时等于 `|V|`，没有节点能赢得投票。主库在这个窗口内丢失，集群就没有主库，也没有任何东西去放宽 `q`。投票节点永久丢失时，`pg-ha-ctl recover` 写一次性的 DCS 键 `/recovery`（只能创建、TTL 等于锁 TTL、任何一次拿到锁都会删除），让被点名的候选在没有被点名投票节点的情况下赢得投票（不变量 S7）；它要求所有节点运行相同版本的 pg-ha。运维视角见[运维指南](operations-guide.md#法定人数同步复制quorum)。
+- 从 async 启用时，先写 `/sync` 的 `(V, q = |V| − n)`，再写 PostgreSQL 的 `ANY n (V)`（#90）。failover 之后，或成员记录已过期的投票节点回来时，`q` 暂时等于 `|V|`，没有节点能赢得投票。主库在这个窗口内丢失，集群就没有主库，也没有任何东西去放宽 `q`。投票节点永久丢失时，`pg-ha-ctl recover` 写一次性的 DCS 键 `/recovery`（只能创建、TTL 等于锁 TTL、任何一次拿到锁都会删除），让被点名的候选在没有被点名投票节点的情况下赢得投票（不变量 [S7](invariants.md)）；它要求所有节点运行相同版本的 pg-ha。运维视角见[运维指南](operations-guide.md#法定人数同步复制quorum)。
 
 ## 模块依赖关系
 
@@ -308,6 +310,8 @@ pg-ha (binary)
 │   ├── postgresql.rs   pg_ctl start/stop/promote/rewind/reload
 │   ├── bootstrap.rs    initdb / clone / custom bootstrap
 │   ├── dynamic_config.rs  GlobalConfig + 变更检测 + patch
+│   ├── quorum.rs / quorum/  quorum 投票规则、mark gate、投票轮次
+│   ├── live_wal.rs     实时 WAL 位置探测（GET /wal、POST /vote）
 │   ├── slots.rs        复制槽管理
 │   ├── sync.rs         同步复制管理
 │   ├── cascading.rs    级联复制
@@ -319,6 +323,8 @@ pg-ha (binary)
 │   ├── raft_dcs.rs     DcsAdapter 实现
 │   ├── store.rs        Raft 存储 (持久化)
 │   ├── state_machine.rs KV + TTL + CAS
+│   ├── wal.rs          append-only Raft 日志（raft_log.wal）
+│   ├── raft_tls.rs     Raft RPC 的 mTLS 与成员身份校验
 │   └── raft_server.rs  HTTP RPC
 ├── pg-ha-api       REST API (axum)
 │   ├── routes/         健康检查 + 管理端点 + /metrics
@@ -397,7 +403,7 @@ flowchart LR
         GET_METRICS["GET /metrics"]
         GET_PATRONI["GET /patroni"]
         GET_HISTORY["GET /history"]
-        GET_WAL["GET /wal（quorum 投票）"]
+        GET_WAL["GET /wal（quorum 实时位置，只读）"]
         GET_STANDBY["GET /standby-leader"]
         GET_ROOT["GET / 与 /read-write"]
         GET_SYNC_ALIAS["GET /synchronous"]
@@ -405,7 +411,8 @@ flowchart LR
     end
 
     subgraph ProtectedEndpoints["管理操作 - Basic Auth"]
-        POST_SWITCHOVER["POST /switchover"]
+        POST_SWITCHOVER["POST/DELETE /switchover"]
+        POST_VOTE["POST /vote（quorum 投票）"]
         POST_FAILOVER["POST /failover"]
         RECOVERY["GET/POST/DELETE /recovery"]
         POST_RESTART["POST /restart"]
@@ -508,8 +515,8 @@ sequenceDiagram
 **关键设计决策：**
 
 1. **停库之后才释放锁**：锁一直在本节点手里，直到确认 PostgreSQL 已停。先删锁会让别的节点在本节点还可写时 promote。
-2. **drain 期间续锁**：`drain_timeout_secs`（默认 30 秒）长于默认租约（25 秒），不续锁的话锁会在 drain 期间过期。续锁失败就按失去锁围栏（pause 下除外，W1）。
-3. **收尾受租约限制**：最后一次续锁在 drain 结束时，它的租约（`ttl − safety_margin`）限住 CHECKPOINT 和停库，赛跑方式与 `run_cycle_bounded` 相同。截止时间先到就按租约到期围栏，不释放锁，所以锁过期、别的节点 promote 之前本节点已经不可写（L5 时间界）。
+2. **drain 期间续锁**：`drain_timeout_secs`（默认 30 秒）长于默认租约（25 秒），不续锁的话锁会在 drain 期间过期。续锁失败就按失去锁围栏（pause 下除外，[W1](invariants.md)）。
+3. **收尾受租约限制**：最后一次续锁在 drain 结束时，它的租约（`ttl − safety_margin`）限住 CHECKPOINT 和停库，赛跑方式与 `run_cycle_bounded` 相同。截止时间先到就按租约到期围栏，不释放锁，所以锁过期、别的节点 promote 之前本节点已经不可写（[L5](invariants.md) 时间界）。
 4. **fast，失败再 immediate**：`-m fast` 断开客户端、做关机检查点；它失败且 PG 还在跑时再试一次 `-m immediate`。两次都在租约赛跑之内。
 5. **停不掉就不退出**：退出后锁会过期，没人再围栏这台可能可写的 PostgreSQL。pg-ha 继续跑正常 HA 循环（续锁、按 `stop_pending` 每轮重试停库），每轮 ERROR 给出手工停库命令，确认停库后再释放锁退出。再收到 SIGTERM / SIGINT 也不退出。观测在 recovery 的 PostgreSQL 也算可能可写，除非它不持锁且有 `standby.signal`：持锁的 recovery（pg-ha 会 promote 它）和没有 `standby.signal` 的 recovery（`recovery.signal`，结束时自己 promote）停不掉时同样不退出，HA 循环只重试停库，不 promote；关停中不持锁时每轮只再 `-m immediate` 停库，不参选、不跟随。只有不持锁、有 `standby.signal` 的备库停不掉时记 ERROR 后退出。REST API 由单独的任务服务，这段时间一直可用，`/primary` 保持 503。
 6. **SIGKILL 不在覆盖范围内**：systemd `TimeoutStopSec` 或 `docker stop -t` 到期后 pg-ha 被杀，上述规则无法执行，所以超时必须大于 drain + CHECKPOINT + 停库的时间（见运维指南）。停主库前先 switchover。
@@ -535,28 +542,29 @@ pg-ha 使用 `tracing` + `tracing-subscriber` 提供 text/json 双模式日志�
 |---------|---|------|
 | `PG_HA_LOG_FORMAT` | `text`（默认） | 人类可读的彩色日志 |
 | `PG_HA_LOG_FORMAT` | `json` | 结构化 JSON 日志（生产推荐） |
-| `RUST_LOG` | tracing 过滤表达式 | 控制日志级别和模块过滤 |
+| `RUST_LOG` | tracing 过滤表达式 | 控制日志级别和模块过滤；程序总会再追加内置指令，见下 |
 
-**Text 模式示例（默认）：**
+**Text 模式示例（默认，节点 node2 启动后的真实输出节选，已去掉终端颜色码）：**
 
 ```
-2024-01-15T10:30:00.123Z  INFO pg_ha: Starting pg-ha agent name="node1" scope="prod-cluster"
-2024-01-15T10:30:02.456Z  INFO pg_ha_dcs: Raft cluster bootstrapped with 3 members
-2024-01-15T10:30:05.789Z  INFO pg_ha_core::ha: run_cycle completed role=Primary leader=true
+2026-11-29T10:35:07.631869Z  INFO pg_ha: Starting pg-ha agent name=node2 scope=test-cluster
+2026-11-29T10:35:10.655761Z  INFO pg_ha: REST API listening (HTTP) api_addr=0.0.0.0:8008
+2026-11-29T10:35:11.910977Z  INFO pg_ha_dcs::raft_dcs: Acquired leader lock node=node2
+2026-11-29T10:35:15.492672Z  INFO pg_ha: Leader: no action. I am (node2), the leader with the lock
 ```
 
-**JSON 模式示例（`PG_HA_LOG_FORMAT=json`）：**
+**JSON 模式示例（`PG_HA_LOG_FORMAT=json`，开发镜像的真实输出节选；事件字段在 `fields` 里）：**
 
 ```json
-{"timestamp":"2024-01-15T10:30:00.123Z","level":"INFO","target":"pg_ha","message":"Starting pg-ha agent","name":"node1","scope":"prod-cluster"}
-{"timestamp":"2024-01-15T10:30:02.456Z","level":"INFO","target":"pg_ha_dcs","message":"Raft cluster bootstrapped with 3 members"}
-{"timestamp":"2024-01-15T10:30:05.789Z","level":"INFO","target":"pg_ha_core::ha","message":"run_cycle completed","role":"Primary","leader":true}
+{"timestamp":"2026-11-29T10:42:28.261525Z","level":"INFO","fields":{"message":"Starting pg-ha agent","name":"node4","scope":"test-cluster"},"target":"pg_ha"}
+{"timestamp":"2026-11-29T10:42:28.261587Z","level":"INFO","fields":{"message":"Raft node identity","node_id":2,"self_addr":"node4:2380"},"target":"pg_ha"}
+{"timestamp":"2026-11-29T10:42:28.261661Z","level":"INFO","fields":{"message":"Raft storage: persistent mode","dir":"\"/var/lib/pg-ha/raft\""},"target":"pg_ha_dcs::raft_dcs"}
 ```
 
 **RUST_LOG 环境变量控制：**
 
 ```bash
-# 默认级别（内置）
+# 内置指令（程序总是追加，不用自己设置）
 RUST_LOG="pg_ha=info,openraft::replication=off"
 
 # 调试 HA 决策循环
@@ -568,12 +576,13 @@ RUST_LOG="pg_ha_dcs=debug,openraft=debug,pg_ha=info"
 # 调试网络通信
 RUST_LOG="pg_ha_dcs::network=trace,pg_ha=info"
 
-# 全部 trace（大量输出，仅调试用）
+# 全部 trace（大量输出，仅调试用）：只放开 openraft、hyper 等第三方 crate；
+# pg-ha 自己的目标仍被内置的 pg_ha=info 限制，要看它们的 debug 用上面更具体的目标
 RUST_LOG="trace"
 ```
 
 **日志格式优先级：**
 
-1. 环境变量 `PG_HA_LOG_FORMAT` 覆盖默认值
-2. `RUST_LOG` 环境变量覆盖内置的过滤表达式
-3. 内置默认：`pg_ha=info` + `openraft::replication=off`（抑制高频复制日志）
+1. 环境变量 `PG_HA_LOG_FORMAT` 覆盖 YAML 的 `log_format`
+2. `RUST_LOG` 先被解析，然后程序追加内置指令 `pg_ha=info` 和 `openraft::replication=off`（抑制高频复制日志）。同一目标的指令后写的替换先写的，所以 `RUST_LOG` 里的 `pg_ha=...`、`openraft::replication=...` 无效（例如 `RUST_LOG=off` 仍会输出 `pg_ha` 的 INFO）。`pg_ha` 作为前缀同时匹配 `pg_ha_core`、`pg_ha_dcs`、`pg_ha_api`、`pg_ha_proxy`；更具体的指令（如 `pg_ha_core::ha=debug`）优先，所以用它们调高或调低某个模块
+3. `RUST_LOG` 未设置时只有这两条内置指令（加上默认的 ERROR 级别，作用于其它 crate）

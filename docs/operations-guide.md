@@ -1512,8 +1512,9 @@ sudo systemctl edit pg-ha
 
 sudo systemctl restart pg-ha
 
-# Docker 环境
-docker exec -it pg-ha-node1 env RUST_LOG=pg_ha=debug /usr/local/bin/pg-ha /etc/pg-ha.yml
+# Docker 环境：在 compose 文件的 environment 里加一行，然后重建容器
+#   RUST_LOG: "pg_ha_core::ha=debug,pg_ha=info"
+docker compose up -d
 ```
 
 **常用日志级别组合：**
@@ -1526,7 +1527,8 @@ docker exec -it pg-ha-node1 env RUST_LOG=pg_ha=debug /usr/local/bin/pg-ha /etc/p
 | 排查 Raft 网络 | `pg_ha_dcs::network=trace,pg_ha=info` |
 | 排查 API 请求 | `pg_ha_api=debug,pg_ha=info` |
 | 排查 Proxy | `pg_ha_proxy=debug,pg_ha=info` |
-| 全量 trace | `trace`（大量输出，仅短期调试用） |
+| 全量 trace | `trace`（只放开 openraft 等第三方 crate 的大量输出，pg-ha 自己的目标要用上面更具体的写法；仅短期调试用） |
+程序总会在 `RUST_LOG` 之后追加 `pg_ha=info` 和 `openraft::replication=off`，同一目标的指令后者替换前者：`RUST_LOG=pg_ha=debug` 或 `RUST_LOG=off` 改不了 `pg_ha` 的日志级别。更具体的目标（`pg_ha_core::ha`、`pg_ha_dcs`、`pg_ha_api`、`pg_ha_proxy` 等）优先，所以要调整级别就写这些目标。
 
 ### JSON 日志模式
 

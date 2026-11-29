@@ -1522,8 +1522,9 @@ sudo systemctl edit pg-ha
 
 sudo systemctl restart pg-ha
 
-# Docker
-docker exec -it pg-ha-node1 env RUST_LOG=pg_ha=debug /usr/local/bin/pg-ha /etc/pg-ha.yml
+# Docker: add a line under environment in the compose file, then recreate the container
+#   RUST_LOG: "pg_ha_core::ha=debug,pg_ha=info"
+docker compose up -d
 ```
 
 **Useful log-level combinations:**
@@ -1536,7 +1537,8 @@ docker exec -it pg-ha-node1 env RUST_LOG=pg_ha=debug /usr/local/bin/pg-ha /etc/p
 | Investigating the Raft network | `pg_ha_dcs::network=trace,pg_ha=info` |
 | Investigating API requests | `pg_ha_api=debug,pg_ha=info` |
 | Investigating the proxy | `pg_ha_proxy=debug,pg_ha=info` |
-| Full trace | `trace` (a lot of output; short-term debugging only) |
+| Full trace | `trace` (it only opens up the output of third-party crates such as openraft; use the more specific targets above for pg-ha itself; short-term debugging only) |
+The program always appends `pg_ha=info` and `openraft::replication=off` after `RUST_LOG`, and a later directive for the same target replaces an earlier one: `RUST_LOG=pg_ha=debug` or `RUST_LOG=off` cannot change the log level of `pg_ha`. More specific targets (`pg_ha_core::ha`, `pg_ha_dcs`, `pg_ha_api`, `pg_ha_proxy` and so on) take precedence, so write those to change a level.
 
 ### JSON log mode
 

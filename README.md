@@ -36,14 +36,14 @@ Each node runs a single `pg-ha` agent process containing:
 ## Quick Start
 
 ```bash
-# Clone and start a 3-node cluster
+# Clone and start a 3-node dev cluster (needs Docker; builds the Linux binaries first, PostgreSQL 18 by default)
 git clone https://github.com/seraphico/pg-ha.git && cd pg-ha
 make up
 
 # Verify cluster
 curl -s http://localhost:8008/cluster | jq .
 
-# Connect via proxy (RW port)
+# Connect via proxy (RW port); the dev password is `secret`
 psql -h localhost -p 6432 -U postgres
 
 # Stop cluster
