@@ -6,7 +6,7 @@
 
 | 组件 | 最低版本 | 说明 |
 |------|---------|------|
-| PostgreSQL | 14+ | 需要 `pg_ctl`、`pg_basebackup`、`pg_rewind`、`pg_controldata`、`psql`。Docker 使用官方 `postgres` 镜像标签；`make up` 默认 16 |
+| PostgreSQL | 14+ | 需要 `pg_ctl`、`pg_basebackup`、`pg_rewind`、`pg_controldata`、`psql`。Docker 使用官方 `postgres` 镜像标签；`make up` 默认 18 |
 | Rust | 1.99.1 | 由 `rust-toolchain.toml` 固定。`edition = "2024"`，并使用已稳定的 if-let chains。不需要 nightly。Docker 构建镜像与 CI 使用同一版本 |
 | Docker | 24.0+ | 容器化部署 |
 | Docker Compose | v2.20+ | 多节点编排 |
@@ -88,8 +88,8 @@ ls /usr/lib/postgresql/18/bin/pg_ctl
 
 # 创建 pg-ha 用户和目录
 sudo useradd -r -m -s /bin/bash pgha
-sudo mkdir -p /var/lib/pg-ha/raft /var/lib/postgresql/16/data /etc/pg-ha
-sudo chown pgha:pgha /var/lib/pg-ha/raft /var/lib/postgresql/16/data
+sudo mkdir -p /var/lib/pg-ha/raft /var/lib/postgresql/18/data /etc/pg-ha
+sudo chown pgha:pgha /var/lib/pg-ha/raft /var/lib/postgresql/18/data
 ```
 
 ### 部署二进制
@@ -133,7 +133,7 @@ ttl: 30
 retry_timeout: 10
 
 postgresql:
-  data_dir: /var/lib/postgresql/16/data
+  data_dir: /var/lib/postgresql/18/data
   bin_dir: /usr/lib/postgresql/18/bin
   listen: 0.0.0.0
   port: 5432
@@ -296,7 +296,7 @@ postgresql:
     <param_name>: <value>
 ```
 
-> **跨节点灾备凭据（SB-07，重要）**：超级用户密码**不写入 DCS/Raft**，成员 `conn_url` 只含 host/port/dbname/user。但三条灾备路径——`pg_rewind`、`pg_basebackup`（bootstrap 克隆与 rejoin 重建）、rewind 前的 `psql` 存活探测——需要以超级用户连到**对端**节点，它们改从本节点**本地**的 `postgresql.superuser.password` 取密码（经子进程 `PGPASSWORD` 传入，不落盘、不进 argv、日志脱敏）。因此 **`postgresql.superuser.username` / `postgresql.superuser.password` 必须在集群所有节点上完全一致**（集群同一 superuser）；否则跨节点 rewind / clone / 探测会因认证失败而失效。若 `superuser.password` 留空，则这些命令不设 `PGPASSWORD`，依赖 PostgreSQL 的 trust/peer/ident 或 `.pgpass` 等本机认证。
+> **跨节点灾备凭据（重要）**：超级用户密码**不写入 DCS/Raft**，成员 `conn_url` 只含 host/port/dbname/user。但三条灾备路径——`pg_rewind`、`pg_basebackup`（bootstrap 克隆与 rejoin 重建）、rewind 前的 `psql` 存活探测——需要以超级用户连到**对端**节点，它们改从本节点**本地**的 `postgresql.superuser.password` 取密码（经子进程 `PGPASSWORD` 传入，不落盘、不进 argv、日志脱敏）。因此 **`postgresql.superuser.username` / `postgresql.superuser.password` 必须在集群所有节点上完全一致**（集群同一 superuser）；否则跨节点 rewind / clone / 探测会因认证失败而失效。若 `superuser.password` 留空，则这些命令不设 `PGPASSWORD`，依赖 PostgreSQL 的 trust/peer/ident 或 `.pgpass` 等本机认证。
 
 ```yaml
 
@@ -319,7 +319,7 @@ raft:
   partner_addrs:                   # 其他节点 Raft 地址列表 (必填, 至少1个)
     - <string>
   data_dir: <path>                 # 持久化目录 (可选)。设置后写入 raft_log.wal、
-                                   # hard_state.json、state_machine.json、membership.json
+                                   # hard_state.json、state_machine.json、membership.json、snapshot.json
   node_id: <u64>                   # 显式节点 ID (可选, 默认是地址排序后的位置 + 1)
   allow_insecure_raft: <bool>      # 默认 false。仅在没有 tls 块时才生效：Raft RPC 退回明文 HTTP 且无认证，
                                    # 启动时记 WARN。仅限开发/测试，生产不要用。有 tls 块时忽略此项（mTLS 优先）
@@ -399,7 +399,7 @@ bootstrap:
 | `PG_HA_RESTAPI__PORT` | `restapi.port` |
 | `PG_HA_RAFT__SELF_ADDR` | `raft.self_addr` |
 | `PG_HA_LOG_FORMAT` | 日志格式，优先于 YAML 的 `log_format`（`json` 为 JSON，其他值为文本） |
-| `RUST_LOG` | `tracing` 过滤指令。未设置时默认追加 `pg_ha=info`，并关闭 `openraft::replication` |
+| `RUST_LOG` | `tracing` 过滤指令。程序总会在它之后追加 `pg_ha=info` 和 `openraft::replication=off`，同一目标的指令后者替换前者，所以 `pg_ha=debug` 改不了 `pg_ha` 的级别；要调级别写更具体的目标，如 `pg_ha_core::ha=debug` |
 
 Docker 入口 `docker/entrypoint.sh` 是另一层：它用下面这些变量**生成** `/etc/pg-ha.yml`，不是调用上表的覆盖逻辑。`PG_HA_RAFT_SELF` 和 `PG_HA_RAFT__SELF_ADDR` 不是同一个变量。
 
@@ -409,7 +409,9 @@ Docker 入口 `docker/entrypoint.sh` 是另一层：它用下面这些变量**�
 | `POSTGRES_USER` / `POSTGRES_PASSWORD` | 超级用户和复制用户（复制用户与超级用户相同） |
 | `PGDATA` / `PG_PORT` / `PG_HA_BIN_DIR` | 数据目录、端口、`bin_dir`（默认按镜像里的 `PG_MAJOR` 探测） |
 | `PG_HA_API_PORT` / `PG_HA_PROXY_RW_PORT` / `PG_HA_PROXY_RO_PORT` | API 与代理端口 |
-| `PG_HA_RAFT_SELF` / `PG_HA_RAFT_PARTNERS` | 本节点地址，以及逗号分隔的对端列表 |
+| `PG_HA_RAFT_SELF` / `PG_HA_RAFT_PARTNERS` / `PG_HA_RAFT_PORT` | 本节点地址，以及逗号分隔的对端列表。`PG_HA_RAFT_SELF` 缺省为 `<hostname>:<PG_HA_RAFT_PORT>`，`PG_HA_RAFT_PORT` 缺省 2380 |
+| `PG_HA_LOOP_WAIT` / `PG_HA_TTL` / `PG_HA_RETRY_TIMEOUT` | 写入 YAML 的 `loop_wait` / `ttl` / `retry_timeout`，也写进 `bootstrap.dcs` 的 `loop_wait` / `ttl`。入口缺省 5 / 15 / 5（不是二进制自己的 10 / 30 / 10）；二进制启动时会再读一次同名变量（见上表） |
+| `PG_HA_WATCHDOG_MODE` / `PG_HA_WATCHDOG_DEVICE` | `watchdog.mode`（缺省 `off`）；不是 `off` 且设备文件存在时，入口把设备的属主改成 `postgres`。设备路径缺省 `/dev/watchdog`，只用于这次 chown，不写进 YAML |
 | `PG_HA_RAFT_TLS_CERT` 及 `_KEY` / `_CA_CERT` / `_CLIENT_CERT` / `_CLIENT_KEY` | 设置了 `PG_HA_RAFT_TLS_CERT` 就写入 `raft.tls`（Raft 一律 mTLS）。`_CLIENT_CERT` / `_CLIENT_KEY` 省略时沿用 `_CERT` / `_KEY` |
 | `PG_HA_RAFT_ALLOW_INSECURE` | 设为 `true` 且未设置 `PG_HA_RAFT_TLS_CERT` 时写入 `raft.allow_insecure_raft: true`（明文 Raft，仅限开发）。两者都没设置时入口脚本报错并退出 |
 | `PG_HA_TAG_NOFAILOVER` / `_NOLOADBALANCE` / `_NOCLONE` / `_NOSYNC` / `_NOSTREAM` / `_CLONEFROM`（`true` 或 `false`）、`PG_HA_TAG_FAILOVER_PRIORITY` / `_SYNC_PRIORITY`（整数）、`PG_HA_TAG_REPLICATEFROM`（成员名） | 设置了的变量写成 `tags:` 段里对应的键；一个都没设就不写 `tags:` 段（默认）。值不合法时容器启动即退出 |
@@ -502,7 +504,8 @@ REST 管理 API 也支持内建 HTTPS，配置形状与 `raft.tls` 的服务端�
 
 代理对 `/primary`、`/replica` 的探活使用同一套 `restapi.tls`。未配置时走明文 `http://`。配置了 `cert` + `key` 后探活改为 `https://`，并用 `ca_cert` 校验服务器证书。`require_client_cert: true` 时，探活出示本节点自己的 REST 服务端证书。
 
-**quorum 投票用同一套材料。** `synchronous_mode: "quorum"` 时，failover 候选节点用同一份 `restapi.tls` 向每个投票节点请求 `GET /wal`（HTTPS 用 `ca_cert` 校验；mTLS 下出示自己的服务端证书作为客户端证书）。`GET /wal` 不要求 Basic Auth。因此每个节点都必须能访问其它每个节点的 8008 端口，且每个节点的证书都要被其它每个节点接受（mTLS 下证书还要允许 `clientAuth`）。详见[运维指南](operations-guide.md#法定人数同步复制quorum)。
+**quorum 投票用同一套材料。** `synchronous_mode: "quorum"` 时，failover 候选节点用同一份 `restapi.tls` 向每个投票节点发 `POST /vote`（HTTPS 用 `ca_cert` 校验；mTLS 下出示自己的服务端证书作为客户端证书）。`POST /vote` 是修改类端点，配置了 `restapi.username` / `restapi.password` 时要求 Basic Auth，候选节点带上本节点自己的凭据，所以所有节点必须使用相同的 REST 凭据。只读的 `GET /wal` 不要求 Basic Auth。因此每个节点都必须能访问其它每个节点的 8008 端口，且每个节点的证书都要被其它每个节点接受（mTLS 下证书还要允许 `clientAuth`）。详见[运维指南](operations-guide.md#法定人数同步复制quorum)。
+
 **所有节点的 REST TLS 模式必须一致**：要么全部明文，要么全部 HTTPS（server-auth），要么全部 mTLS。不支持混合集群。每个节点的代理都用自己的 `restapi.tls` 去探测所有成员，并把成员发布的 `api_url` 协议改写成本节点的协议；如果某个成员发布的协议与本节点不一致，日志里会对该成员告警一次（`All nodes must use the same restapi.tls mode`），但行为仍按本节点的协议继续，不会让混合集群真正可用。
 
 **代理探活的证书要求**：
@@ -533,7 +536,7 @@ docker compose up -d
 
 entrypoint 按容器内的 `PG_MAJOR`（或 `PG_HA_BIN_DIR` / `PGDATA`）填写 `bin_dir` 和 `data_dir`。
 
-仓库里的编排文件是 `docker-compose.yml`（开发集群，Raft TLS、scope `test-cluster`）。下面的生产示例不是仓库里的文件，需要另存后使用，并且应带上与开发集群相同的 TLS 变量，或改成挂载你自己的证书。
+仓库里的开发编排文件是 `docker-compose.yml`（三节点，Raft TLS、scope `test-cluster`）和 `docker-compose.5node.yml`（一主四备，容器名 `pg-ha5-*`）。两者共用宿主机端口，不能同时运行；5 节点集群用 `docker compose -f docker-compose.5node.yml up -d` 启动，需要先 `make build`。下面的生产示例不是仓库里的文件，需要另存后使用，并且应带上与开发集群相同的 TLS 变量，或改成挂载你自己的证书。
 
 ### 生产 docker-compose 示例
 
@@ -569,11 +572,12 @@ services:
     networks:
       - pg-ha-net
     healthcheck:
-      # 明文 REST（本示例未设置 PG_HA_RESTAPI_TLS_CERT）。启用 restapi.tls 后必须改成 HTTPS，
-      # 否则健康检查永远失败：
-      #   server-auth TLS: ["CMD", "curl", "-sf", "--cacert", "/etc/pg-ha/tls/ca.crt", "https://localhost:8008/liveness"]
+      # 镜像里没有 curl（官方 postgres 镜像不带），所以用镜像里的 pg-ha-ctl。明文 REST
+      # （本示例未设置 PG_HA_RESTAPI_TLS_CERT）。启用 restapi.tls 后必须改成 HTTPS，
+      # 否则健康检查永远失败（主机名要在服务端证书的 SAN 里）：
+      #   server-auth TLS: ["CMD", "pg-ha-ctl", "--endpoint", "https://localhost:8008", "--cacert", "/etc/pg-ha/tls/ca.crt", "list"]
       #   mTLS 另加:      "--cert", "/etc/pg-ha/tls/client.crt", "--key", "/etc/pg-ha/tls/client.key"
-      test: ["CMD", "curl", "-sf", "http://localhost:8008/liveness"]
+      test: ["CMD", "pg-ha-ctl", "--endpoint", "http://localhost:8008", "list"]
       interval: 5s
       timeout: 3s
       retries: 3
@@ -608,11 +612,12 @@ services:
     networks:
       - pg-ha-net
     healthcheck:
-      # 明文 REST（本示例未设置 PG_HA_RESTAPI_TLS_CERT）。启用 restapi.tls 后必须改成 HTTPS，
-      # 否则健康检查永远失败：
-      #   server-auth TLS: ["CMD", "curl", "-sf", "--cacert", "/etc/pg-ha/tls/ca.crt", "https://localhost:8008/liveness"]
+      # 镜像里没有 curl（官方 postgres 镜像不带），所以用镜像里的 pg-ha-ctl。明文 REST
+      # （本示例未设置 PG_HA_RESTAPI_TLS_CERT）。启用 restapi.tls 后必须改成 HTTPS，
+      # 否则健康检查永远失败（主机名要在服务端证书的 SAN 里）：
+      #   server-auth TLS: ["CMD", "pg-ha-ctl", "--endpoint", "https://localhost:8008", "--cacert", "/etc/pg-ha/tls/ca.crt", "list"]
       #   mTLS 另加:      "--cert", "/etc/pg-ha/tls/client.crt", "--key", "/etc/pg-ha/tls/client.key"
-      test: ["CMD", "curl", "-sf", "http://localhost:8008/liveness"]
+      test: ["CMD", "pg-ha-ctl", "--endpoint", "http://localhost:8008", "list"]
       interval: 5s
       timeout: 3s
       retries: 3
@@ -647,11 +652,12 @@ services:
     networks:
       - pg-ha-net
     healthcheck:
-      # 明文 REST（本示例未设置 PG_HA_RESTAPI_TLS_CERT）。启用 restapi.tls 后必须改成 HTTPS，
-      # 否则健康检查永远失败：
-      #   server-auth TLS: ["CMD", "curl", "-sf", "--cacert", "/etc/pg-ha/tls/ca.crt", "https://localhost:8008/liveness"]
+      # 镜像里没有 curl（官方 postgres 镜像不带），所以用镜像里的 pg-ha-ctl。明文 REST
+      # （本示例未设置 PG_HA_RESTAPI_TLS_CERT）。启用 restapi.tls 后必须改成 HTTPS，
+      # 否则健康检查永远失败（主机名要在服务端证书的 SAN 里）：
+      #   server-auth TLS: ["CMD", "pg-ha-ctl", "--endpoint", "https://localhost:8008", "--cacert", "/etc/pg-ha/tls/ca.crt", "list"]
       #   mTLS 另加:      "--cert", "/etc/pg-ha/tls/client.crt", "--key", "/etc/pg-ha/tls/client.key"
-      test: ["CMD", "curl", "-sf", "http://localhost:8008/liveness"]
+      test: ["CMD", "pg-ha-ctl", "--endpoint", "http://localhost:8008", "list"]
       interval: 5s
       timeout: 3s
       retries: 3
@@ -692,7 +698,7 @@ curl -s http://localhost:8008/cluster | jq .
 | 端口 | 协议 | 方向 | 用途 |
 |------|------|------|------|
 | 5432 | TCP | 入站 | PostgreSQL 客户端连接（直连） |
-| 8008 | HTTP 或 HTTPS | 入站 | REST API（健康检查和 quorum 投票读取的 `GET /wal` 无需认证；管理端点在配置了 `restapi.username` 时要 Basic Auth）。可配置 `restapi.tls` 启用 HTTPS / mTLS，未配置时为明文 HTTP |
+| 8008 | HTTP 或 HTTPS | 入站 | REST API（健康检查和只读的 `GET /wal` 无需认证；管理端点（含 quorum 投票的 `POST /vote`）在配置了 `restapi.username` 时要 Basic Auth）。可配置 `restapi.tls` 启用 HTTPS / mTLS，未配置时为明文 HTTP |
 | 2380 | HTTPS（mTLS） | 节点间 | Raft RPC。一律 mTLS，只接受 SAN 匹配集群成员主机的证书。`allow_insecure_raft: true` 时才退回明文 HTTP（仅限开发） |
 | 6432 | TCP | 入站 | Proxy RW（路由到 Primary） |
 | 6433 | TCP | 入站 | Proxy RO（负载均衡到 Replica） |

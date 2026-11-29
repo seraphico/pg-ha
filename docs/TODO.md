@@ -2,7 +2,7 @@
 
 [English](en/TODO.md)
 
-本文对照当前代码（2026-11，标签 `v0.1.23`）。已落地的项标为完成；仍开放的项按代码里的实际缺口描述，不沿用过时现状。
+本文对照当前代码（2026-11，标签 `v0.1.26`）。已落地的项标为完成；仍开放的项按代码里的实际缺口描述，不沿用过时现状。
 
 ## 项目概述
 
@@ -15,14 +15,14 @@ pg-ha 是一个用 Rust 编写的 PostgreSQL 高可用方案，对标 Patroni �
 - **REST API** — axum 实现的健康检查和管理端点（默认端口 8008，默认明文 HTTP；配置 `restapi.tls` 后为 HTTPS，可选 mTLS）
 - **TCP Proxy** — 读写分离代理（RW:6432, RO:6433），带主动健康检查、fall/rise 和每后端 `maxconn`。REST 为明文时探活走 `http://`；配置 `restapi.tls` 后走 `https://`，mTLS 时出示本节点服务端证书。
 
-**当前版本**：0.1.23（与 git tag `v0.1.23` 一致）  
+**当前版本**：0.1.26（与 git tag `v0.1.26` 一致）  
 **代码结构**：Cargo workspace，`edition = "2024"`。核心 crate：`pg-ha-core`（HA 逻辑）、`pg-ha-dcs`（Raft）、`pg-ha-proxy`（代理）、`pg-ha-api`（REST）、`pg-ha-ctl`（CLI）
 
 **已实现的关键能力**：
 
 - 自动 failover、手动 switchover / failover（同步复制开启时强制候选属于 DCS `/sync`）
-- Raft RPC TLS（`raft.tls`；开发用 `docker-compose.yml` 已挂载证书）。SB-39：`raft.tls`（含 `ca_cert`）为必填，2380 一律 mTLS，且只接受 SAN 匹配集群成员主机（配置列表 ∪ 当前 Raft 成员）的证书；`require_client_cert` 已从 Raft 移除。不配 `raft.tls` 须显式 `allow_insecure_raft: true`（仅限开发，启动 WARN）。破坏性变更，见发布说明
-- REST API TLS（`restapi.tls`，SB-03）：`cert` + `key` 启用 HTTPS，加 `ca_cert` + `require_client_cert: true` 启用 mTLS（fail-closed，拒绝无证书/外部 CA）；省略即明文 HTTP。与 Raft 同为 rustls 服务端 mTLS（Raft 另加成员身份校验）
+- Raft RPC TLS（`raft.tls`；开发用 `docker-compose.yml` 已挂载证书）。#94：`raft.tls`（含 `ca_cert`）为必填，2380 一律 mTLS，且只接受 SAN 匹配集群成员主机（配置列表 ∪ 当前 Raft 成员）的证书；`require_client_cert` 已从 Raft 移除。不配 `raft.tls` 须显式 `allow_insecure_raft: true`（仅限开发，启动 WARN）。破坏性变更，见发布说明
+- REST API TLS（`restapi.tls`，#56）：`cert` + `key` 启用 HTTPS，加 `ca_cert` + `require_client_cert: true` 启用 mTLS（fail-closed，拒绝无证书/外部 CA）；省略即明文 HTTP。与 Raft 同为 rustls 服务端 mTLS（Raft 另加成员身份校验）
 - Raft 日志 append-only WAL（`raft_log.wal`，超过 4 MiB 压缩）+ `hard_state.json` / `state_machine.json` / `membership.json`
 - Watchdog（Linux `/dev/watchdog`；仅可写主 + 有效租约时喂狗，超时 = TTL − `safety_margin`；默认 `mode: off`）
 - 优雅停机：等待 `shutdown.drain_timeout_secs`（期间续锁）→ Leader 上 CHECKPOINT + 停库（`-m fast`，失败再 `-m immediate`），受 leader 租约限制 → 停库后才释放 leader lock；停不掉时不退出
@@ -31,19 +31,19 @@ pg-ha 是一个用 Rust 编写的 PostgreSQL 高可用方案，对标 Patroni �
 - 动态同步复制（`async` / `sync` / `quorum` 三种模式）、`/sync` `/async` 健康检查、级联复制（`tags.replicatefrom`）
 - Standby cluster：动态配置 `standby_cluster` 已接入 HA 循环的远端跟随；`Ha::cascade_promote` 无 REST/CLI 入口
 
-**还没接到运行路径上的接口**：（`GET /history` 已由 SB-09 接通——DCS `/history` key，failover / switchover 在 promote 后的 Hold 周期尽力追加；）（Raft 快照落盘已由 SB-06 闭合——快照持久化到 `snapshot.json`、重启读回，见下文 #14；`/failover` 无 TTL 已由 SB-05 闭合——非空意图带集群 `ttl` 自过期，见下文 #13；成员 `conn_url` 含密码已由 SB-07 Option A 闭合——密码不再写入 DCS；Failsafe 已由 SB-04 裁定为 NO-GO 并移除表面代码，见下文 #4）。同步侧的 `maximum_lag_on_syncnode` 已接入；选举侧的 `maximum_lag_on_failover`（SB-11）和 REST `replication_lag`（SB-10）均已接入。
+**此前没接到运行路径、现已接通或闭合的接口**：`GET /history` 已接通（#68）——DCS `/history` key，failover / switchover 在 promote 后的 Hold 周期尽力追加；Raft 快照落盘（#61）——快照持久化到 `snapshot.json`、重启读回，见下文 #14；`/failover` 无 TTL（#60）——非空意图带集群 `ttl` 自过期，见下文 #13；成员 `conn_url` 含密码（#57）——密码不再写入 DCS，见下文 #15；Failsafe（#59）——裁定为 NO-GO 并移除表面代码，见下文 #4。同步侧的 `maximum_lag_on_syncnode`（#52）已接入；选举侧的 `maximum_lag_on_failover`（#71）和 REST `replication_lag`（#69）均已接入。
 
 ---
 
 ## P0 — 阻塞上线（必须在生产部署前完成）
 
-编号 13、14（旧编号）已闭合；编号 15（成员 `conn_url` 含密码）已由 SB-07 Option A 闭合。编号 1（REST API TLS，SB-03）与编号 2 已完成；编号 2 留在这里是因为同步复制的 Quorum 已知限制（SB-36 后续）、选举延迟阈值和 `replication_lag` 还挂在它下面。13–15 使用文末编号，避免打乱已经写在别处的「TODO #1」。
+编号 13、14（旧编号）已闭合；编号 15（成员 `conn_url` 含密码）已闭合。编号 1（REST API TLS）与编号 2 已完成；编号 2 留在这里是因为同步复制的 Quorum 已知限制还有几项开放（见下）。13–15 使用文末编号，避免打乱已经写在别处的「TODO #1」。
 
-### 1. REST API TLS 支持 ✅ 已完成（SB-03）
+### 1. REST API TLS 支持 ✅ 已完成（#56）
 
 **已实现**：走路线 A（内建 HTTPS），`src/main.rs` 对 REST 的监听分支与 Raft 对称：`restapi.tls` 省略时保持 `axum::serve` 明文 HTTP（现有部署不受影响）；设置 `cert` + `key` 时用 `axum_server::bind_rustls` + `RustlsConfig::from_pem_file` 提供仅服务端认证的 HTTPS；再设置 `ca_cert` 并把 `require_client_cert` 设为 `true` 时走共享的 `build_mtls_server_config`（`WebPkiClientVerifier`，fail-closed），`require_client_cert=true` 而 `ca_cert` 缺失/不可读时启动即报错退出。`build_mtls_server_config` 现仅服务 REST；Raft 使用 `crates/pg-ha-dcs/src/raft_tls.rs` 的 `build_raft_server_config`（在其上叠加成员 SAN 校验）。配置形状与 `raft.tls` 的服务端字段一致（`cert`/`key`/`ca_cert`/`require_client_cert`）。
 
-docker-compose.yml + docker/entrypoint.sh 新增 `PG_HA_RESTAPI_TLS_*` 变量，默认关闭（空 cert = 明文）。文档见 [部署指南](deployment-guide.md) 的「REST API TLS / mTLS」。Docker 验收证据（含 mTLS alert 116 / 48）见命令中心任务目录的 `docker-evidence.md`。
+docker-compose.yml + docker/entrypoint.sh 新增 `PG_HA_RESTAPI_TLS_*` 变量，默认关闭（空 cert = 明文）。文档见 [部署指南](deployment-guide.md) 的「REST API TLS / mTLS」。Docker 验证里，mTLS 下无证书的连接得到 TLS alert 116，外部 CA 证书得到 alert 48。
 
 **已实现文件**：
 
@@ -51,11 +51,11 @@ docker-compose.yml + docker/entrypoint.sh 新增 `PG_HA_RESTAPI_TLS_*` 变量，
 - `crates/pg-ha-core/src/config.rs` — `RestApiTlsConfig`、`RestApiConfig.tls`、`RaftTlsConfig`
 - `crates/pg-ha-api/src/lib.rs` — 路由组装，不含传输层（不变）
 
-**代理探活（SB-21，已完成）**：TCP 代理对 `/primary`、`/replica` 的探活跟着 `restapi.tls`。未配置时仍是明文 `http://`；配置了证书后用 `https://` 和 `ca_cert`；`require_client_cert` 时出示本节点的 REST 服务端证书。
+**代理探活（#64，已完成）**：TCP 代理对 `/primary`、`/replica` 的探活跟着 `restapi.tls`。未配置时仍是明文 `http://`；配置了证书后用 `https://` 和 `ca_cert`；`require_client_cert` 时出示本节点的 REST 服务端证书。
 
 ---
 
-### 13. `/failover` 键没有 TTL —— ✅ 已修复（SB-05）
+### 13. `/failover` 键没有 TTL —— ✅ 已修复（#60）
 
 **现状（已闭合）**：`RaftDcs::set_failover_value` 现在对**非空**意图写入 `ttl: Some(lock_ttl())`，复用集群 `ttl`（leader-lease 的同一个 TTL，默认 30s，随动态 `ttl` 变化；未新增配置项）。指定的候选节点死了或从成员列表里消失时，`/failover` key 在约 `ttl` 秒后按状态机墙钟过期、被过滤出集群视图，选举回到正常「谁最健康」——不再被死 candidate 永久卡成无主。清除语义不变：抢锁成功后写空串仍清掉 key（空值不带 TTL）。  
 **落点**：
@@ -67,7 +67,7 @@ docker-compose.yml + docker/entrypoint.sh 新增 `PG_HA_RESTAPI_TLS_*` 变量，
 
 ---
 
-### 14. Raft 快照不落盘 — ✅ 已完成（SB-06）
+### 14. Raft 快照不落盘 — ✅ 已完成（#61）
 
 **已实现**：Raft 快照现在落盘到 `snapshot.json`，`new_persistent` 重启时连同 `hard_state.json`、`state_machine.json`、`raft_log.wal`、`membership.json` 一起读回。`get_current_snapshot` 因此在重启后仍能返回快照——重启之后、下一次自动快照之前，落后很多需要快照才能追上的节点不再触发 snapshot not found、不再停掉领导者的 Raft。  
 **相关文件**：
@@ -76,9 +76,9 @@ docker-compose.yml + docker/entrypoint.sh 新增 `PG_HA_RESTAPI_TLS_*` 变量，
 
 ---
 
-### 15. 成员 `conn_url` 把超级用户密码写进 Raft 日志 — ✅ 已完成（SB-07 Option A）
+### 15. 成员 `conn_url` 把超级用户密码写进 Raft 日志 — ✅ 已完成（#57）
 
-**裁定（Option A，彻底修复）**：成员 `conn_url` **不再写入超级用户密码**，`touch_member` 组装的 `conn_url` 只含 `host/port/dbname/user`，各字段过 `libpq_quote` 转义——因此密码不再进入 Raft 日志 / `raft_log.wal` / `state_machine.json` / snapshot。灾备路径（`pg_rewind`、`pg_basebackup`、rewind 前 `psql` 探测）改从本节点本地 `postgresql.superuser.password` 取对端凭据，经子进程 `PGPASSWORD` 传入（不落盘、不进 argv、日志脱敏）。要求集群所有节点 superuser 密码一致。docker 集群验证：三节点 Raft 状态 grep `password=secret` 全部 CLEAN；pg_rewind / pg_basebackup / 探测在无密码 `conn_url` 下端到端成功重新加入流复制。详见 invariants.md R3、operations-guide.md、deployment-guide.md。  
+**裁定（彻底修复）**：成员 `conn_url` **不再写入超级用户密码**，`touch_member` 组装的 `conn_url` 只含 `host/port/dbname/user`，各字段过 `libpq_quote` 转义——因此密码不再进入 Raft 日志 / `raft_log.wal` / `state_machine.json` / snapshot。灾备路径（`pg_rewind`、`pg_basebackup`、rewind 前 `psql` 探测）改从本节点本地 `postgresql.superuser.password` 取对端凭据，经子进程 `PGPASSWORD` 传入（不落盘、不进 argv、日志脱敏）。要求集群所有节点 superuser 密码一致。docker 集群验证：三节点 Raft 状态 grep `password=secret` 全部 CLEAN；pg_rewind / pg_basebackup / 探测在无密码 `conn_url` 下端到端成功重新加入流复制。详见 invariants.md R3、operations-guide.md、deployment-guide.md。  
 **相关文件**：
 
 - `crates/pg-ha-core/src/ha/helpers.rs` — 组装 `conn_url`（已去除 `password=`）
@@ -90,13 +90,18 @@ docker-compose.yml + docker/entrypoint.sh 新增 `PG_HA_RESTAPI_TLS_*` 变量，
 
 **已实现**：`synchronous_mode` 为 `"sync"` 或 `"quorum"` 时，自动选举与指定 `candidate` 的 Failover/Switchover 均强制候选属于 DCS `/sync.sync_standby`；名单缺失、空或为 `*` 时不晋升；不合格候选返回 409，`status` 为 `rejected`。权威来源仅为 DCS `/sync`。`synchronous_mode_strict` 只影响写阻塞，不参与选举。
 
-**SB-01 已补齐（同步侧）**：`maximum_lag_on_syncnode`（动态配置，单位字节，`None`=关闭）已接入——`enforce_synchronous_replication` 从 `pg_stat_replication` 读实时 lag，只有实际在流复制且 lag 在阈值内的备库才算合格并被加进 `/sync`。两阶段写入（DCS `/sync` 始终是 PG `synchronous_standby_names` 的子集，加/删对称顺序）落地；strict 用不可满足的占位名单真正阻塞写入（不是 `'*'`）。详见 [invariants.md](invariants.md) S5 与 [operations-guide.md](operations-guide.md)「两阶段过渡窗口」。
+**同步侧已补齐（#52）**：`maximum_lag_on_syncnode`（动态配置，单位字节，`None`=关闭）已接入——`enforce_synchronous_replication` 从 `pg_stat_replication` 读实时 lag，只有实际在流复制且 lag 在阈值内的备库才算合格并被加进 `/sync`。两阶段写入（DCS `/sync` 始终是 PG `synchronous_standby_names` 的子集，加/删对称顺序）落地；strict 用不可满足的占位名单真正阻塞写入（不是 `'*'`）。详见 [invariants.md](invariants.md) S5 与 [operations-guide.md](operations-guide.md)「两阶段过渡窗口」。
 
 **仍开放**：
 
-- ~~Quorum 模式的运维文档~~ ✅ 已补（SB-13 PR5）：`/wal`、mark 与 gate、僵尸主库警告、选型和 `synchronous_node_count` 取值见[运维指南](operations-guide.md#法定人数同步复制quorum)。SB-37 PR A 已落地：双重故障后回来的节点由 `pg_control_recovery()` 提供时间线下界而自动恢复，被拒投票和非最健康周期会刷新成员记录，卡住的集群在 `/replica` 上返回 503 并带原因，`GET /cluster` 有 `election` 对象；投票按前缀规则计入停在祖先 timeline 切换点之内的投票节点；失去多数派时备库不为跟随旧锁而重启 PostgreSQL。仍开放：failover 之后或成员记录已过期的投票节点回来时 `q` 暂时等于 `|V|`，SB-37 PR B 已落地：投票节点永久丢失时用 `pg-ha-ctl recover` 点名并接受丢失（`/recovery` 授权，不写 `/sync`，无 `--force`），容器测试覆盖 PG 18 和 PG 16。所有投票节点在线但 `q >= |V|` 且没有 leader 时，`recover` 提议放弃一个在线投票节点（位置最低的那个，不丢任何投票节点持有的已确认提交）；该状态本身尚未在容器里按需复现。仍开放：3 节点集群丢失主库和一个投票节点后 Raft 多数派也丢了，无法授权；X2 残余见运维指南
-- ~~**SB-11**~~ ✅ 已完成：`maximum_lag_on_failover` 已接入 `is_healthiest_node`——参照是当轮已通过资格/running/sync 闸门的候选集合（含自身）里最大的 `wal_position`，落后超阈值的候选（含自身）不参选，`wal_position` 未知者保守排除；阈值 `None`（默认）功能关闭、与接入前逐字节等价（与同步侧的 `maximum_lag_on_syncnode` 一致）
-- ~~**SB-10**~~ ✅ 已完成：`/patroni`、`/primary`、`/replica` 和 `/metrics` 的 `timeline`、`wal_position`、`replication_lag` 由 HA 循环经 `ApiSnapshot` 填充（复用 `touch_member` 的 `wal_status`，不多一次查询）。lag = leader 最后发布的位置减本节点位置（字节，最小 0，近似：写入重时最多少约一个 `loop_wait`，衡量已收到而非已应用）；主库为 0，未知为 `null` / 指标省略；`/replica?lag=` 对未知 fail-open
+- ~~Quorum 模式的运维文档~~ ✅ 已补（#92）：`/wal`、mark 与 gate、僵尸主库警告、选型和 `synchronous_node_count` 取值见[运维指南](operations-guide.md#法定人数同步复制quorum)。
+- ~~Quorum 自愈~~ ✅ 已完成（#101）：双重故障后回来的节点由 `pg_control_recovery()` 提供时间线下界而自动恢复；被拒投票和非最健康周期会刷新成员记录；卡住的集群在 `/replica` 上返回 503 并带原因，`GET /cluster` 有 `election` 对象；投票按前缀规则计入停在祖先 timeline 切换点之内的投票节点；失去多数派时备库不为跟随未确认的锁而重启 PostgreSQL。
+- ~~Quorum 恢复~~ ✅ 已完成（#102）：投票节点永久丢失时用 `pg-ha-ctl recover` 点名并接受丢失（`/recovery` 授权，不写 `/sync`，无 `--force`），容器测试覆盖 PG 18 和 PG 16。所有投票节点在线但 `q >= |V|` 且没有 leader 时，`recover` 提议放弃一个在线投票节点（位置最低的那个，不丢任何投票节点持有的已确认提交）；暂停刚当选的新主可以在容器里复现这个状态，见运维指南。
+- 仍开放：failover 之后，或成员记录已过期的投票节点回来时，`q` 暂时等于 `|V|`（PG 18 的 3 节点容器里约 15 秒），没有节点能赢得投票。窗口内丢失主库，集群就没有主库，需要 `pg-ha-ctl recover`。
+- 仍开放：3 节点集群丢失主库和一个投票节点后 Raft 多数派也丢了，无法写入授权。
+- 仍开放：幸存的备库重放过新 timeline 的 WAL 后在没有接收进程的情况下重启，发布的 timeline 偏低；知道新 timeline 的节点永远不回来时，集群仍没有主库，需要运维介入（见运维指南）。
+- ~~`maximum_lag_on_failover`~~ ✅ 已完成（#71）：已接入 `is_healthiest_node`——参照是当轮已通过资格/running/sync 闸门的候选集合（含自身）里最大的 `wal_position`，落后超阈值的候选（含自身）不参选，`wal_position` 未知者保守排除；阈值 `None`（默认）功能关闭、与接入前逐字节等价（与同步侧的 `maximum_lag_on_syncnode` 一致）
+- ~~`replication_lag`~~ ✅ 已完成（#69）：`/patroni`、`/primary`、`/replica` 和 `/metrics` 的 `timeline`、`wal_position`、`replication_lag` 由 HA 循环经 `ApiSnapshot` 填充（复用 `touch_member` 的 `wal_status`，不多一次查询）。lag = leader 最后发布的位置减本节点位置（字节，最小 0，近似：写入重时最多少约一个 `loop_wait`，衡量已收到而非已应用）；主库为 0，未知为 `null` / 指标省略；`/replica?lag=` 对未知 fail-open
 
 **相关文件**：
 
@@ -125,14 +130,14 @@ docker-compose.yml + docker/entrypoint.sh 新增 `PG_HA_RESTAPI_TLS_*` 变量，
 
 ---
 
-### 4. Failsafe —— 已裁定 NO-GO，表面代码已移除（SB-04）✅
+### 4. Failsafe —— 已裁定 NO-GO，表面代码已移除（#59）✅
 
 **裁定**：failsafe 在 pg-ha 的内嵌 RaftDcs 架构下**不适用**，已删除其误导性表面代码。
 
 Patroni 的 failsafe 为**外部 DCS**（etcd/consul）设计：DCS 挂了但 PostgreSQL 集群健康时，primary 通过 REST 向所有成员确认拓扑而不是降级。pg-ha 用**与进程同处一地的内嵌 Raft DCS**，所以：
 
 - `RaftDcs::get_cluster` 是本地读，永不返回 `Err` → failsafe 入口 `handle_dcs_error` 不可达；
-- 「无法到达共识」已由**租约到期 fencing**（见 [invariants.md](invariants.md) L5 的时间界与「租约到期围栏」小节，SB-04 称 R19）更保守地处理（primary 在 `ttl - safety_margin` 内未能续约即自我 fence，不等 DCS）。
+- 「无法到达共识」已由**租约到期 fencing**（见 [invariants.md](invariants.md) L5 的时间界与「租约到期围栏」小节）更保守地处理（primary 在 `ttl - safety_margin` 内未能续约即自我 fence，不等 DCS）。
 
 pg-ha 明确不支持外部 DCS，保留 failsafe 只会误导，故移除。
 
@@ -146,7 +151,7 @@ pg-ha 明确不支持外部 DCS，保留 failsafe 只会误导，故移除。
 
 ### 5. Proxy 连接池
 
-**现状**：`crates/pg-ha-proxy` 在健康检查（GET `/primary`、GET `/replica`，fall/rise，标记 down 时断开已有会话，默认每后端 300 连接）之后，仍是 accept → connect → 双向拷贝。没有 PgBouncer 式的事务级连接复用。  
+**现状**：`crates/pg-ha-proxy` 在健康检查（HEAD `/primary`、HEAD `/replica`，fall/rise，标记 down 时断开已有会话，默认每后端 300 连接）之后，仍是 accept → connect → 双向拷贝。没有 PgBouncer 式的事务级连接复用。  
 **目标**：支持连接复用，降低后端连接数。若前面已经有 PgBouncer，可降为 P2。
 
 **相关文件**：
@@ -160,12 +165,11 @@ pg-ha 明确不支持外部 DCS，保留 failsafe 只会误导，故移除。
 
 ### 6. CI 中的测试
 
-**现状**：`.github/workflows/ci.yml` 在每次 push 和 PR 上跑 `cargo fmt --check` 与 `cargo test --workspace`。`.github/workflows/release.yml` 仍只在 `v*` tag 上做发布构建。`make e2e` 跑 `tests/e2e/`，不进 CI（慢、容易抖，留作发布前手工门）。  
+**现状**：`.github/workflows/ci.yml` 在向 `main` 的 push 和 PR 上跑文档一致性检查（`scripts/check-docs-parity.sh`）、`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings` 和 `cargo test --workspace`。`.github/workflows/release.yml` 只在 `v*` tag 上做发布构建。`make e2e` 跑 `tests/e2e/`，不进 CI（慢、容易抖，留作发布前手工门）。  
 **还没做**：
 
-- CI 里的 clippy（`-D warnings`）
 - CI 里启动 compose 跑 e2e
-- Raft TLS 路径的集成测试
+- 多节点 Raft TLS 的集成测试（`raft_tls.rs` 的单测在 `cargo test` 里覆盖握手和成员 SAN 校验，但没有多进程的测试）
 
 ---
 
@@ -181,7 +185,7 @@ pg-ha 明确不支持外部 DCS，保留 failsafe 只会误导，故移除。
 - 请求限流
 - 管理操作审计日志（谁、何时、哪个端点）
 - CORS（若要做 dashboard）
-- `pg-ha-ctl` Basic Auth 与 REST TLS 客户端已完成（SB-08）：`--username` / `--password`（或 `PG_HA_USERNAME` / `PG_HA_PASSWORD`）发给管理接口；`--cacert` / `--cert` / `--key` 用于 HTTPS 和 mTLS。只给一半凭证或只给证书/私钥时退出码 2。
+- `pg-ha-ctl` Basic Auth 与 REST TLS 客户端已完成（#63）：`--username` / `--password`（或 `PG_HA_USERNAME` / `PG_HA_PASSWORD`）发给管理接口；`--cacert` / `--cert` / `--key` 用于 HTTPS 和 mTLS。只给一半凭证或只给证书/私钥时退出码 2。
 
 ---
 
@@ -215,12 +219,12 @@ pg-ha 明确不支持外部 DCS，保留 failsafe 只会误导，故移除。
 
 | 位置 | 内容 | 关联任务 |
 |------|------|----------|
-| ~~`crates/pg-ha-dcs/src/raft_dcs.rs`（`get_cluster`）~~ | ~~`TODO: read /failsafe key`~~ → 已移除（#4，SB-04 NO-GO） | #4 ✅ |
-| ~~`crates/pg-ha-dcs/src/raft_dcs.rs`（`set_failover_value`）~~ | ~~`ttl: None`~~ → 非空意图带集群 `ttl`（#13，SB-05） | #13 ✅ |
-| ~~`crates/pg-ha-dcs/src/store.rs`（`build_snapshot` / `new_persistent`）~~ | ~~快照只在内存，重启不加载~~ → 落盘到 `snapshot.json`、重启读回（#14，SB-06） | #14 ✅ |
-| ~~`crates/pg-ha-core/src/ha/helpers.rs`（组装 `conn_url`）~~ | ~~`password=` 进入 Raft 日志~~ → 已移除（#15，SB-07） | #15 ✅ |
-| ~~`crates/pg-ha-core/src/ha/election.rs`~~ | ~~`maximum_lag_on_failover` 未参与候选过滤~~ → 已接入 `is_healthiest_node`（SB-11） | #2 ✅ |
-| ~~REST `/patroni` `replication_lag`~~ | ~~字段始终为 0，未计算填充~~ → 已由 HA 循环填充（SB-10） | #2 ✅ |
+| ~~`crates/pg-ha-dcs/src/raft_dcs.rs`（`get_cluster`）~~ | ~~`TODO: read /failsafe key`~~ → 已移除（#4，#59 NO-GO） | #4 ✅ |
+| ~~`crates/pg-ha-dcs/src/raft_dcs.rs`（`set_failover_value`）~~ | ~~`ttl: None`~~ → 非空意图带集群 `ttl`（#13，#60） | #13 ✅ |
+| ~~`crates/pg-ha-dcs/src/store.rs`（`build_snapshot` / `new_persistent`）~~ | ~~快照只在内存，重启不加载~~ → 落盘到 `snapshot.json`、重启读回（#14，#61） | #14 ✅ |
+| ~~`crates/pg-ha-core/src/ha/helpers.rs`（组装 `conn_url`）~~ | ~~`password=` 进入 Raft 日志~~ → 已移除（#15，#57） | #15 ✅ |
+| ~~`crates/pg-ha-core/src/ha/election.rs`~~ | ~~`maximum_lag_on_failover` 未参与候选过滤~~ → 已接入 `is_healthiest_node`（#71） | #2 ✅ |
+| ~~REST `/patroni` `replication_lag`~~ | ~~字段始终为 0，未计算填充~~ → 已由 HA 循环填充（#69） | #2 ✅ |
 
 ---
 

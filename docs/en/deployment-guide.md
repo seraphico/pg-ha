@@ -6,7 +6,7 @@
 
 | Component | Minimum version | Notes |
 |-----------|-----------------|-------|
-| PostgreSQL | 14+ | Requires `pg_ctl`, `pg_basebackup`, `pg_rewind`, `pg_controldata`, and `psql`. Docker uses official `postgres` image tags; `make up` defaults to 16 |
+| PostgreSQL | 14+ | Requires `pg_ctl`, `pg_basebackup`, `pg_rewind`, `pg_controldata`, and `psql`. Docker uses official `postgres` image tags; `make up` defaults to 18 |
 | Rust | 1.99.1 | Pinned by `rust-toolchain.toml`. `edition = "2024"`, and uses if-let chains that are already stable. Nightly is not required. The Docker build image and CI use the same version |
 | Docker | 24.0+ | Containerized deployment |
 | Docker Compose | v2.20+ | Multi-node orchestration |
@@ -88,8 +88,8 @@ ls /usr/lib/postgresql/18/bin/pg_ctl
 
 # Create the pg-ha user and directories
 sudo useradd -r -m -s /bin/bash pgha
-sudo mkdir -p /var/lib/pg-ha/raft /var/lib/postgresql/16/data /etc/pg-ha
-sudo chown pgha:pgha /var/lib/pg-ha/raft /var/lib/postgresql/16/data
+sudo mkdir -p /var/lib/pg-ha/raft /var/lib/postgresql/18/data /etc/pg-ha
+sudo chown pgha:pgha /var/lib/pg-ha/raft /var/lib/postgresql/18/data
 ```
 
 ### Deploying the Binaries
@@ -133,7 +133,7 @@ ttl: 30
 retry_timeout: 10
 
 postgresql:
-  data_dir: /var/lib/postgresql/16/data
+  data_dir: /var/lib/postgresql/18/data
   bin_dir: /usr/lib/postgresql/18/bin
   listen: 0.0.0.0
   port: 5432
@@ -296,7 +296,7 @@ postgresql:
     <param_name>: <value>
 ```
 
-> **Cross-node disaster-recovery credentials (SB-07, important)**: The superuser password is **not written to DCS/Raft**. A member `conn_url` contains only host/port/dbname/user. But the three disaster-recovery paths — `pg_rewind`, `pg_basebackup` (bootstrap clone and rejoin rebuild), and the `psql` liveness probe before rewind — must connect to the **peer** node as the superuser. They take the password from this node's **local** `postgresql.superuser.password` (passed in through the child process's `PGPASSWORD`; not written to disk, not placed in argv, and redacted in logs). Therefore **`postgresql.superuser.username` / `postgresql.superuser.password` must be identical on every node in the cluster** (one superuser for the cluster); otherwise cross-node rewind / clone / probe fails because authentication fails. If `superuser.password` is left empty, these commands do not set `PGPASSWORD` and rely on local PostgreSQL authentication such as trust/peer/ident or `.pgpass`.
+> **Cross-node disaster-recovery credentials (important)**: The superuser password is **not written to DCS/Raft**. A member `conn_url` contains only host/port/dbname/user. But the three disaster-recovery paths — `pg_rewind`, `pg_basebackup` (bootstrap clone and rejoin rebuild), and the `psql` liveness probe before rewind — must connect to the **peer** node as the superuser. They take the password from this node's **local** `postgresql.superuser.password` (passed in through the child process's `PGPASSWORD`; not written to disk, not placed in argv, and redacted in logs). Therefore **`postgresql.superuser.username` / `postgresql.superuser.password` must be identical on every node in the cluster** (one superuser for the cluster); otherwise cross-node rewind / clone / probe fails because authentication fails. If `superuser.password` is left empty, these commands do not set `PGPASSWORD` and rely on local PostgreSQL authentication such as trust/peer/ident or `.pgpass`.
 
 ```yaml
 
@@ -319,7 +319,7 @@ raft:
   partner_addrs:                   # Raft addresses of the other nodes (required, at least 1)
     - <string>
   data_dir: <path>                 # persistence directory (optional). When set, writes raft_log.wal,
-                                   # hard_state.json, state_machine.json, and membership.json
+                                   # hard_state.json, state_machine.json, membership.json, and snapshot.json
   node_id: <u64>                   # explicit node ID (optional; the default is the position after sorting the addresses, plus 1)
   allow_insecure_raft: <bool>      # default false. Takes effect only when there is no tls block: Raft RPC falls back to
                                    # unauthenticated plaintext HTTP and logs a WARN at startup. Development/testing only.
@@ -400,7 +400,7 @@ The binary overrides only the fields below (`Config::apply_env_overrides`, plus 
 | `PG_HA_RESTAPI__PORT` | `restapi.port` |
 | `PG_HA_RAFT__SELF_ADDR` | `raft.self_addr` |
 | `PG_HA_LOG_FORMAT` | log format; takes precedence over YAML `log_format` (`json` is JSON; any other value is text) |
-| `RUST_LOG` | `tracing` filter directive. When unset, `pg_ha=info` is appended by default and `openraft::replication` is turned off |
+| `RUST_LOG` | `tracing` filter directive. The program always appends `pg_ha=info` and `openraft::replication=off` after it, and a later directive for the same target replaces an earlier one, so `pg_ha=debug` cannot change the level of `pg_ha`; write a more specific target such as `pg_ha_core::ha=debug` to change a level |
 
 The Docker entrypoint `docker/entrypoint.sh` is a separate layer: it **generates** `/etc/pg-ha.yml` from the variables below, and does not call the override logic in the table above. `PG_HA_RAFT_SELF` and `PG_HA_RAFT__SELF_ADDR` are not the same variable.
 
@@ -410,7 +410,9 @@ The Docker entrypoint `docker/entrypoint.sh` is a separate layer: it **generates
 | `POSTGRES_USER` / `POSTGRES_PASSWORD` | superuser and replication user (the replication user is the same as the superuser) |
 | `PGDATA` / `PG_PORT` / `PG_HA_BIN_DIR` | data directory, port, and `bin_dir` (by default, probed from `PG_MAJOR` in the image) |
 | `PG_HA_API_PORT` / `PG_HA_PROXY_RW_PORT` / `PG_HA_PROXY_RO_PORT` | API and proxy ports |
-| `PG_HA_RAFT_SELF` / `PG_HA_RAFT_PARTNERS` | this node's address, and a comma-separated list of peers |
+| `PG_HA_RAFT_SELF` / `PG_HA_RAFT_PARTNERS` / `PG_HA_RAFT_PORT` | this node's address, and a comma-separated list of peers. `PG_HA_RAFT_SELF` defaults to `<hostname>:<PG_HA_RAFT_PORT>`, and `PG_HA_RAFT_PORT` defaults to 2380 |
+| `PG_HA_LOOP_WAIT` / `PG_HA_TTL` / `PG_HA_RETRY_TIMEOUT` | the `loop_wait` / `ttl` / `retry_timeout` written to the YAML, and the `loop_wait` / `ttl` written to `bootstrap.dcs`. The entrypoint defaults are 5 / 15 / 5 (not the binary's own 10 / 30 / 10); the binary reads the same variables again at startup (see the table above) |
+| `PG_HA_WATCHDOG_MODE` / `PG_HA_WATCHDOG_DEVICE` | `watchdog.mode` (default `off`); when it is not `off` and the device file exists, the entrypoint changes the device's owner to `postgres`. The device path defaults to `/dev/watchdog` and is used only for that chown, not written to the YAML |
 | `PG_HA_RAFT_TLS_CERT` and `_KEY` / `_CA_CERT` / `_CLIENT_CERT` / `_CLIENT_KEY` | when `PG_HA_RAFT_TLS_CERT` is set, write `raft.tls` (Raft is always mTLS). `_CLIENT_CERT` / `_CLIENT_KEY` default to `_CERT` / `_KEY` |
 | `PG_HA_RAFT_ALLOW_INSECURE` | when `true` and `PG_HA_RAFT_TLS_CERT` is unset, write `raft.allow_insecure_raft: true` (plaintext Raft, development only). When neither is set, the entrypoint prints an error and exits |
 | `PG_HA_RESTAPI_TLS_CERT` and `_KEY` / `_CA_CERT` / `_REQUIRE_CLIENT_CERT` | when `PG_HA_RESTAPI_TLS_CERT` is set, write `restapi.tls` (REST API HTTPS/mTLS); leaving it unset, the default, means plaintext HTTP |
@@ -503,9 +505,10 @@ The REST management API also supports built-in HTTPS. Its configuration shape ma
 
 Proxy probes of `/primary` and `/replica` use the same `restapi.tls`. When it is unset, probes use plaintext `http://`. After `cert` + `key` are set, probes switch to `https://` and verify the server certificate with `ca_cert`. When `require_client_cert: true`, probes present this node's own REST server certificate.
 
+**Quorum votes use the same material.** With `synchronous_mode: "quorum"`, a failover candidate sends `POST /vote` to every voter over the same `restapi.tls` (HTTPS verified with `ca_cert`, and its own server certificate as the client certificate under mTLS). `POST /vote` is a modifying endpoint: when `restapi.username` / `restapi.password` are set it requires Basic Auth, and the candidate sends this node's own credentials, so every node must use the same REST credentials. The read-only `GET /wal` needs no Basic Auth. Every node must therefore reach every other node's port 8008, and every node's certificate must be accepted by every other node (with mTLS, also usable for `clientAuth`). See the [Operations Guide](operations-guide.md#quorum-synchronous-replication).
+
 **Every node's REST TLS mode must be the same**: all plaintext, all HTTPS (server-auth), or all mTLS. Mixed clusters are not supported. Each node's proxy probes every member with its own `restapi.tls`, and rewrites the scheme of the `api_url` published by the member to this node's scheme. If a member publishes a scheme that differs from this node, the log warns once for that member (`All nodes must use the same restapi.tls mode`), but behavior continues using this node's scheme. That does not make a mixed cluster actually usable.
 
-**Quorum votes use the same material.** With `synchronous_mode: "quorum"`, a failover candidate calls `GET /wal` on every voter over the same `restapi.tls` (HTTPS verified with `ca_cert`, and its own server certificate as the client certificate under mTLS). `GET /wal` needs no Basic Auth. Every node must therefore reach every other node's port 8008, and every node's certificate must be accepted by every other node (with mTLS, also usable for `clientAuth`). See the [Operations Guide](operations-guide.md#quorum-synchronous-replication).
 **Certificate requirements for proxy probes**:
 - `ca_cert` is also the CA that proxy probes use to trust server certificates. With only `cert` + `key` (server-auth TLS) and no `ca_cert`, probes trust only the system root certificates. When the certificate is issued by a private CA, every backend is marked DOWN, the proxy refuses all connections on 6432/6433, and leader election is unaffected. At startup there is one `restapi.tls is set without ca_cert` warning. The reason a probe failed (the URL and the reqwest error chain) is also logged as `Health probe failed` (at most one line every 60 seconds while the same backend keeps failing). Certificates issued by a public CA are not affected.
 - The server certificate's SAN must cover the hostname used in `raft.self_addr` (probes connect using the hostname published by the member; verification fails when that hostname is not in the SAN).
@@ -534,7 +537,7 @@ docker compose up -d
 
 The entrypoint fills `bin_dir` and `data_dir` from `PG_MAJOR` inside the container (or from `PG_HA_BIN_DIR` / `PGDATA`).
 
-The compose file in the repository is `docker-compose.yml` (development cluster, Raft TLS, scope `test-cluster`). The production example below is not a file in the repository. Save it separately before use, and include the same TLS variables as the development cluster, or change it to mount your own certificates.
+The development compose files in the repository are `docker-compose.yml` (three nodes, Raft TLS, scope `test-cluster`) and `docker-compose.5node.yml` (one primary and four standbys, container names `pg-ha5-*`). They share host ports and cannot run at the same time; start the five-node cluster with `docker compose -f docker-compose.5node.yml up -d` after `make build`. The production example below is not a file in the repository. Save it separately before use, and include the same TLS variables as the development cluster, or change it to mount your own certificates.
 
 ### Production docker-compose Example
 
@@ -570,11 +573,12 @@ services:
     networks:
       - pg-ha-net
     healthcheck:
-      # Plaintext REST (this example does not set PG_HA_RESTAPI_TLS_CERT). After restapi.tls is enabled this must be changed to HTTPS,
-      # or the health check fails forever:
-      #   server-auth TLS: ["CMD", "curl", "-sf", "--cacert", "/etc/pg-ha/tls/ca.crt", "https://localhost:8008/liveness"]
+      # The image has no curl (the official postgres image does not ship it), so use the pg-ha-ctl in the image. Plaintext REST
+      # (this example does not set PG_HA_RESTAPI_TLS_CERT). After restapi.tls is enabled this must be changed to HTTPS,
+      # or the health check fails forever (the host name must be in the server certificate's SAN):
+      #   server-auth TLS: ["CMD", "pg-ha-ctl", "--endpoint", "https://localhost:8008", "--cacert", "/etc/pg-ha/tls/ca.crt", "list"]
       #   mTLS also add:  "--cert", "/etc/pg-ha/tls/client.crt", "--key", "/etc/pg-ha/tls/client.key"
-      test: ["CMD", "curl", "-sf", "http://localhost:8008/liveness"]
+      test: ["CMD", "pg-ha-ctl", "--endpoint", "http://localhost:8008", "list"]
       interval: 5s
       timeout: 3s
       retries: 3
@@ -609,11 +613,12 @@ services:
     networks:
       - pg-ha-net
     healthcheck:
-      # Plaintext REST (this example does not set PG_HA_RESTAPI_TLS_CERT). After restapi.tls is enabled this must be changed to HTTPS,
-      # or the health check fails forever:
-      #   server-auth TLS: ["CMD", "curl", "-sf", "--cacert", "/etc/pg-ha/tls/ca.crt", "https://localhost:8008/liveness"]
+      # The image has no curl (the official postgres image does not ship it), so use the pg-ha-ctl in the image. Plaintext REST
+      # (this example does not set PG_HA_RESTAPI_TLS_CERT). After restapi.tls is enabled this must be changed to HTTPS,
+      # or the health check fails forever (the host name must be in the server certificate's SAN):
+      #   server-auth TLS: ["CMD", "pg-ha-ctl", "--endpoint", "https://localhost:8008", "--cacert", "/etc/pg-ha/tls/ca.crt", "list"]
       #   mTLS also add:  "--cert", "/etc/pg-ha/tls/client.crt", "--key", "/etc/pg-ha/tls/client.key"
-      test: ["CMD", "curl", "-sf", "http://localhost:8008/liveness"]
+      test: ["CMD", "pg-ha-ctl", "--endpoint", "http://localhost:8008", "list"]
       interval: 5s
       timeout: 3s
       retries: 3
@@ -648,11 +653,12 @@ services:
     networks:
       - pg-ha-net
     healthcheck:
-      # Plaintext REST (this example does not set PG_HA_RESTAPI_TLS_CERT). After restapi.tls is enabled this must be changed to HTTPS,
-      # or the health check fails forever:
-      #   server-auth TLS: ["CMD", "curl", "-sf", "--cacert", "/etc/pg-ha/tls/ca.crt", "https://localhost:8008/liveness"]
+      # The image has no curl (the official postgres image does not ship it), so use the pg-ha-ctl in the image. Plaintext REST
+      # (this example does not set PG_HA_RESTAPI_TLS_CERT). After restapi.tls is enabled this must be changed to HTTPS,
+      # or the health check fails forever (the host name must be in the server certificate's SAN):
+      #   server-auth TLS: ["CMD", "pg-ha-ctl", "--endpoint", "https://localhost:8008", "--cacert", "/etc/pg-ha/tls/ca.crt", "list"]
       #   mTLS also add:  "--cert", "/etc/pg-ha/tls/client.crt", "--key", "/etc/pg-ha/tls/client.key"
-      test: ["CMD", "curl", "-sf", "http://localhost:8008/liveness"]
+      test: ["CMD", "pg-ha-ctl", "--endpoint", "http://localhost:8008", "list"]
       interval: 5s
       timeout: 3s
       retries: 3
@@ -693,7 +699,7 @@ For the development cluster, run `make up` directly and do not use this example.
 | Port | Protocol | Direction | Purpose |
 |------|----------|-----------|---------|
 | 5432 | TCP | Inbound | PostgreSQL client connections (direct) |
-| 8008 | HTTP or HTTPS | Inbound | REST API (health checks and `GET /wal`, which quorum votes read, require no authentication; management endpoints require Basic Auth when `restapi.username` is set). `restapi.tls` can be set to enable HTTPS / mTLS; when unset, the API is plaintext HTTP |
+| 8008 | HTTP or HTTPS | Inbound | REST API (health checks and the read-only `GET /wal` require no authentication; management endpoints, including the quorum vote `POST /vote`, require Basic Auth when `restapi.username` is set). `restapi.tls` can be set to enable HTTPS / mTLS; when unset, the API is plaintext HTTP |
 | 2380 | HTTPS (mTLS) | Between nodes | Raft RPC. Always mTLS; only certificates whose SAN matches a cluster member host are accepted. Falls back to plaintext HTTP only with `allow_insecure_raft: true` (development only) |
 | 6432 | TCP | Inbound | Proxy RW (routes to the Primary) |
 | 6433 | TCP | Inbound | Proxy RO (load-balances to Replicas) |

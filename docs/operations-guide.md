@@ -169,7 +169,7 @@ pg_ha_pending_restart 0
 pg_ha_is_paused 0
 ```
 
-Failsafe 在 pg-ha 的内嵌 RaftDcs 下不适用，已移除（SB-04 NO-GO），因此没有 `pg_ha_failsafe_active` 指标。无法到达共识的场景由租约到期 fencing（见 [invariants.md](invariants.md) L5 /「租约到期围栏」）处理。见 [TODO #4](TODO.md)。
+Failsafe 在 pg-ha 的内嵌 RaftDcs 下不适用，已移除，因此没有 `pg_ha_failsafe_active` 指标。无法到达共识的场景由租约到期 fencing（见 [invariants.md](invariants.md) L5 /「租约到期围栏」）处理。见 [TODO #4](TODO.md)。
 
 ---
 
@@ -277,7 +277,7 @@ pg_rewind succeeded; removed the rewind-check marker
 
 正常 switchover 没有分叉，pg_rewind 报 `no rewind required`。所以每次 switchover 后旧主都会多一次「以备库启动 → 停库 → pg_rewind → 再启动」，期间短暂不可用于只读流量。在这次检查完成之前，以旧主为 candidate 的反向 switchover / failover 会被拒绝（409，`Candidate '<old>' has a rewind-check marker (not yet verified with pg_rewind)`），等日志出现 `pg_rewind succeeded` 后再发。
 
-> **凭据来源（SB-07）**：`pg_rewind` 与 rewind 前的 `psql` 存活探测都要以**超级用户**身份连到当前主库。成员 `conn_url` **不含密码**（只有 host/port/dbname/user，密码不落 DCS），这些命令改从本节点**本地** `postgresql.superuser.password` 取密码，经子进程 `PGPASSWORD` 传入。因此**每个节点的 `postgresql.superuser.password` 必须与集群其它节点一致**（集群同一 superuser），否则 rewind / 探测会连不上对端主库。日志里连接串经 `redact_connstr` 脱敏为 `password=***`，密码不出现在命令行参数或磁盘上。密码为空时不设 `PGPASSWORD`（等价于 trust/peer/ident 认证）。
+> **凭据来源**：`pg_rewind` 与 rewind 前的 `psql` 存活探测都要以**超级用户**身份连到当前主库。成员 `conn_url` **不含密码**（只有 host/port/dbname/user，密码不落 DCS），这些命令改从本节点**本地** `postgresql.superuser.password` 取密码，经子进程 `PGPASSWORD` 传入。因此**每个节点的 `postgresql.superuser.password` 必须与集群其它节点一致**（集群同一 superuser），否则 rewind / 探测会连不上对端主库。日志里连接串经 `redact_connstr` 脱敏为 `password=***`，密码不出现在命令行参数或磁盘上。密码为空时不设 `PGPASSWORD`（等价于 trust/peer/ident 认证）。
 
 ---
 
@@ -309,11 +309,11 @@ curl -u admin:secret -X POST http://localhost:8008/failover \
 > - **未开 sync**：Failover 可能丢失尚未复制到副本的 WAL。Primary 仍可达时请优先 Switchover。
 > - **已开 sync**：切到 `/sync` 名单内节点时，已向客户端确认的提交应仍在新主上；若名单为空或候选不合格，系统宁可不切换，也不会为了可用性抬升异步副本。
 
-### `/failover` key 的 TTL（意图有效期，SB-05）
+### `/failover` key 的 TTL（意图有效期）
 
 switchover / failover 把意图写进 DCS `/failover` key；正常路径里，有人抢到 leader lock 之后这个 key 被清空（写空串）。但指定的 candidate 在抢锁之前死掉、或写下之后从成员列表里消失时，清除那一步永远跑不到，旧的实现里这个 key 没有 TTL、会**永久**留下，其他节点一直让位给这个拿不到锁的 candidate——集群可能一直无主，哪怕 Raft 仍有多数派。健康集群里发出的手动意图也会一直滞留，直到以后某次选举才"借尸还魂"。
 
-SB-05 起，`/failover` key 复用集群的 **`ttl`**（leader-lease 的同一个 TTL，默认 30s，随 `PATCH /config` 的动态 `ttl` 变化；**不是新增配置项**）：
+`/failover` key 复用集群的 **`ttl`**（leader-lease 的同一个 TTL，默认 30s，随 `PATCH /config` 的动态 `ttl` 变化；**不是新增配置项**）：
 
 - 一条 **非空**意图最多有效约 `ttl` 秒。指定的 candidate 若在这个窗口内没有接管，key 到期自动消失，集群回到正常「谁最健康」选举，不会再被一个死掉的 candidate 永久卡住无主。
 - **清除**语义不变：抢锁成功后写空串仍然把 key 清掉（空值不带 TTL，读出来也不解析成意图）。
@@ -415,7 +415,7 @@ curl -u admin:secret -X PUT http://localhost:8008/config \
 | 同步复制参数 | Primary 下一 cycle：改 PG + 写 DCS `/sync`（两阶段） | `synchronous_mode`, `synchronous_mode_strict`, `synchronous_node_count`, `maximum_lag_on_syncnode` |
 | PG reload 参数 | 自动执行 `pg_ctl reload` | `work_mem`, `effective_cache_size` |
 | PG restart 参数 | 设置 `pending_restart` 标志，不自动重启 | `max_connections`, `shared_buffers`, `wal_level`, `max_wal_senders` |
-| `failsafe_mode` | 向后兼容保留但为 **no-op**（RaftDcs 下 failsafe 不适用，SB-04 NO-GO） | 见 [TODO #4](TODO.md) |
+| `failsafe_mode` | 向后兼容保留但为 **no-op**（RaftDcs 下 failsafe 不适用） | 见 [TODO #4](TODO.md) |
 | `standby_cluster` | 下一 cycle：持锁节点改为跟随远端 | 见下文「Standby cluster」 |
 
 对于需要 restart 的参数，需手动执行：
@@ -504,12 +504,12 @@ pg-ha 在每个 HA cycle 中（仅 Primary 执行）：
 
 ### 两阶段过渡窗口
 
-DCS `/sync` 名单与 PG 的 `synchronous_standby_names` 不是一次写完，而是按固定顺序分两步写，保证**任意时刻 DCS `/sync` 都是 PG `synchronous_standby_names` 的子集**（不变量 S5）。顺序是对称的：
+DCS `/sync` 名单与 PG 的 `synchronous_standby_names` 不是一次写完，而是按固定顺序分两步写，保证**任意时刻 DCS `/sync` 都是 PG `synchronous_standby_names` 的子集**（不变量 [S5](invariants.md)）。顺序是对称的：
 
 - **加入一个备库**：先把它写进 PG 的 `synchronous_standby_names`，确认它的 `flush_lsn` 已追上（达到 PG 名单变更那一刻记录的 Primary flush LSN，且在 `maximum_lag_on_syncnode` 之内）之后，才把它写进 DCS `/sync`
 - **移除一个备库**：先把它从 DCS `/sync` 删掉，再把它从 PG 的 `synchronous_standby_names` 删掉
 
-这样即使某个 cycle 在两步之间被打断，`/sync` 也绝不会指向一个 PG 还没真正在等它、或已经不等它的备库。副作用是存在一个**过渡窗口**：新 promote 的主库首个 cycle 会先发布空的（或只含自己的）`/sync`，等备库逐个追上后再补进去；期间 `/sync` 可能短暂收缩甚至为空。按 S5，`/sync` 为空时**不允许任何节点晋升**——此时 Failover / Switchover 被暂时禁止，但这是安全的：宁可短时间没有合格继任者，也不会把一个还没确认同步的节点抬成主库而丢数据。窗口会在备库追上后自动闭合。
+这样即使某个 cycle 在两步之间被打断，`/sync` 也绝不会指向一个 PG 还没真正在等它、或已经不等它的备库。副作用是存在一个**过渡窗口**：新 promote 的主库首个 cycle 会先发布空的（或只含自己的）`/sync`，等备库逐个追上后再补进去；期间 `/sync` 可能短暂收缩甚至为空。按 [S5](invariants.md)，`/sync` 为空时**不允许任何节点晋升**——此时 Failover / Switchover 被暂时禁止，但这是安全的：宁可短时间没有合格继任者，也不会把一个还没确认同步的节点抬成主库而丢数据。窗口会在备库追上后自动闭合。
 
 ### 场景分析
 
@@ -586,7 +586,7 @@ leader 上的 Quorum 执行器（`ha/quorum_sync.rs`）维护 V、q 和 n。V �
 
 节点申请 leader 锁之前，必须先赢得一次实时投票（`ha/vote.rs`、`quorum/round.rs`）：
 
-1. 候选节点从 PostgreSQL 读自己的 WAL 位置和 timeline，并向每个「状态为 `Running` 且有 API URL」的投票节点发 `POST /vote`（SB-40，见下一节）。单个请求最多 2 秒，整轮最多 3 秒。读自己的 WAL 与这一轮并发进行，所以整次投票最多 3 秒。
+1. 候选节点从 PostgreSQL 读自己的 WAL 位置和 timeline，并向每个「状态为 `Running` 且有 API URL」的投票节点发 `POST /vote`（见下一节）。单个请求最多 2 秒，整轮最多 3 秒。读自己的 WAL 与这一轮并发进行，所以整次投票最多 3 秒。
 2. 出现下列任一情况投票被拒：候选不在 V 里；任何应答的节点不在恢复中（说明有可写 Primary 存活）；有投票节点在更新的 timeline 上；同一 timeline 上有投票节点比候选更靠前；在候选 timeline 上应答的其它投票节点少于 `q` 个。在更旧 timeline 上的投票节点不计票。连不上的投票节点就是没有应答。
 3. 所有失败都是「拒绝」，不是错误。候选保持 follower，下个周期再试，不拿锁：宁可没有主库，也不丢提交。设置了 `maximum_lag_on_failover` 时，用同一批实时值再检查一次。
 4. 一个投票节点都联系不上时，日志输出 WARN，提示检查 `restapi.tls`、`ca_cert` 和客户端证书。
@@ -640,7 +640,7 @@ curl -u admin:secret -X PATCH http://localhost:8008/config \
 ```
 
 - 所有节点必须已经运行相同版本的 pg-ha（见下文）。先在每个节点上检查 `GET /wal`。
-- **从 async 启用时的写入顺序**（SB-36）：leader 先把 `/sync` 写成 `(V, q = |V| − n)`，再把 PostgreSQL 设为 `ANY n (V)`。切换后主库立刻挂掉，候选节点仍能赢得投票。两次写之间崩溃，只剩 PostgreSQL 这一步。（反过来的顺序会在 DCS 还不知道投票节点时就确认 quorum 提交。）从 `"sync"` 切过来时，执行器先用一次写入把 `/sync` 改成 `kind: quorum`，再把 `FIRST n (...)` 改写成 `ANY n (...)`。
+- **从 async 启用时的写入顺序**：leader 先把 `/sync` 写成 `(V, q = |V| − n)`，再把 PostgreSQL 设为 `ANY n (V)`。切换后主库立刻挂掉，候选节点仍能赢得投票。两次写之间崩溃，只剩 PostgreSQL 这一步。（反过来的顺序会在 DCS 还不知道投票节点时就确认 quorum 提交。）从 `"sync"` 切过来时，执行器先用一次写入把 `/sync` 改成 `kind: quorum`，再把 `FIRST n (...)` 改写成 `ANY n (...)`。
 - 做计划内的破坏性操作（维护、switchover、停节点）之前，先等 leader 的 `GET /cluster` 显示 `sync.settled: true`。
 - **关闭**（`"async"` 或 `"sync"`）：只要 `/sync` 还是 `kind: quorum`，执行器就继续运行。切换开始时只要 `/sync` 的 `q < |V|`，退出过程中 `/sync` 就不会写成 `q ≥ |V|`，候选节点始终能赢得投票，没有无 leader 的窗口。如果开始时 `/sync` 已经是 `q ≥ |V|`（例如旧版本在退出中途留下的状态），窗口依然存在。切到 `"async"` 时，它先清空 `synchronous_standby_names`，此时 `/sync` 仍保持 `q < |V|`；然后等 V 里的每个投票节点都追上了清空之后取的标记，才做交接：一次写入 `(V = {}, q = 0)`（已经是 priority 的形式，没有第二次写）。交接前 `/sync` 不变，`GET /cluster` 的 `sync.settled` 为 `false`，leader 限频输出 WARN 日志并列出落后的投票节点。某个投票节点宕机且一直追不上时，交接会一直等下去，需要运维介入：把这个投票节点恢复起来（之后交接会自动完成），或者把 `synchronous_mode` 改回 `"quorum"`，继续留在 quorum。目前还不支持从运行中的集群移除成员。切到 `"sync"` 时，它一次写入 `(V*, min(q, max(q*, |V* ∖ caught_up|)))`，只在这个 `q` 小于 `|V*|` 时才写，否则等待；等 V 等于名单、名单长度等于 `n`、`q` 为 0 之后，交给 priority 的代码。保证：在 quorum 下已确认的提交，在切换过程中都保留，因为交接要等所有投票节点追上才做。切到 `"async"` 时代价是交接可能在投票节点宕机期间一直等待。切换之后的提交遵循新模式：`"async"` 下不保证，`"sync"` 下按 priority 规则。
 
@@ -669,22 +669,22 @@ count 越大，提交延迟越高（取第 n 快的投票节点），也要有�
 quorum 模式下，leader 在下列情况出现时输出 WARN，情况持续时每 30 个执行器周期再输出一次：
 
 - `synchronous_node_count is 1 with <k> eligible voters; a failover then needs almost every voter online (raise synchronous_node_count)`：`n = 1` 且合格投票节点有 3 个或更多。
-- `synchronous_mode quorum without a watchdog (watchdog.mode is off): a hung primary is not fenced (zombie-primary risk)`：`watchdog.mode` 为 `off`（默认；另外两个值是 `automatic` 和 `required`）。quorum 不要求必须有看门狗，没有看门狗也不会拒绝运行（D12）。这条 WARN 仍然保留：卡住的主库自己不会被围栏，投票节点围栏之后只是它的提交会阻塞，PostgreSQL 仍在运行；见下面的僵尸主库一节。
+- `synchronous_mode quorum without a watchdog (watchdog.mode is off): a hung primary is not fenced (zombie-primary risk)`：`watchdog.mode` 为 `off`（默认；另外两个值是 `automatic` 和 `required`）。quorum 不要求必须有看门狗，没有看门狗也不会拒绝运行。这条 WARN 仍然保留：卡住的主库自己不会被围栏，投票节点围栏之后只是它的提交会阻塞，PostgreSQL 仍在运行；见下面的僵尸主库一节。
 - `every eligible voter is tagged nofailover; they vote but none of them can be elected`：所有合格投票节点都带 `nofailover`。
 
 #### 保证覆盖什么
 
 - 保证从 quorum 生效时开始：PostgreSQL 的 `ANY n (V)` 已生效，且 `/sync` 里是对应的 `(V, q)`。在此之前、异步模式下提交的数据不在保证范围内。计划内的模式切换是人的操作，failover 是故障，这个保证针对的是后者。
 - 它覆盖已确认的提交：客户端收到 COMMIT 且没有警告。被取消等待的提交不在其内（见下一节）。
-- 投票读取 WAL 位置时，旧主可能还在确认提交（`quorum.rs` 的 SI-3 不再依赖旧主自己停下）。SB-40 起由投票节点保证：先停止从旧主复制并确认，再读 WAL 位置并应答。HA 循环在运行时，租约围栏（不变量 L5）仍会让旧主更早停下；循环停摆时，已有 `q` 个投票节点围栏之后，旧主就拿不到 `n` 个确认。
+- 投票读取 WAL 位置时，旧主可能还在确认提交（`quorum.rs` 不再依赖旧主自己停下）。现在由投票节点保证：先停止从旧主复制并确认，再读 WAL 位置并应答。HA 循环在运行时，租约围栏（不变量 [L5](invariants.md)）仍会让旧主更早停下；循环停摆时，已有 `q` 个投票节点围栏之后，旧主就拿不到 `n` 个确认。
 - `synchronous_mode_strict: false` 时，没有合格备库，执行器会退到空名单（异步）。这段时间的提交不在保证范围内，而且 `/sync` 为空时不会自动晋升任何节点。
 
 #### 僵尸主库或被隔离的旧主库
 
 旧 Primary 与投票节点失联，或进程卡住，而其它节点选出了新主，在被围栏之前它就是僵尸主库。
 
-- **围栏。** HA 循环还在运行时，续不上锁的主库会在租约结束前自己围栏（immediate stop），比其它节点等待的锁过期时间更早。进程卡住（SIGSTOP、虚拟机冻结、循环被阻塞）时它做不到，PostgreSQL 继续运行并可写。看门狗是唯一能重置主机的办法，默认仍是 `watchdog.mode: off`，建议 quorum 集群配置 `automatic` 或 `required`，但不是必需（D12）。
-- **投票节点的围栏（SB-40）。** 投票节点应答 `POST /vote` 之前先停止从旧主复制并确认。候选节点凑够 `q` 个投票后，最多只剩 `|V| − q − 1`（小于 `n`）个备库还在从僵尸主库复制，僵尸主库拿不到 `n` 个确认，它的 COMMIT 阻塞。在这之前它收到的确认，都来自持有该提交的投票节点，而候选节点或某个被围栏的投票节点一定持有它（`n + q + 1 > |V|`），候选节点的 WAL 位置不会落在这笔提交之前。
+- **围栏。** HA 循环还在运行时，续不上锁的主库会在租约结束前自己围栏（immediate stop），比其它节点等待的锁过期时间更早。进程卡住（SIGSTOP、虚拟机冻结、循环被阻塞）时它做不到，PostgreSQL 继续运行并可写。看门狗是唯一能重置主机的办法，默认仍是 `watchdog.mode: off`，建议 quorum 集群配置 `automatic` 或 `required`，但不是必需。
+- **投票节点的围栏。** 投票节点应答 `POST /vote` 之前先停止从旧主复制并确认。候选节点凑够 `q` 个投票后，最多只剩 `|V| − q − 1`（小于 `n`）个备库还在从僵尸主库复制，僵尸主库拿不到 `n` 个确认，它的 COMMIT 阻塞。在这之前它收到的确认，都来自持有该提交的投票节点，而候选节点或某个被围栏的投票节点一定持有它（`n + q + 1 > |V|`），候选节点的 WAL 位置不会落在这笔提交之前。
 - **僵尸主库上的客户端会看到什么。** COMMIT 要等 `n` 个投票节点，没有人会应答，所以一直挂起。僵尸主库上的其它会话已经能读到这一行，因为 PostgreSQL 在等待结束之前就让提交在本地可见。如果客户端取消等待，或主库被关闭，PostgreSQL 会让 COMMIT 返回，并带警告 “The transaction has already committed locally, but might not have been replicated to the standby”，参见 PostgreSQL 社区对[同步复制边界情况](https://wiki.postgresql.org/wiki/PgCon_2020_Developer_Unconference/Edge_cases_of_synchronous_replication_in_HA_solutions)的讨论。这笔提交没有被投票节点确认，可能丢失。请把这个警告当作结果未知。僵尸主库上的读也可能看不到新主上的提交。
 - **为什么已确认的提交仍然有保证。** 这类提交只有在 `n` 个投票节点刷盘之后才算确认。新主当选的前提是候选节点看到 `q` 个不领先于它的投票节点，并且只要有应答的节点是可写 Primary，投票就被拒绝。按上面的交集论证，新主拥有所有已确认的提交。分裂之后僵尸主库写的提交，不可能被已经跟随新主的投票节点确认。
 - **仍然存在的限制。** (1) 围栏要等候选节点开始选举：在此之前僵尸主库还能拿到确认，这些提交由持有它的投票节点保证不丢。容器测试（3 和 5 节点、`n` 为 1 和 2、7 次 SIGSTOP）里，僵尸主库的最后一次确认比新主出现早 0.2 到 1.1 秒，新主出现之后确认 0 次，丢失已确认的提交 0 笔；之后它的写一直阻塞，没有超时。(2) 僵尸主库上的 PostgreSQL 仍在运行：本地读写、被取消等待的提交（见上）都还在，只有看门狗或人工停库才能结束它。(3) 无法确认围栏的投票节点（超时、PostgreSQL 低于 13）不计票，太多时不会 failover。(4) 围栏过的投票节点在有 leader 持锁之前不复制；旧主在锁过期之后回来时，它们改回跟随旧主，每次重启一次 PostgreSQL。(5) 只适用于 quorum；`sync` 和 async 不调用 `/vote`，也没有这层保证。
@@ -709,7 +709,7 @@ quorum 模式下，leader 在下列情况出现时输出 WARN，情况持续时�
 
 `+5s` 到 `+20s` 之间是窗口：先是 `q = |V|`（`+5s`），随后 `/sync` 被清空（`+15s`，`voters` 为空时 `settled` 为 `true` 只是空集合的巧合，此时没有任何节点可以被提升），投票节点回来后（`+20s`）要再过一个周期 `n` 才变回 1。`+0s` 一行是旧主留下的 `/sync`（新主还没写）。
 
-SB-36 已经关闭的情况不受影响：启用 quorum 和投票节点短暂离线，不再出现这个窗口。
+已经关闭的情况不受影响（#90）：启用 quorum 和投票节点短暂离线，不再出现这个窗口。
 
 **leader 还在时**，pg-ha 拒绝 switchover 和带 `candidate` 的 failover（409，不放锁、不 demote），信息形如 `quorum not settled: failover is impossible until q is relaxed (q=2, voters=2, n=1)`。在线的其它投票节点少于 `q` 个时也拒绝：`not enough voters online for the candidate to win the vote`。`q > |V| − n` 期间 leader 输出 WARN `failover is not possible until q is relaxed`（每 30 个周期一次）。请看 leader 的 `GET /cluster` 里的 `sync.settled`，等它变成 `true`。
 
@@ -722,7 +722,7 @@ SB-36 已经关闭的情况不受影响：启用 quorum 和投票节点短暂离
 - 备库的 `/replica` 返回 503，带原因 `cluster has no leader and the election is stuck`（见「Replica 检查」），`GET /cluster` 里 `election.leaderless_stuck` 为 `true`。
 - 如果 `q < |V|`，原因不同：在线并能应答的投票节点少于 `q` 个。投票节点回来、彼此之间 `GET /wal` 通了之后会自己恢复。
 
-没用的操作（从代码得出，重启一项有容器测试佐证）：重启任意节点上的 pg-ha 或 PostgreSQL；重启旧主（容器测试里 214 秒后集群仍然没有主库，`/sync` 不变）；`POST /failover`（指定 candidate 时返回 409，不指定时投票仍然拒绝）；`POST /switchover`（需要 leader）；用 `PUT` / `PATCH /config` 改成别的 `synchronous_mode`（执行器只在 leader 上运行，而带投票节点的 quorum `/sync` 会让投票和成员规则一直生效，不管模式写什么）。`/sync` 只有 leader 会写（不变量 C2）。没有任何 REST 端点或 CLI 命令写 `/sync`。投票节点永久丢失时有用的是下面的 `pg-ha-ctl recover`：它写一次性的 `/recovery` 授权，不写 `/sync`。
+没用的操作（从代码得出，重启一项有容器测试佐证）：重启任意节点上的 pg-ha 或 PostgreSQL；重启旧主（容器测试里 214 秒后集群仍然没有主库，`/sync` 不变）；`POST /failover`（指定 candidate 时返回 409，不指定时投票仍然拒绝）；`POST /switchover`（需要 leader）；用 `PUT` / `PATCH /config` 改成别的 `synchronous_mode`（执行器只在 leader 上运行，而带投票节点的 quorum `/sync` 会让投票和成员规则一直生效，不管模式写什么）。`/sync` 只有 leader 会写（不变量 [C2](invariants.md)）。没有任何 REST 端点或 CLI 命令写 `/sync`。投票节点永久丢失时有用的是下面的 `pg-ha-ctl recover`：它写一次性的 `/recovery` 授权，不写 `/sync`。
 
 **自愈选举也在这个窗口内开始。** failover 或节点回来之后，让无主集群自愈的那次选举，选出的新 leader 在接下来约 15 秒里没有候选能赢得投票（`q` 等于 `|V|`，随后 `/sync` 为空）。如果新 leader 在这段时间内被隔离（fence）或丢失，集群就像上面说的那样一直没有主库。常见原因是一次停顿让 leader 超过 `ttl − watchdog.safety_margin` 没能续锁（开发集群 ttl 15 秒、margin 5 秒，是 10 秒；默认值是 25 秒）：leader 记录 `Leader lease expired before the lock renewal completed` 并停掉 PostgreSQL，或者 DCS 写入失败，记录 `DCS write timed out`。宿主机或虚拟机暂停、挂起恢复、时钟跳变都会这样。容器测试（3 节点，PG 18）里，在新主库出现 8 秒后暂停容器 6 到 25 秒，6 次里 6 次集群没有主库；在它出现 35 秒后（窗口已关闭）暂停同样的时间，集群自己恢复了。没有停顿时，自愈测试 (c) 跑了 51 次，全部自愈。已确认的提交不会丢。
 
@@ -752,11 +752,11 @@ To accept this loss, run:
 
 **自动恢复：双重故障后回来的节点。** 主库被杀，新晋升的主库在它的 end-of-recovery checkpoint 完成之前也被杀，两个节点再启动。第二个节点以没有上游的备库启动，它的 `pg_control` 检查点还在旧时间线，pg-ha 过去因此发布旧的时间线，把它当成落后的节点，选举一直拿不到证据。现在 pg-ha 还读 `pg_control_recovery()` 的 `min_recovery_end_timeline` / `min_recovery_end_lsn`：重放位置达到这个 LSN 时，它记录的时间线才算数（只作下界，只会少报，不会多报）。PG 18 的容器测试（3 节点和 5 节点）里这个节点显示 `min_recovery_end_timeline = 2`，集群在没有任何命令的情况下选出主库，写入端确认过的行一行不丢。同一次修复让被拒绝投票和「不是最健康节点」的周期也刷新成员记录，让这类备库不会因记录过期而不被算作投票节点，并把这种启动后的备库标成 `replica`（以前是 `uninitialized`）。
 
-**投票如何计较旧 timeline 上的节点（前缀规则）。** 候选在 timeline `T` 上时，在较旧 timeline 上的投票节点通常不计票（不同 timeline 的 LSN 不能比较）。例外：候选自己的 `pg_wal/<T>.history` 写明那条 timeline 是它的祖先、在切换点 `S` 结束，而该投票节点的实时位置 `<= S`。这时它的 WAL 是候选 WAL 的前缀，候选拥有它可能确认过的一切，所以算一票。PG 18 的 3 节点容器测试里，第二次被杀的新主（timeline 3）回来时，唯一的另一个投票节点还停在 timeline 2 的切换点上，靠这条规则集群在 12 秒内自己选出主库，已确认的行一行不丢。超过 `S` 的节点、timeline 不在候选历史里的节点照旧不计票；更新 timeline 上的节点照旧拒绝。只有候选在最新 timeline 上（D6）时才用这条规则，用了 `pg-ha.accept_timeline_loss` 覆盖或历史文件读不出时不用。
+**投票如何计较旧 timeline 上的节点（前缀规则）。** 候选在 timeline `T` 上时，在较旧 timeline 上的投票节点通常不计票（不同 timeline 的 LSN 不能比较）。例外：候选自己的 `pg_wal/<T>.history` 写明那条 timeline 是它的祖先、在切换点 `S` 结束，而该投票节点的实时位置 `<= S`。这时它的 WAL 是候选 WAL 的前缀，候选拥有它可能确认过的一切，所以算一票。PG 18 的 3 节点容器测试里，第二次被杀的新主（timeline 3）回来时，唯一的另一个投票节点还停在 timeline 2 的切换点上，靠这条规则集群在 12 秒内自己选出主库，已确认的行一行不丢。超过 `S` 的节点、timeline 不在候选历史里的节点照旧不计票；更新 timeline 上的节点照旧拒绝。只有候选在最新 timeline 上（见 [invariants.md](invariants.md) 1a「D6」）时才用这条规则，用了 `pg-ha.accept_timeline_loss` 覆盖或历史文件读不出时不用。
 
 **失去多数派时备库不重启。** 备库只在它要跟随的 leader 锁得到确认时，才为了改 `primary_conninfo` 而重启（或停止）PostgreSQL：本地 Raft 节点看得到一个有多数派的 leader，上游节点能应答 `GET /wal`，并且锁持有者报告 `pg_in_recovery=false`。否则 PostgreSQL 保持运行，每分钟一条 WARN `Not restarting PostgreSQL to follow <node>: <原因>`，下一个周期再试。这样，在多数节点挂掉、本地只读到已死节点的旧锁时，备库不会因为重启丢掉它已流复制到的 timeline。
 
-**这个修复覆盖不到的情况（X2 残余）**：幸存的备库已经重放了新时间线的 WAL，之后在没有接收进程的情况下重启，`pg_control_recovery()` 仍然是旧时间线，它发布的时间线偏低。偏低只会让它在选举里输给知道更多的节点，或被拒绝，不会造成丢提交；但如果知道新时间线的节点永远不回来，这些备库没有证据可用，集群仍然没有主库，这时 `/replica` 会按上面的规则变成 503，需要运维介入。如果晋升之后所有幸存的投票节点都在没有上游的情况下重启过，它们要等到下一个 restartpoint（最长 `checkpoint_timeout`，默认 5 分钟）把检查点 timeline 推进到新 timeline 之后，才会发布正确的 timeline，自愈可能要等这么久。
+**这个修复覆盖不到的情况（尚未覆盖的残余）**：幸存的备库已经重放了新时间线的 WAL，之后在没有接收进程的情况下重启，`pg_control_recovery()` 仍然是旧时间线，它发布的时间线偏低。偏低只会让它在选举里输给知道更多的节点，或被拒绝，不会造成丢提交；但如果知道新时间线的节点永远不回来，这些备库没有证据可用，集群仍然没有主库，这时 `/replica` 会按上面的规则变成 503，需要运维介入。如果晋升之后所有幸存的投票节点都在没有上游的情况下重启过，它们要等到下一个 restartpoint（最长 `checkpoint_timeout`，默认 5 分钟）把检查点 timeline 推进到新 timeline 之后，才会发布正确的 timeline，自愈可能要等这么久。
 
 **手工恢复：`pg-ha-ctl recover`。** 适用于投票节点永久丢失（节点被销毁、磁盘丢失）、投票凑不齐 `q` 票而集群没有主库的情况。它不写 `/sync`，没有 `--force`。由运维点名丢失的投票节点，集群状态与解释时不一致就拒绝。
 1. 不带参数的 `pg-ha-ctl recover` 只读。它向每个成员读 `GET /wal`（不发 `POST /vote`，那会隔离投票节点），打印四种结论之一，并给出退出码：0 无事可做（leader 锁存在），3 集群会自己恢复（正常投票已经能通过，等待即可），4 被拒绝（打印原因：没有锁的可写主库、pause 模式、`/config` 无效、没有投票节点有资格参选、仍在线且更靠前的投票节点无资格参选）或需要确认，1 错误，2 用法错误。需要确认时，它打印候选、要声明丢失的投票节点、风险和带 digest 的完整执行命令：
@@ -898,9 +898,9 @@ bootstrap:
 
 ### 当前范围与限制
 
-- 已实现：动态开启/关闭、自动计算 `synchronous_standby_names`（`"sync"` 用 Priority / `FIRST N`，`"quorum"` 用 `ANY N`）、节点变动时自动更新、两阶段写入（DCS `/sync` 始终是 PG 名单的子集）、`maximum_lag_on_syncnode` lag 门槛、「实际正在流复制」筛选（必须出现在 `pg_stat_replication`）、strict 用不可满足的占位名单真正阻塞写入（不是 `'*'`）、发布 DCS `/sync`、`/sync` `/async` 健康检查、Failover / Switchover 时强制 `/sync` 成员资格、quorum 模式与 failover 时的实时 WAL 投票和 `GET /wal`（SB-13）
+- 已实现：动态开启/关闭、自动计算 `synchronous_standby_names`（`"sync"` 用 Priority / `FIRST N`，`"quorum"` 用 `ANY N`）、节点变动时自动更新、两阶段写入（DCS `/sync` 始终是 PG 名单的子集）、`maximum_lag_on_syncnode` lag 门槛、「实际正在流复制」筛选（必须出现在 `pg_stat_replication`）、strict 用不可满足的占位名单真正阻塞写入（不是 `'*'`）、发布 DCS `/sync`、`/sync` `/async` 健康检查、Failover / Switchover 时强制 `/sync` 成员资格、quorum 模式与 failover 时的实时 WAL 投票和 `GET /wal`
 - quorum 的限制：failover 之后，或成员记录已过期的投票节点回来时，`q` 暂时等于 `|V|`。此时丢了主库，集群就没有主库；投票节点永久丢失时，用 `pg-ha-ctl recover` 点名并接受丢失（见「法定人数同步复制」里的「已知限制」）
-- `maximum_lag_on_failover`（已实现，SB-11）：选举会读。落后当轮合格候选里最大 `wal_position` 超过该字节数的节点不参选；`null` 或省略表示关闭。quorum 模式下投票时用实时位置检查同一个阈值
+- `maximum_lag_on_failover`（已实现）：选举会读。落后当轮合格候选里最大 `wal_position` 超过该字节数的节点不参选；`null` 或省略表示关闭。quorum 模式下投票时用实时位置检查同一个阈值
 
 ---
 
@@ -1083,7 +1083,7 @@ Rewind-check marker present and <leader> holds the leader lock — checking with
 pg_rewind succeeded; removed the rewind-check marker
 ```
 
-**WAL 已从新 timeline 分叉出去的备库**（SB-31，以及被 `pg-ha-ctl recover` 点名为丢失、之后回来的投票节点）。备库可能持有新主没有的 WAL：它在自己的 timeline 上重放过了新 timeline 分出去的那个点。这时 PostgreSQL 无法跟随（`new timeline N forked off current database system timeline M before current recovery point`）。pg-ha 在两个地方按同一条规则给它建 rewind 检查标记：它自己的 `pg_wal` 里有一个更新 timeline 的 history 文件，文件里列出它的重放 timeline 和切换点 S，并且它已重放的位置超过 S。运行中的备库用实时的 `pg_last_wal_replay_lsn()`；启动前用 pg_control 的最小恢复点（history 文件通常在启动之后才从新主拿到，所以实际触发的是运行中的检查）。位置在 S 或之前的备库持有新 timeline 的前缀，不处理。之后走上面的路径：只有 leader 以主库运行且锁已确认时才运行 pg_rewind。日志（PG 18.7，回来的丢失投票节点）：
+**WAL 已从新 timeline 分叉出去的备库**（包括被 `pg-ha-ctl recover` 点名为丢失、之后回来的投票节点）。备库可能持有新主没有的 WAL：它在自己的 timeline 上重放过了新 timeline 分出去的那个点。这时 PostgreSQL 无法跟随（`new timeline N forked off current database system timeline M before current recovery point`）。pg-ha 在两个地方按同一条规则给它建 rewind 检查标记：它自己的 `pg_wal` 里有一个更新 timeline 的 history 文件，文件里列出它的重放 timeline 和切换点 S，并且它已重放的位置超过 S。运行中的备库用实时的 `pg_last_wal_replay_lsn()`；启动前用 pg_control 的最小恢复点（history 文件通常在启动之后才从新主拿到，所以实际触发的是运行中的检查）。位置在 S 或之前的备库持有新 timeline 的前缀，不处理。之后走上面的路径：只有 leader 以主库运行且锁已确认时才运行 pg_rewind。日志（PG 18.7，回来的丢失投票节点）：
 
 ```text
 Created rewind-check marker: standby forked off the newest timeline: replayed timeline 1 up to 0/7038750 but timeline 2 left timeline 1 at 0/7037260; pg_rewind runs once the leader is a confirmed primary
@@ -1512,8 +1512,9 @@ sudo systemctl edit pg-ha
 
 sudo systemctl restart pg-ha
 
-# Docker 环境
-docker exec -it pg-ha-node1 env RUST_LOG=pg_ha=debug /usr/local/bin/pg-ha /etc/pg-ha.yml
+# Docker 环境：在 compose 文件的 environment 里加一行，然后重建容器
+#   RUST_LOG: "pg_ha_core::ha=debug,pg_ha=info"
+docker compose up -d
 ```
 
 **常用日志级别组合：**
@@ -1526,7 +1527,8 @@ docker exec -it pg-ha-node1 env RUST_LOG=pg_ha=debug /usr/local/bin/pg-ha /etc/p
 | 排查 Raft 网络 | `pg_ha_dcs::network=trace,pg_ha=info` |
 | 排查 API 请求 | `pg_ha_api=debug,pg_ha=info` |
 | 排查 Proxy | `pg_ha_proxy=debug,pg_ha=info` |
-| 全量 trace | `trace`（大量输出，仅短期调试用） |
+| 全量 trace | `trace`（只放开 openraft 等第三方 crate 的大量输出，pg-ha 自己的目标要用上面更具体的写法；仅短期调试用） |
+程序总会在 `RUST_LOG` 之后追加 `pg_ha=info` 和 `openraft::replication=off`，同一目标的指令后者替换前者：`RUST_LOG=pg_ha=debug` 或 `RUST_LOG=off` 改不了 `pg_ha` 的日志级别。更具体的目标（`pg_ha_core::ha`、`pg_ha_dcs`、`pg_ha_api`、`pg_ha_proxy` 等）优先，所以要调整级别就写这些目标。
 
 ### JSON 日志模式
 
@@ -1630,7 +1632,7 @@ PG_HA_USERNAME=admin PG_HA_PASSWORD=secret pg-ha-ctl \
 | 待重启 | `pg_ha_pending_restart` | 需要手动 `POST /restart` |
 | 暂停模式 | `pg_ha_is_paused` | 自动 failover 已禁用 |
 
-Failsafe 在内嵌 RaftDcs 下不适用，已移除（SB-04 NO-GO）；没有 `pg_ha_failsafe_active` 指标。
+Failsafe 在内嵌 RaftDcs 下不适用，已移除；没有 `pg_ha_failsafe_active` 指标。
 
 ### 告警阈值建议
 
