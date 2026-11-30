@@ -82,24 +82,24 @@ pub struct ApiSnapshot {
     pub shutting_down: bool,
     /// `pg-ha.rewind_check` present: may hold forked WAL; `/replica` is 503 (H2).
     pub rewind_check: bool,
-    /// SB-10: PostgreSQL timeline from this cycle's `wal_status`. None while
+    /// PostgreSQL timeline from this cycle's `wal_status`. None while
     /// PostgreSQL is not running or the query failed (unknown, not 0).
     pub timeline: Option<u64>,
-    /// SB-10: this node's WAL position, the value `touch_member` publishes
+    /// This node's WAL position, the value `touch_member` publishes
     /// (primary: current write LSN; replica: max(receive, replay)). None when unknown.
     pub wal_position: Option<u64>,
-    /// SB-10: bytes behind the leader's last published position (see
+    /// Bytes behind the leader's last published position (see
     /// `lag::replication_lag_bytes`). 0 on a primary, None when unknown.
     pub replication_lag: Option<u64>,
-    /// SB-13: `n` of `synchronous_standby_names` as the quorum executor last
+    /// `n` of `synchronous_standby_names` as the quorum executor last
     /// read it with SHOW. Only while this node leads and the executor runs;
     /// None otherwise.
     pub quorum_n: Option<usize>,
-    /// SB-37: no leader for a whole lock ttl, two consecutive refused votes
+    /// No leader for a whole lock ttl, two consecutive refused votes
     /// on this node, or a DCS unreadable for a whole ttl. `/replica` is 503
     /// while it is set (an ordinary failover never sets it).
     pub leaderless_stuck: bool,
-    /// SB-37: this node's last two quorum votes were both refused.
+    /// This node's last two quorum votes were both refused.
     pub election_stalled: bool,
 }
 
@@ -194,32 +194,32 @@ pub struct Ha {
     /// primary under a valid leader lease.
     watchdog: crate::watchdog::Watchdog,
 
-    /// SB-10: the `wal_status` sample `touch_member` took last (position,
+    /// The `wal_status` sample `touch_member` took last (position,
     /// timeline). `api_snapshot` reads it, so the API values cost no extra
     /// PostgreSQL query. None: PostgreSQL not running or the query failed.
     wal_sample: std::sync::Mutex<Option<lag::WalSample>>,
-    /// SB-13: reads a voter's live WAL position over the network. None until
+    /// Reads a voter's live WAL position over the network. None until
     /// installed; a quorum-sync election then refuses (no vote).
     peer_probe: Option<Arc<dyn PeerWalProbe>>,
-    /// SB-13: this node's own live WAL reading for the vote.
+    /// This node's own live WAL reading for the vote.
     local_wal: Arc<dyn LiveWalProbe>,
-    /// SB-13: the quorum-sync executor's memory (mark, restart rule). Cleared
+    /// The quorum-sync executor's memory (mark, restart rule). Cleared
     /// by `reset_sync_cache`. Unused unless `quorum_executor_applies`.
     quorum_exec: quorum_sync::QuorumExec,
-    /// SB-13: when the "cluster cannot elect a primary until `/sync` is
+    /// When the "cluster cannot elect a primary until `/sync` is
     /// relaxed" ERROR was last logged (at most every `QUORUM_STALL_LOG_INTERVAL`).
     quorum_stall_logged_at: Option<std::time::Instant>,
-    /// SB-37: what the loop has seen of the leader lock, the DCS and this
+    /// What the loop has seen of the leader lock, the DCS and this
     /// node's votes, for the `/replica` stuck rule.
     stuck: stuck::StuckTracker,
-    /// SB-37: reads the upstream's `GET /wal` (read-only) before a standby
+    /// Reads the upstream's `GET /wal` (read-only) before a standby
     /// restarts PostgreSQL to follow it. None: only the DCS quorum check runs.
     upstream_reader: Option<Arc<dyn PeerWalProbe>>,
-    /// SB-37: when the "not restarting PostgreSQL to follow" WARN was last logged.
+    /// When the "not restarting PostgreSQL to follow" WARN was last logged.
     follow_deferred_logged_at: Option<std::time::Instant>,
-    /// SB-37 / SB-31: when a failed forked-off check was last logged.
+    /// When a failed forked-off check was last logged.
     fork_check_logged_at: Option<std::time::Instant>,
-    /// SB-37: the quorum recovery grant this node won the lock with, kept for
+    /// The quorum recovery grant this node won the lock with, kept for
     /// the promote of this lock term (the DCS key is deleted at acquisition).
     /// Cleared when the lock is not ours.
     recovery_term: Option<crate::cluster::Recovery>,
@@ -296,7 +296,7 @@ impl Ha {
     }
 
     /// Install the read-only `GET /wal` reader the follow path uses to confirm
-    /// the upstream before restarting PostgreSQL to follow it (SB-37).
+    /// the upstream before restarting PostgreSQL to follow it.
     pub fn set_upstream_reader(&mut self, reader: Arc<dyn PeerWalProbe>) {
         self.upstream_reader = Some(reader);
     }
@@ -940,7 +940,7 @@ impl Ha {
             leader: self.config.name.clone(),
             sync_standby,
             quorum: if enabled { count as u32 } else { 0 },
-            // SB-13 PR1: not wired. Priority is the only kind ever written.
+            // Not wired. Priority is the only kind ever written.
             kind: crate::cluster::SyncKind::Priority,
         };
         match serde_json::to_string(&state) {
@@ -1270,7 +1270,7 @@ impl Ha {
     /// split-brain. The "stay primary by confirming topology over REST"
     /// (Patroni failsafe) behaviour is intentionally absent: unreachable
     /// consensus is handled, more conservatively, by lease-expiry fencing
-    /// (L5 time bound, see `run_cycle_bounded`; SB-04 calls this R19).
+    /// (L5 time bound, see `run_cycle_bounded`).
     async fn handle_dcs_error(&mut self) -> CycleResult {
         if self.is_leader {
             // DCS read failed while we hold the leader lock: demote to prevent

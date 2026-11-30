@@ -78,7 +78,7 @@ pub(super) fn classify_acquisition(
         ),
     }
 }
-/// SB-37: event type and reason of an acquisition under a recovery grant.
+/// Event type and reason of an acquisition under a recovery grant.
 pub(super) fn quorum_recovery_event(r: &crate::cluster::Recovery) -> (HistoryEventType, String) {
     (
         HistoryEventType::QuorumRecovery,
@@ -100,7 +100,7 @@ impl Ha {
         }
         let (mut event_type, old_leader, mut reason) =
             classify_acquisition(self.cluster.failover.as_ref(), &self.cluster.timeline);
-        // SB-37: the lock was won under the operator's recovery grant.
+        // The lock was won under the operator's recovery grant.
         if let Some(r) = &self.recovery_term {
             (event_type, reason) = quorum_recovery_event(r);
         }

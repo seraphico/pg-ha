@@ -32,13 +32,13 @@ pub enum ManagementCommand {
 
     /// Reinitialize this node (wipe data, re-clone)
     Reinitialize,
-    /// SB-37: read-only quorum recovery assessment (`GET /recovery`). Reads
+    /// Read-only quorum recovery assessment (`GET /recovery`). Reads
     /// the voters with `GET /wal` only; never asks for a vote.
     RecoveryExplain,
-    /// SB-37: authorize the recovery the explain proposed (`POST
+    /// Authorize the recovery the explain proposed (`POST
     /// /recovery`): the named lost voters and the digest it printed.
     RecoveryGrant { lost: Vec<String>, digest: String },
-    /// SB-37: delete an unused grant (`DELETE /recovery`).
+    /// Delete an unused grant (`DELETE /recovery`).
     RecoveryCancel,
 }
 
@@ -47,7 +47,7 @@ pub enum ManagementCommand {
 pub struct CommandResponse {
     pub status: CommandStatus,
     pub message: String,
-    /// Structured result (SB-37: the recovery assessment).
+    /// Structured result (for example the recovery assessment).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data: Option<serde_json::Value>,
 }

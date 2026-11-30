@@ -1,4 +1,4 @@
-//! SB-37: machine check of the operator recovery grant
+//! Machine check of the operator recovery grant
 //! ([`recovery_vote_decision`]) against real log contents.
 //!
 //! # What is modelled
@@ -51,7 +51,7 @@
 //!
 //! The TTL as a clock (`Expire` is an action), the DCS, REST, the digest and
 //! the assessment (`quorum::recovery`), the D6 override, zombie primaries
-//! that keep acknowledging (SB-40, own model), and `/sync` changes.
+//! that keep acknowledging (own model: `zombie_primary`), and `/sync` changes.
 use super::*;
 use crate::quorum::{AncestorEnd, recovery_vote_decision};
 use std::collections::{BTreeSet, HashSet, VecDeque};
@@ -748,7 +748,7 @@ fn recovery_model_exercises_grants_refusals_and_each_crash_point() {
         })
         .unwrap();
     let t = total.lock().unwrap().clone();
-    eprintln!("SB-37 recovery model coverage over {CASES} histories: {t:#?}");
+    eprintln!("recovery model coverage over {CASES} histories: {t:#?}");
     assert!(t.grants_made > 1_000, "{t:?}");
     assert!(t.grant_granted > 150, "{t:?}");
     assert!(t.grant_only > 40, "the grant rarely mattered: {t:?}");
@@ -836,7 +836,7 @@ fn exhaustive(
 #[test]
 fn recovery_exhaustive_three_nodes() {
     let (states, capped, t) = exhaustive(3, 1, 9, 400_000).unwrap();
-    eprintln!("SB-37 recovery exhaustive 3 nodes: {states} states, capped: {capped}, {t:?}");
+    eprintln!("recovery exhaustive 3 nodes: {states} states, capped: {capped}, {t:?}");
     assert!(states > 50_000, "{states}");
     assert!(t.grant_granted > 0 && t.accepted_loss > 0, "{t:?}");
     assert!(
@@ -849,9 +849,7 @@ fn recovery_exhaustive_three_nodes() {
 fn recovery_exhaustive_five_nodes() {
     for n in [1, 2] {
         let (states, capped, t) = exhaustive(5, n, 6, 400_000).unwrap();
-        eprintln!(
-            "SB-37 recovery exhaustive 5 nodes n={n}: {states} states, capped: {capped}, {t:?}"
-        );
+        eprintln!("recovery exhaustive 5 nodes n={n}: {states} states, capped: {capped}, {t:?}");
         assert!(states > 50_000, "{states}");
         assert!(t.grant_granted > 0, "{t:?}");
     }
@@ -1116,7 +1114,7 @@ fn stuck_q_model_exercises_online_named_voters() {
         })
         .unwrap();
     let t = total.lock().unwrap().clone();
-    eprintln!("SB-37 stuck-q model coverage over {CASES} histories: {t:#?}");
+    eprintln!("stuck-q model coverage over {CASES} histories: {t:#?}");
     assert!(t.grant_granted > 100, "{t:?}");
     assert!(
         t.online_named_granted > 50,
@@ -1157,7 +1155,7 @@ fn stuck_q_exhaustive() {
             }
         }
         eprintln!(
-            "SB-37 stuck-q exhaustive m={m} n={n}: {} states, {total:?}",
+            "stuck-q exhaustive m={m} n={n}: {} states, {total:?}",
             seen.len()
         );
         assert!(seen.len() > 5_000, "{}", seen.len());

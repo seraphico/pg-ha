@@ -1,14 +1,14 @@
 #!/bin/bash
-# tests/e2e/test_failover_ttl.sh — SB-05: the /failover DCS key self-expires
+# tests/e2e/test_failover_ttl.sh — the /failover DCS key self-expires
 #
-# A failover/switchover intent names a candidate. Before SB-05 the /failover
+# A failover/switchover intent names a candidate. Before the TTL the /failover
 # key was written with no TTL, so if the named candidate died (or vanished
 # from the member list) before it took the leader lock, the clear line in
 # election.rs never ran and peers kept deferring to the dead candidate — the
 # cluster could stay permanently leaderless.
 #
-# SB-05 gives the key the cluster lease TTL (reusing `ttl`, default 30s). A
-# stale intent now self-expires and the cluster returns to normal election.
+# The key gets the cluster lease TTL (reusing `ttl`, default 30s). A
+# stale intent self-expires and the cluster returns to normal election.
 #
 # This test proves:
 #   (a) switchover naming a candidate that then dies → the intent is honored
@@ -53,7 +53,7 @@ deferring_to() {
         grep -c "deferring to designated candidate ($candidate)" || true
 }
 
-log_section "TEST: /failover key TTL (SB-05)"
+log_section "TEST: /failover key TTL"
 
 # ────────────────────────────── Scenario (a) ──────────────────────────────
 # Dead candidate must not leave the cluster leaderless forever.
@@ -107,7 +107,7 @@ test_dead_candidate_intent_expires() {
     #   2. KILL the candidate before it can acquire the lock.
     # Now the only node that could campaign is the observer — but it defers to
     # the named candidate (honoured even once the candidate's member record
-    # expires and it becomes "missing"). Without SB-05 the /failover key never
+    # expires and it becomes "missing"). Without the TTL the /failover key never
     # expires, so the observer defers to the dead candidate forever and the
     # cluster is permanently leaderless despite having quorum.
     log_info "Switching over from $primary_name to $candidate_name (synchronous; demotes the old primary)..."
@@ -230,7 +230,7 @@ test_normal_switchover_still_works() {
     auth_post "$primary_url/switchover" "{\"candidate\": \"$candidate_name\"}" >/dev/null
 
     # Wait for the named candidate to answer 200 on /primary (the health endpoint
-    # is the contract the proxy uses; role strings are lowercase since SB-24).
+    # is the contract the proxy uses; role strings are lowercase).
     local became_primary=0
     while [ "$((SECONDS - start))" -lt 60 ]; do
         if [ "$(http_get_status "$candidate_url/primary")" = "200" ]; then

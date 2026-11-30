@@ -1,4 +1,4 @@
-//! Pure quorum synchronous-replication logic (SB-13, PR1).
+//! Pure quorum synchronous-replication logic.
 //!
 //! Nothing here is wired into the HA loop: no I/O, no async, no network.
 //! Every function takes plain values and returns plain values, so the
@@ -174,7 +174,7 @@ pub enum Step {
 pub fn next_step(state: &QuorumState, target: &QuorumTarget, caught_up: &Names) -> Option<Step> {
     next_step_with(state, target, caught_up, true, false)
 }
-/// [`next_step`] for `synchronous_mode` leaving quorum (SB-38): no step
+/// [`next_step`] for `synchronous_mode` leaving quorum: no step
 /// publishes `q >= |V|`.
 ///
 /// * Nobody eligible: PostgreSQL goes asynchronous first with `/sync` as it is
@@ -200,7 +200,7 @@ pub(crate) fn next_step_leaving_legacy(
 ) -> Option<Step> {
     next_step_with(state, target, caught_up, false, true)
 }
-/// The planner without the enabling rule (the behavior before SB-36); see
+/// The planner without the enabling rule (the behavior before the enabling rule existed); see
 /// [`plan_without_enabling`].
 pub(crate) fn next_step_legacy(
     state: &QuorumState,
@@ -209,7 +209,7 @@ pub(crate) fn next_step_legacy(
 ) -> Option<Step> {
     next_step_with(state, target, caught_up, false, false)
 }
-/// Enabling rule (SB-36 fix 1). From an empty `S` (asynchronous) with voters to
+/// Enabling rule. From an empty `S` (asynchronous) with voters to
 /// enable: write DCS `(V*, q*)` first, with `q* = |V*| - n*`, and only then
 /// `ANY n* (V*)` in PostgreSQL, so a primary lost right after the switch
 /// still leaves a quorum that can win the vote. After a crash between the two
@@ -267,7 +267,7 @@ fn next_step_with(
         if !state.voters.is_empty() || state.quorum != 0 {
             // Leaving quorum: the hand-off ends the vote, so it waits until
             // every voter has reached the mark taken after PG went async.
-            // Acknowledged commits are then on all of them (SB-38).
+            // Acknowledged commits are then on all of them.
             if leaving && !state.voters.is_subset(caught_up) {
                 return None;
             }
@@ -496,7 +496,7 @@ pub enum VoteDecision {
     Refused(VoteRefusal),
 }
 
-/// SB-37: one line of the candidate's own timeline history file: the
+/// One line of the candidate's own timeline history file: the
 /// ancestor `timeline` ended at `switchpoint` (the next timeline of the
 /// candidate's history began there).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -532,7 +532,7 @@ pub fn quorum_vote_decision(
     quorum_vote_decision_with_history(candidate, voters, quorum, peers, &[])
 }
 
-/// [`quorum_vote_decision`] plus the SB-37 prefix rule. `ancestors` is the
+/// [`quorum_vote_decision`] plus the timeline prefix rule. `ancestors` is the
 /// candidate's own history file for `candidate.timeline` (empty: the rule
 /// does not apply, which is also what a caller passes when the file cannot be
 /// read: fail closed).
@@ -588,7 +588,7 @@ pub(crate) fn decide(
     VoteDecision::Granted { votes: votes.len() }
 }
 
-/// SB-37: how one answer stands against the candidate. The only place the
+/// How one answer stands against the candidate. The only place the
 /// counting rule lives; the vote, the recovery vote and the recovery
 /// assessment all use it (through [`counted_voters`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -664,13 +664,13 @@ pub(crate) fn counted_voters(
     Ok(votes)
 }
 
-/// SB-37 prefix rule for one older-timeline voter.
+/// Timeline prefix rule for one older-timeline voter.
 pub(crate) fn holds_a_prefix(peer: &WalPosition, ancestors: &[AncestorEnd]) -> bool {
     ancestors
         .iter()
         .any(|a| a.timeline == peer.timeline && peer.lsn <= a.switchpoint)
 }
-/// SB-37: may `candidate` be promoted under an operator's recovery grant that
+/// May `candidate` be promoted under an operator's recovery grant that
 /// names the voters `lost`?
 ///
 /// The strict rule of [`quorum_vote_decision`] needs `q` other voters, which a
@@ -688,7 +688,7 @@ pub(crate) fn holds_a_prefix(peer: &WalPosition, ancestors: &[AncestorEnd]) -> b
 /// * a voter counts when [`standing`] counts it: same timeline and not ahead,
 ///   or an older timeline under the prefix rule with `ancestors` (the
 ///   candidate's own history file; empty under the D6 override or when it is
-///   unreadable: fail closed). SB-37 PR B2: before, an older-timeline voter
+///   unreadable: fail closed). Previously an older-timeline voter
 ///   was never counted here, unlike the normal vote;
 /// * a named voter that counts or not never stands in for a missing voter;
 /// * every voter in `V ∖ lost ∖ {candidate}` must count, otherwise
@@ -893,7 +893,7 @@ mod tests {
         let st = QuorumState::new::<[&str; 0], [&str; 0], _, _>([], 0, [], 0);
         let tgt = QuorumTarget::new(["a", "b"], 1);
         let steps = plan(&st, &tgt, &Names::new(), 16);
-        // SB-36: `/sync` is written with the settled q* = |V| - n first, then PG.
+        // `/sync` is written with the settled q* = |V| - n first, then PG.
         assert_eq!(
             steps,
             vec![
@@ -959,7 +959,7 @@ mod tests {
     }
 
     #[test]
-    fn sb38_async_leave_empties_pg_first_and_never_raises_q() {
+    fn async_leave_empties_pg_first_and_never_raises_q() {
         let st = QuorumState::new(["a", "b"], 1, ["a", "b"], 1);
         let tgt = QuorumTarget::new::<[&str; 0], _>([], 0);
         let caught = n(&["a", "b"]);
@@ -997,7 +997,7 @@ mod tests {
     }
 
     #[test]
-    fn sb38_sync_leave_fuses_voter_removal_with_relax() {
+    fn sync_leave_fuses_voter_removal_with_relax() {
         // V={a,b,c,d} q=2 (n=2); target V*={a,b} n=1 (q*=1). Removing c,d with
         // q unchanged would give q=2=|V*|.
         let st = QuorumState::new(["a", "b", "c", "d"], 2, ["a", "b"], 1);
@@ -1190,7 +1190,7 @@ mod tests {
         );
     }
 
-    // ── SB-37 prefix rule ──
+    // ── timeline prefix rule ──
     /// The PG 18 3-node scenario 8 values (evidence pr-a-pg18-3n-r2.md):
     /// candidate node2 on timeline 3, `00000003.history` = 1 0/5000060,
     /// 2 0/5037050; voter node3 on timeline 2 at exactly 0/5037050.
@@ -1534,7 +1534,7 @@ mod tests {
             VoteDecision::Granted { votes: 0 }
         );
     }
-    /// SB-37 PR B2: the recovery vote counts an older-timeline voter by the
+    /// The recovery vote counts an older-timeline voter by the
     /// same prefix rule as the normal vote (before it never counted one).
     #[test]
     fn recovery_vote_applies_the_prefix_rule_like_the_vote() {

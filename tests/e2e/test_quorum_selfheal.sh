@@ -1,5 +1,5 @@
 #!/bin/bash
-# tests/e2e/test_quorum_selfheal.sh — SB-37: a quorum-mode cluster without a
+# tests/e2e/test_quorum_selfheal.sh — a quorum-mode cluster without a
 # leader heals itself when it can, and says so (503 on /replica) when it cannot.
 #
 #   (a) an ordinary failover never shows the "election is stuck" reason on the
@@ -489,7 +489,7 @@ test_lost_voter_is_reported_and_heals_on_return() {
     done
     assert_eq "0" "$gone" "no node still reports leaderless_stuck"
 }
-log_section "TEST: SB-37 quorum self-heal ($QSH_NODES nodes)"
+log_section "TEST: quorum self-heal ($QSH_NODES nodes)"
 for part in $QSH_PARTS; do
     case "$part" in
         a) test_ordinary_failover_never_reports_stuck ;;

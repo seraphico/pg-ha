@@ -221,7 +221,7 @@ impl Ha {
             );
         }
 
-        // SB-37: a current quorum recovery grant reserves the election for
+        // A current quorum recovery grant reserves the election for
         // its candidate, like a designated candidate.
         let recovery_candidate = self.current_recovery_candidate().map(str::to_owned);
         let should_attempt = if let Some(candidate) = recovery_candidate.as_deref() {
@@ -274,7 +274,7 @@ impl Ha {
             self.is_healthiest_node()
         };
 
-        // SB-13: a quorum-sync candidate must win the live vote first. This
+        // A quorum-sync candidate must win the live vote first. This
         // runs before the lease anchor is read, so a slow vote never shortens
         // the lease. Priority clusters get `NotApplicable` without any I/O.
         let vote = if should_attempt {
@@ -282,7 +282,7 @@ impl Ha {
         } else {
             None
         };
-        // SB-37: two consecutive refusals that waiting does not fix make the
+        // Two consecutive refusals that waiting does not fix make the
         // election stalled. A node that is not a candidate this cycle, or a
         // vote that is won or not needed, ends the streak.
         self.stuck.observe_vote(
@@ -301,7 +301,7 @@ impl Ha {
             let anchor = super::lease::LeaseAnchor::now();
             match self.dcs.attempt_to_acquire_leader().await {
                 Ok(true) => {
-                    // SB-37: the grant this lock was won with, for the
+                    // The grant this lock was won with, for the
                     // promote of this term (read before `is_leader` is set).
                     self.recovery_term = self.live_recovery_grant().cloned();
                     self.is_leader = true;
@@ -311,7 +311,7 @@ impl Ha {
                     self.note_pending_history();
                     // Clear the failover key after successful acquisition
                     let _ = self.dcs.set_failover_value("").await;
-                    // SB-37: any acquisition consumes the recovery grant.
+                    // Any acquisition consumes the recovery grant.
                     if self.cluster.recovery.is_some() {
                         let _ = self.dcs.delete_recovery().await;
                     }
@@ -418,7 +418,7 @@ impl Ha {
     /// demotion: the stepped-down leader is excluded, so "no" means the
     /// cluster would be left with no one who may take the lock.
     ///
-    /// SB-13: under a quorum `/sync` the successor must also be able to win
+    /// Under a quorum `/sync` the successor must also be able to win
     /// the vote (`quorum_win_refusal`), or the demotion would strand the cluster.
     pub(super) fn has_switchover_successor(&self) -> bool {
         self.switchover_successors()
@@ -501,9 +501,9 @@ impl Ha {
             return false;
         }
 
-        // SB-11: `maximum_lag_on_failover` ceiling (same accessor used for
+        // `maximum_lag_on_failover` ceiling (same accessor used for
         // `synchronous_mode` above). `None` is the off-state and must leave
-        // every path below byte-for-byte identical to the pre-SB-11 behaviour.
+        // every path below byte-for-byte identical to the behaviour before the lag ceiling existed.
         let max_lag = self
             .dynamic_config_state
             .last_config
@@ -515,7 +515,7 @@ impl Ha {
         let my_wal = my_wal_opt.unwrap_or(0);
         let my_priority = self.config.tags.failover_priority;
 
-        // SB-11: a peer that has passed every other gate (eligibility /
+        // A peer that has passed every other gate (eligibility /
         // running / sync / not-nofailover / failover_priority != 0) is a
         // candidate whose `wal_position` counts toward the reference max.
         let peer_passes_gates = |member: &crate::cluster::Member| {
@@ -528,7 +528,7 @@ impl Ha {
                 && self.member_eligibility(member).is_ok()
         };
 
-        // SB-11: reference = max(wal_position) over the still-eligible
+        // Reference = max(wal_position) over the still-eligible
         // candidates, including self. When no candidate has a known position
         // this is 0; combined with the unknown-own rule in
         // `exceeds_failover_lag`, a lone eligible node with a known position
@@ -546,7 +546,7 @@ impl Ha {
             0
         };
 
-        // SB-11 self-gate: if this node lags the candidate max by more than
+        // Lag self-gate: if this node lags the candidate max by more than
         // the ceiling, it does not campaign this cycle.
         if super::lag::exceeds_failover_lag(my_wal_opt, max_wal, max_lag) {
             return false;
@@ -576,7 +576,7 @@ impl Ha {
             if self.member_eligibility(member).is_err() {
                 continue;
             }
-            // SB-11: a peer lagging the candidate max by more than the ceiling
+            // A peer lagging the candidate max by more than the ceiling
             // is not a valid candidate, so it cannot force this node to yield.
             if super::lag::exceeds_failover_lag(member.wal_position, max_wal, max_lag) {
                 continue;
@@ -640,7 +640,7 @@ mod sync_failover_tests {
         }
     }
 
-    /// SB-13 PR4 gap 1: a `kind: quorum` `/sync` with voters restricts the
+    /// A `kind: quorum` `/sync` with voters restricts the
     /// election whatever the configured mode says (quorum -> async, T7 not
     /// done; quorum -> sync, T9 not done).
     #[test]
@@ -683,7 +683,7 @@ mod sync_failover_tests {
         ));
     }
 
-    /// SB-36 enabling window: `/sync` is Quorum with `V` of 3 and the settled
+    /// Enabling window: `/sync` is Quorum with `V` of 3 and the settled
     /// `q = 1` while PostgreSQL is still asynchronous. The election and the
     /// vote read `/sync` as stored, so a voter can win with `q` votes.
     #[test]

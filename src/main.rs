@@ -1348,7 +1348,7 @@ mod tests {
     }
 
     // ─────────────────────────────────────────────────────────────────────
-    // SB-2: Raft RPC server-side mTLS (client certificate verification)
+    // Raft RPC server-side mTLS (client certificate verification)
     //
     // `build_mtls_server_config` must fail fast when require_client_cert is
     // set but ca_cert is missing, and the resulting ServerConfig must reject a
@@ -1604,7 +1604,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // ─── SB-03: REST API TLS uses the shared mTLS builder ───
+    // ─── REST API TLS uses the shared mTLS builder ───
 
     use pg_ha_core::config::RestApiTlsConfig;
 

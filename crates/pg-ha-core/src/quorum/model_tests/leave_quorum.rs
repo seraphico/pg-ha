@@ -1,4 +1,4 @@
-//! SB-38 model proof: leaving quorum (`synchronous_mode` to `"async"` or
+//! Model proof: leaving quorum (`synchronous_mode` to `"async"` or
 //! `"sync"`) without ever publishing `q >= |V|`.
 //!
 //! # The window today
@@ -340,7 +340,7 @@ proptest! {
 
 /// The histories above must reach the leaving paths.
 #[test]
-fn sb38_model_actually_exercises_the_leave() {
+fn model_actually_exercises_the_leave() {
     use proptest::test_runner::TestRng;
     let total = Mutex::new(Stats::default());
     let config = Config {
@@ -360,7 +360,7 @@ fn sb38_model_actually_exercises_the_leave() {
         })
         .unwrap();
     let t = total.lock().unwrap().clone();
-    eprintln!("sb38 coverage over {CASES} histories: {t:#?}");
+    eprintln!("leave-quorum coverage over {CASES} histories: {t:#?}");
     assert!(
         t.async_elections > 20,
         "async elections after the hand-off: {t:?}"

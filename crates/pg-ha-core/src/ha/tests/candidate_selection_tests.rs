@@ -328,7 +328,7 @@ async fn test_sync_mode_off_ignores_sync_state() {
     let _ = std::fs::remove_dir_all(&data_dir);
 }
 
-// SB-11: maximum_lag_on_failover candidate filtering.
+// Maximum_lag_on_failover candidate filtering.
 
 #[tokio::test]
 async fn test_max_lag_rejects_lagging_self() {
@@ -434,7 +434,7 @@ async fn test_max_lag_unknown_own_wal_excludes_self() {
 #[tokio::test]
 async fn test_max_lag_none_is_todays_behaviour() {
     // With the feature off, a node that lags a higher-WAL peer still loses
-    // on the plain WAL comparison — byte-for-byte the pre-SB-11 path.
+    // on the plain WAL comparison — byte-for-byte the path from before the lag ceiling existed.
     let config = test_config("node2");
     let dcs = Arc::new(MockDcs::new());
     let (pg, data_dir) = with_fake_running_pg(&config, "maxlag-off");
@@ -1097,7 +1097,7 @@ async fn test_failover_accepts_sync_candidate_under_sync_mode() {
 
 #[tokio::test]
 async fn test_switchover_accepts_candidate_running_in_the_dcs_but_stopped_in_the_snapshot() {
-    let (mut ha, dir, tx, dcs) = switchover_test_ha("sb29-so-fresh", "old");
+    let (mut ha, dir, tx, dcs) = switchover_test_ha("so-fresh", "old");
     let fresh = ha.cluster.clone();
     ha.cluster = with_member_state(fresh.clone(), "node2", MemberState::Stopped);
     dcs.mirror_cluster(&fresh);
@@ -1114,7 +1114,7 @@ async fn test_switchover_accepts_candidate_running_in_the_dcs_but_stopped_in_the
 
 #[tokio::test]
 async fn test_switchover_rejects_candidate_stopped_in_the_dcs_but_running_in_the_snapshot() {
-    let (mut ha, dir, tx, dcs) = switchover_test_ha("sb29-so-stale-ok", "old");
+    let (mut ha, dir, tx, dcs) = switchover_test_ha("so-stale-ok", "old");
     dcs.mirror_cluster(&with_member_state(
         ha.cluster.clone(),
         "node2",
@@ -1174,7 +1174,7 @@ async fn test_failover_accepts_candidate_missing_from_the_snapshot_but_in_the_dc
 #[tokio::test]
 async fn test_switchover_without_candidate_uses_the_fresh_successor_check() {
     // Snapshot: the only other member is Stopped. DCS: it is Running.
-    let (mut ha, dir, tx, dcs) = switchover_test_ha("sb29-so-nocand-fresh", "old");
+    let (mut ha, dir, tx, dcs) = switchover_test_ha("so-nocand-fresh", "old");
     let fresh = ha.cluster.clone();
     ha.cluster = with_member_state(fresh.clone(), "node2", MemberState::Stopped);
     dcs.mirror_cluster(&fresh);
@@ -1188,7 +1188,7 @@ async fn test_switchover_without_candidate_uses_the_fresh_successor_check() {
     let _ = std::fs::remove_dir_all(&dir);
 
     // Reverse: snapshot Running, DCS Stopped.
-    let (mut ha, dir, tx, dcs) = switchover_test_ha("sb29-so-nocand-stale", "old");
+    let (mut ha, dir, tx, dcs) = switchover_test_ha("so-nocand-stale", "old");
     dcs.mirror_cluster(&with_member_state(
         ha.cluster.clone(),
         "node2",
@@ -1210,7 +1210,7 @@ async fn test_switchover_right_after_promotion_does_not_fence_the_new_primary() 
     // The snapshot is from before the promotion (no leader); the DCS
     // already shows this node as leader. Candidate and no-candidate forms.
     for candidate in [Some("node2"), None] {
-        let (mut ha, dir, tx, dcs) = switchover_test_ha("sb29-so-promoted", "old");
+        let (mut ha, dir, tx, dcs) = switchover_test_ha("so-promoted", "old");
         dcs.mirror_cluster(&ha.cluster.clone());
         ha.cluster.leader = None;
         let resp = send_cmd(&mut ha, &tx, switchover_to(candidate)).await;
@@ -1237,7 +1237,7 @@ async fn test_switchover_right_after_promotion_does_not_fence_the_new_primary() 
 #[tokio::test]
 async fn test_commands_use_the_old_snapshot_when_the_dcs_read_fails() {
     // Snapshot Running, DCS Stopped but unreadable: the snapshot decides.
-    let (mut ha, dir, tx, dcs) = switchover_test_ha("sb29-so-read-err", "old");
+    let (mut ha, dir, tx, dcs) = switchover_test_ha("so-read-err", "old");
     dcs.mirror_cluster(&with_member_state(
         ha.cluster.clone(),
         "node2",
@@ -1255,7 +1255,7 @@ async fn test_commands_use_the_old_snapshot_when_the_dcs_read_fails() {
     let _ = std::fs::remove_dir_all(&dir);
 
     // Snapshot Stopped, DCS Running but unreadable: still rejected.
-    let (mut ha, dir, tx, dcs) = switchover_test_ha("sb29-so-read-err2", "old");
+    let (mut ha, dir, tx, dcs) = switchover_test_ha("so-read-err2", "old");
     ha.cluster = with_member_state(ha.cluster.clone(), "node2", MemberState::Stopped);
     dcs.fail_cluster_reads();
     let resp = send_cmd(&mut ha, &tx, switchover_to(Some("node2"))).await;
@@ -1273,7 +1273,7 @@ async fn test_commands_use_the_old_snapshot_when_the_dcs_read_fails() {
     assert_eq!(resp.status, CommandStatus::Accepted, "{}", resp.message);
     assert!(ha.cluster.leader.is_some());
 
-    let (mut ha, dir, tx, dcs) = switchover_test_ha("sb29-so-read-err3", "old");
+    let (mut ha, dir, tx, dcs) = switchover_test_ha("so-read-err3", "old");
     ha.cluster = with_member_state(ha.cluster.clone(), "node2", MemberState::Stopped);
     dcs.fail_cluster_reads();
     let resp = send_cmd(&mut ha, &tx, switchover_to(None)).await;

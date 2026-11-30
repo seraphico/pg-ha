@@ -1,4 +1,4 @@
-//! SB-40 model: a zombie primary that keeps committing, and the voter fence.
+//! Model: a zombie primary that keeps committing, and the voter fence.
 //!
 //! The main model (`model_tests.rs`) assumes the old leader stops acknowledging
 //! before the votes are read (SI-3). A primary whose pg-ha hangs while
@@ -478,7 +478,7 @@ fn loses(m: usize, n: usize, q: usize, proto: Proto) -> Option<Vec<String>> {
     explore(&cfg(m, n, q, proto)).trace
 }
 
-/// The repro of SB-40 in the model: with the current protocol an acknowledged
+/// The zombie-primary failure in the model: with the current protocol an acknowledged
 /// commit is lost exactly when `n < m`, the zombie can still get `n` acks from
 /// the voters that answered and kept streaming. With `n = m` the candidate's own
 /// departure already stops the acks.
@@ -669,7 +669,7 @@ fn fix_with_unfenceable_voters_is_safe_and_live_exactly_when_enough_can_fence_im
 }
 
 /// Prints the shortest counterexamples quoted in `evidence/model.md`
-/// (`cargo test -p pg-ha-core sb40_print -- --nocapture --ignored`).
+/// (`cargo test -p pg-ha-core print_counterexamples -- --nocapture --ignored`).
 /// Slow: every `(n, q)` of the matrix on 2 and 5 nodes.
 /// `cargo test --release -p pg-ha-core full_matrix -- --ignored`
 #[test]
@@ -703,7 +703,7 @@ fn five_nodes_two_commits() {
 
 #[test]
 #[ignore]
-fn sb40_print_counterexamples() {
+fn print_counterexamples() {
     for (m, n, q, p) in [
         (2, 1, 1, Proto::Current),
         (4, 2, 2, Proto::Current),

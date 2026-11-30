@@ -1,4 +1,4 @@
-//! SB-10: replication lag from the cluster view (pure, reused by SB-11).
+//! Replication lag from the cluster view (pure, reused by the failover lag ceiling).
 
 use crate::cluster::MemberRole;
 
@@ -32,7 +32,7 @@ pub(crate) fn replication_lag_bytes(
     }
 }
 
-/// SB-11: does a failover candidate lag the cluster's max published WAL by
+/// Does a failover candidate lag the cluster's max published WAL by
 /// more than the configured ceiling?
 ///
 /// Role-agnostic on purpose: during an election `cluster.leader` is usually

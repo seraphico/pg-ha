@@ -1,4 +1,4 @@
-//! The SI-4 "mark" and the strict `caught_up` test (SB-13, PR3a). Pure.
+//! The SI-4 "mark" and the strict `caught_up` test. Pure.
 //!
 //! The mark is the primary's flush LSN taken when `synchronous_standby_names`
 //! was last OBSERVED (by `SHOW`, not at the time of `ALTER SYSTEM`) to have a

@@ -64,7 +64,7 @@ pub trait DcsAdapter: Send + Sync {
     /// cap the entries (`history::History`); this never merges values.
     async fn write_history(&self, entries: &[HistoryEntry], expected: Option<u64>) -> Result<bool>;
 
-    /// SB-37: create the one-shot `/recovery` grant (create-only, TTL = the
+    /// Create the one-shot `/recovery` grant (create-only, TTL = the
     /// lock ttl). Ok(false) when a live grant already exists. Adapters
     /// without it refuse.
     async fn create_recovery(&self, value: &str) -> Result<bool> {
@@ -73,7 +73,7 @@ pub trait DcsAdapter: Send + Sync {
             "this DCS does not support /recovery".into(),
         ))
     }
-    /// SB-37: delete `/recovery`. Ok(false) when there was none.
+    /// Delete `/recovery`. Ok(false) when there was none.
     async fn delete_recovery(&self) -> Result<bool> {
         Ok(false)
     }
@@ -83,7 +83,7 @@ pub trait DcsAdapter: Send + Sync {
     /// Get the configured loop_wait
     fn loop_wait(&self) -> u64;
 
-    /// SB-37: does this DCS node currently see a leader that holds a quorum?
+    /// Does this DCS node currently see a leader that holds a quorum?
     /// `false` means reads are served from local state that may be stale
     /// (no consensus leader known, or this node leads without recent quorum
     /// acknowledgements): a leader lock read now may belong to a dead node.

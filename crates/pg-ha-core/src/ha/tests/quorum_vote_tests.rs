@@ -234,7 +234,7 @@ fn refused(result: &CycleResult) -> &str {
     }
 }
 
-/// SB-37 prefix rule through the live vote: a voter on an ancestor
+/// Timeline prefix rule through the live vote: a voter on an ancestor
 /// timeline at or below its switchpoint counts only when this node's
 /// own history file says so, and the rule fails closed without it.
 #[tokio::test]
@@ -285,7 +285,7 @@ async fn the_vote_counts_a_prefix_voter_only_from_the_own_history_file() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
-/// SB-37: a refused vote returns early, and the node must still
+/// A refused vote returns early, and the node must still
 /// refresh its member record, else its record expires and peers stop
 /// counting it as a voter.
 #[tokio::test]
@@ -312,7 +312,7 @@ async fn a_refused_vote_refreshes_the_member_record() {
     assert_eq!(dcs.touch_count.load(std::sync::atomic::Ordering::SeqCst), 1);
     let _ = std::fs::remove_dir_all(&dir);
 }
-/// SB-37: a standby that is not the healthiest node only waits, and
+/// A standby that is not the healthiest node only waits, and
 /// still refreshes its member record.
 #[tokio::test]
 async fn a_not_healthiest_cycle_refreshes_the_member_record() {
@@ -340,7 +340,7 @@ async fn a_not_healthiest_cycle_refreshes_the_member_record() {
     assert_eq!(dcs.touch_count.load(std::sync::atomic::Ordering::SeqCst), 1);
     let _ = std::fs::remove_dir_all(&dir);
 }
-/// SB-37: one refused vote is not a stall; two in a row are, and the
+/// One refused vote is not a stall; two in a row are, and the
 /// snapshot the REST API serves says so.
 #[tokio::test]
 async fn two_consecutive_refused_votes_make_the_snapshot_stuck() {
@@ -373,7 +373,7 @@ async fn two_consecutive_refused_votes_make_the_snapshot_stuck() {
     assert!(snap.election_stalled && snap.leaderless_stuck);
     let _ = std::fs::remove_dir_all(&dir);
 }
-/// SB-37: a refusal that waiting fixes (a writable primary answered)
+/// A refusal that waiting fixes (a writable primary answered)
 /// never counts toward the stall.
 #[tokio::test]
 async fn a_refusal_that_waiting_fixes_never_stalls() {
@@ -393,7 +393,7 @@ async fn a_refusal_that_waiting_fixes_never_stalls() {
     assert!(!snap.election_stalled && !snap.leaderless_stuck);
     let _ = std::fs::remove_dir_all(&dir);
 }
-/// SB-37: a standby that is not the healthiest node only gets the
+/// A standby that is not the healthiest node only gets the
 /// time rule (it casts no vote), and a leader clears it.
 #[tokio::test]
 async fn a_waiting_standby_is_stuck_only_after_a_leaderless_ttl() {
@@ -429,7 +429,7 @@ async fn a_waiting_standby_is_stuck_only_after_a_leaderless_ttl() {
     assert!(!ha.api_snapshot().leaderless_stuck);
     let _ = std::fs::remove_dir_all(&dir);
 }
-/// SB-37: run_cycle feeds the tracker: a DCS that cannot be read for a
+/// Run_cycle feeds the tracker: a DCS that cannot be read for a
 /// whole ttl is stuck, one failed read is not, a good read ends it.
 #[tokio::test]
 async fn run_cycle_reports_an_unreadable_dcs_only_after_a_ttl() {
@@ -529,7 +529,7 @@ async fn priority_kind_never_calls_a_probe() {
 }
 
 /// Async mode and a `/sync` that is not a quorum one with voters:
-/// no vote, normal async election. (Before the SB-13 PR4 gap fix this
+/// no vote, normal async election. (Before the quorum-to-async gap was closed this
 /// test used a `kind: quorum` `/sync` WITH voters and expected no
 /// vote, which is the unsafe quorum -> async window; that case is now
 /// `async_mode_with_a_quorum_sync_state_still_votes`.)
@@ -586,7 +586,7 @@ async fn sync_mode_off_never_calls_a_probe() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// SB-13 PR4 gap 1: `/sync` is `kind: quorum` with voters while the
+/// `/sync` is `kind: quorum` with voters while the
 /// configured mode is already `async` (quorum -> async, T7 not done) or
 /// `sync` (quorum -> sync, T9 not done). Commits acknowledged under
 /// `ANY n` live on some voters only, so the vote applies exactly as in
@@ -1081,7 +1081,7 @@ async fn peer_urls_use_the_local_scheme() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-// (h) the SB-11 ceiling is decided with live values only.
+// (h) the failover lag ceiling is decided with live values only.
 #[tokio::test]
 async fn lag_ceiling_uses_live_values_not_published_ones() {
     // Published values say this node is 10000 bytes behind node2
@@ -1285,7 +1285,7 @@ async fn slow_own_read_with_fast_peers_is_granted_without_extra_delay() {
     assert_eq!(start.elapsed(), crate::live_wal::LIVE_WAL_READ_TIMEOUT);
     let _ = std::fs::remove_dir_all(&dir);
 }
-/// SB-37: quorum recovery through the HA loop.
+/// Quorum recovery through the HA loop.
 mod recovery_tests {
     use super::*;
     use crate::cluster::{Recovery, RecoverySnapshot};
@@ -1432,7 +1432,7 @@ mod recovery_tests {
         }
     }
 
-    /// SB-37 PR B2: the explain served by a node WITHOUT the
+    /// The explain served by a node WITHOUT the
     /// candidate's history file (this node is on timeline 1) uses the
     /// history the candidate reports in `GET /wal`, so it counts the
     /// prefix voters exactly as the candidate's own vote does.
@@ -1696,7 +1696,7 @@ mod recovery_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// SB-37 decision (b): V = {test_node, node2, node3}, q = 3,
+    /// Stuck quorum: V = {test_node, node2, node3}, q = 3,
     /// every voter answers, the old leader is dead: the vote can
     /// never pass. node3 (the lowest) is named while online.
     fn stuck_q_ha(label: &str, dcs: &Arc<MockDcs>, peers: FakePeers) -> (Ha, PathBuf) {

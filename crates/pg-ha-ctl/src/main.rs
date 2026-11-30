@@ -621,7 +621,7 @@ mod tests {
         );
         assert!(text.contains("recover --lost node4 --digest"), "{text}");
     }
-    /// SB-24: `list` shows the lowercase values of `/patroni` and does not re-case them.
+    /// `list` shows the lowercase values of `/patroni` and does not re-case them.
     #[test]
     fn list_prints_the_lowercase_api_values() {
         let body = serde_json::json!({

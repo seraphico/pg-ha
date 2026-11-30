@@ -20,7 +20,7 @@ pub struct AppState {
     lease_timing: Option<LeaseTiming>,
     /// Live WAL reader behind the open `GET /wal` endpoint (peer vote probes)
     wal_probe: Option<Arc<dyn LiveWalProbe>>,
-    /// SB-40: what `POST /vote` does (fence the upstream, then read the WAL)
+    /// What `POST /vote` does (fence the upstream, then read the WAL)
     vote_fencer: Option<Arc<dyn VoteFencer>>,
     /// Caps concurrent `/wal` probes: each one opens a superuser connection
     wal_permits: Arc<tokio::sync::Semaphore>,
@@ -75,14 +75,14 @@ pub struct NodeState {
     pub shutting_down: bool,
     /// `pg-ha.rewind_check` present: may hold forked history; `/replica` is 503.
     pub rewind_check: bool,
-    /// SB-13: `n` of `synchronous_standby_names` as this node's quorum
+    /// `n` of `synchronous_standby_names` as this node's quorum
     /// executor last read it. Only set while this node leads; `None` else.
     pub quorum_n: Option<usize>,
-    /// SB-37: the cluster has had no leader for a whole lock ttl, this node's
+    /// The cluster has had no leader for a whole lock ttl, this node's
     /// last two votes were refused, or the DCS was unreadable for a whole ttl.
     /// `/replica` is 503 while set.
     pub leaderless_stuck: bool,
-    /// SB-37: this node's last two quorum votes were both refused.
+    /// This node's last two quorum votes were both refused.
     pub election_stalled: bool,
 }
 
@@ -261,7 +261,7 @@ impl NodeState {
     /// H2: a healthy replica is running, recorded as a replica, observed in
     /// recovery, and not waiting for a rewind check (forked history must not
     /// be served on the RO path). A server observed out of recovery is never
-    /// served as a replica, whatever its recorded role. SB-37: nor while the
+    /// served as a replica, whatever its recorded role. Nor while the
     /// cluster is leaderless and stuck: the read-only path then has nothing
     /// to follow and an operator has to look.
     pub fn is_healthy_replica(&self) -> bool {

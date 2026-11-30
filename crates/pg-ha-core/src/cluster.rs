@@ -40,12 +40,12 @@ pub struct Cluster {
     /// to tell whether every node has published its timeline evidence.
     #[serde(default)]
     pub dcs_voters: Option<usize>,
-    /// SB-37: the operator's one-shot quorum recovery grant (DCS `/recovery`,
+    /// The operator's one-shot quorum recovery grant (DCS `/recovery`,
     /// TTL = lock ttl). None when absent, expired or unparsable.
     #[serde(default)]
     pub recovery: Option<Recovery>,
 }
-/// SB-37: what a recovery grant was planned against. The grant is used only
+/// What a recovery grant was planned against. The grant is used only
 /// while the live `/sync` and `/timeline` still equal it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecoverySnapshot {
@@ -83,7 +83,7 @@ impl RecoverySnapshot {
         sync.is_some_and(|s| Self::of(s, timeline) == *self)
     }
 }
-/// SB-37: DCS `/recovery`, written create-only by `POST /recovery` and
+/// DCS `/recovery`, written create-only by `POST /recovery` and
 /// deleted by any leader lock acquisition, by `DELETE /recovery`, or by its
 /// TTL. It lets `candidate` win the vote with every voter outside `lost`
 /// instead of `q` voters, accepting that commits held only by `lost` may be
@@ -526,7 +526,7 @@ pub struct SyncState {
     pub quorum: u32,
 
     /// Which synchronous-replication semantics the `quorum` field and the
-    /// `sync_standby` list follow (SB-13). Absent in old `/sync` values and old
+    /// `sync_standby` list follow. Absent in old `/sync` values and old
     /// Raft snapshots, which means [`SyncKind::Priority`]. It is skipped on
     /// serialization while `Priority`, so a Priority `/sync` value stays
     /// byte-for-byte what older versions wrote and read.
@@ -556,7 +556,7 @@ impl SyncKind {
     }
 }
 
-/// SB-13: has `q` been relaxed to `|V| - n`? `voters` is `|V|`, `n` the
+/// Has `q` been relaxed to `|V| - n`? `voters` is `|V|`, `n` the
 /// number PostgreSQL enforces (`ANY n`, 0 when `synchronous_standby_names` is
 /// empty). While voters exist but `n` is still 0 the value is not settled:
 /// `q = |V|` there is the "not relaxed yet" state, not a finished one.
@@ -577,7 +577,7 @@ impl SyncState {
             .len()
     }
 
-    /// SB-13: is this a Quorum `/sync` whose `q` equals `|V| - n`, given the
+    /// Is this a Quorum `/sync` whose `q` equals `|V| - n`, given the
     /// `n` the leader observed with `SHOW synchronous_standby_names`? `None`
     /// when the kind is not Quorum or `n` is unknown.
     pub fn quorum_settled(&self, observed_n: Option<usize>) -> Option<bool> {
@@ -654,7 +654,7 @@ impl Failover {
 #[cfg(test)]
 mod tests {
     use super::*;
-    /// SB-24: as_str, Display and serde agree for every variant, and none has an uppercase letter.
+    /// As_str, Display and serde agree for every variant, and none has an uppercase letter.
     #[test]
     fn member_role_and_state_strings_are_lowercase_and_agree_with_serde() {
         for r in MemberRole::ALL {
@@ -783,7 +783,7 @@ mod tests {
         );
 
         // Quorum round-trips, and an old reader (no deny_unknown_fields; the
-        // pre-SB-13 shape is simulated by a map) ignores the extra key.
+        // older shape is simulated by a map) ignores the extra key.
         let q = SyncState {
             kind: SyncKind::Quorum,
             ..s

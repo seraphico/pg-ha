@@ -691,7 +691,7 @@ fn a_failed_set_pg_is_recorded_as_pending_because_the_file_may_have_changed() {
 #[test]
 fn a_pending_set_is_not_replayed_after_the_mode_changed() {
     // An async cycle fails its `set_pg("")`; the operator goes back to quorum.
-    // The retry must not empty PostgreSQL while /sync is a quorum (SB-38 CI).
+    // The retry must not empty PostgreSQL while /sync is a quorum.
     let show = "ANY 2 (\"n1\",\"n2\")";
     let s = || Some(sync("n0", "n1,n2", 0, SyncKind::Quorum));
     let mut exec = ready_with_mark(show, 500);
@@ -906,7 +906,7 @@ fn t7_off_ends_with_the_exact_priority_off_value() {
         serde_json::to_string(last).unwrap(),
         r#"{"leader":"n0","sync_standby":null,"quorum":0}"#
     );
-    // SB-38: PostgreSQL is emptied first; no `/sync` write publishes q >= |V|.
+    // PostgreSQL is emptied first; no `/sync` write publishes q >= |V|.
     let first_set = io.calls.iter().position(|c| c.starts_with("set:")).unwrap();
     assert!(
         io.calls[..first_set].iter().all(|c| !c.starts_with("dcs:")),
@@ -920,7 +920,7 @@ fn t7_off_ends_with_the_exact_priority_off_value() {
     );
 }
 
-// ───────────────────────────── SB-38 ─────────────────────────────
+// ───────────────────────────── leaving quorum ─────────────────────────────
 
 /// Async leave, PostgreSQL already empty: `/sync` is `(V={n1,n2}, q=1)`.
 fn leave_async_input() -> ExecInput {
@@ -933,7 +933,7 @@ fn leave_async_input() -> ExecInput {
 }
 
 #[test]
-fn sb38_handoff_waits_while_a_voter_lags_and_proceeds_when_caught_up() {
+fn handoff_waits_while_a_voter_lags_and_proceeds_when_caught_up() {
     let inp = leave_async_input();
     // Mark 500 taken for the empty value; n2 is 1 byte short.
     let mut exec = ready_with_mark("", 500);
@@ -954,7 +954,7 @@ fn sb38_handoff_waits_while_a_voter_lags_and_proceeds_when_caught_up() {
 }
 
 #[test]
-fn sb38_handoff_waits_for_a_voter_with_no_replication_row() {
+fn handoff_waits_for_a_voter_with_no_replication_row() {
     let inp = leave_async_input();
     let mut exec = ready_with_mark("", 500);
     let mut io = FakeIo::new("", &[("n1", 1000)]);
@@ -963,7 +963,7 @@ fn sb38_handoff_waits_for_a_voter_with_no_replication_row() {
 }
 
 #[test]
-fn sb38_handoff_wait_is_rate_limited() {
+fn handoff_wait_is_rate_limited() {
     let mut exec = ready();
     assert!(exec.note_handoff_wait(true), "first cycle logs");
     for _ in 0..(WARN_EVERY_CYCLES - 2) {
@@ -975,7 +975,7 @@ fn sb38_handoff_wait_is_rate_limited() {
 }
 
 #[test]
-fn sb38_leaving_async_does_not_raise_q_to_v_even_with_a_stale_mark() {
+fn leaving_async_does_not_raise_q_to_v_even_with_a_stale_mark() {
     // A fresh mark blocks relaxing; the exemption must still keep q at 1.
     let inp = leave_async_input();
     let mut io = FakeIo::new("", &ALL);
@@ -991,7 +991,7 @@ fn sb38_leaving_async_does_not_raise_q_to_v_even_with_a_stale_mark() {
 }
 
 #[test]
-fn sb38_leaving_async_with_an_unreadable_value_raises_q_before_replacing_it() {
+fn leaving_async_with_an_unreadable_value_raises_q_before_replacing_it() {
     // A wildcard is not asynchronous: the exemption does not apply, so q goes
     // to |V| before the value is replaced.
     let inp = leave_async_input();
@@ -1014,7 +1014,7 @@ fn leave_sync_input(count: usize, q: u32) -> ExecInput {
 }
 
 #[test]
-fn sb38_sync_leave_removes_the_voter_and_relaxes_q_in_one_write() {
+fn sync_leave_removes_the_voter_and_relaxes_q_in_one_write() {
     // ANY 2 of V={n1,n2,n3}: q = 1. Target q* = 0; everyone is caught up.
     let show = "ANY 2 (\"n1\",\"n2\")";
     let inp = leave_sync_input(2, 1);
@@ -1027,7 +1027,7 @@ fn sb38_sync_leave_removes_the_voter_and_relaxes_q_in_one_write() {
 }
 
 #[test]
-fn sb38_sync_leave_waits_when_the_merged_q_would_not_be_below_v() {
+fn sync_leave_waits_when_the_merged_q_would_not_be_below_v() {
     // V={n1,n2,n3}, S={n1}, n=1: q = 2. Target V*={n1}, q* = 0. While n1 is
     // short of the mark q' = min(2, max(0, 1)) = 1 = |V*|: no write at all
     // (the old order removed voters with q=2 unchanged, above |V*| = 1).
@@ -1052,7 +1052,7 @@ fn sb38_sync_leave_waits_when_the_merged_q_would_not_be_below_v() {
 }
 
 #[test]
-fn sb38_sync_leave_with_a_fresh_mark_does_not_write() {
+fn sync_leave_with_a_fresh_mark_does_not_write() {
     let show = "ANY 2 (\"n1\",\"n2\")";
     let inp = leave_sync_input(2, 1);
     let mut io = FakeIo::new(show, &ALL);
@@ -1210,7 +1210,7 @@ fn build_sync_state_matches_the_priority_wire_form() {
     );
 }
 
-// ───────────────────────────── SB-13 PR3c: pre_promote_sync ─────────────────────────────
+// ───────────────────────────── pre_promote_sync ─────────────────────────────
 
 /// Panics on any call: the Priority/Off paths must not even look at the lease.
 struct PanicIo;
@@ -1271,7 +1271,7 @@ fn pre_promote_writes_the_post_promotion_value_then_confirms_with_show() {
     assert!(io.dcs_writes.is_empty(), "/sync is the executor's job");
 }
 
-/// SB-37: under a recovery grant the value names the voters outside `lost`
+/// Under a recovery grant the value names the voters outside `lost`
 /// with `ANY 1`, or nothing when no other voter is left; never the inherited
 /// shape (whose first write would block on the lost voters).
 #[test]
@@ -1594,7 +1594,7 @@ fn finalization_after_the_pre_promote_write_installs_v_prime_and_without_it_rese
     );
 }
 
-// ─────────────── SB-13 PR4: operator warnings and their rate limit ───────────────
+// ─────────────── operator warnings and their rate limit ───────────────
 
 fn nofailover(mut m: Member) -> Member {
     m.tags
@@ -1775,12 +1775,12 @@ fn the_window_warning_fires_on_open_and_every_30th_cycle_and_resets_on_close() {
     assert!(exec.note_window(true));
 }
 
-// ───────────────────────────── SB-36 ─────────────────────────────
+// ───────────────────────────── enabling window and rejoin window ─────────────────────────────
 
 /// Fix 1: an async cluster turned to quorum writes `/sync` with the settled
 /// `q = |V| - n` first, then PostgreSQL, in the same cycle.
 #[test]
-fn sb36_enable_writes_settled_q_before_the_pg_value() {
+fn enable_writes_settled_q_before_the_pg_value() {
     let inp = input(Q, 2, &three(), None);
     let mut io = FakeIo::new("", &ALL);
     assert_eq!(cycle(&mut ready(), &mut io, &inp), ExecOutcome::Progressed);
@@ -1796,7 +1796,7 @@ fn sb36_enable_writes_settled_q_before_the_pg_value() {
 /// A crash between the two enabling writes: the next cycle does not raise `q`
 /// and only sets PostgreSQL.
 #[test]
-fn sb36_enabling_window_is_not_undone_and_only_pg_follows() {
+fn enabling_window_is_not_undone_and_only_pg_follows() {
     let inp = input(
         Q,
         2,
@@ -1811,7 +1811,7 @@ fn sb36_enabling_window_is_not_undone_and_only_pg_follows() {
 /// A `/sync` stuck at `q = |V|` with PostgreSQL asynchronous is not lowered
 /// before the SI-4 gate (fresh mark).
 #[test]
-fn sb36_stuck_q_is_not_lowered_before_the_gate() {
+fn stuck_q_is_not_lowered_before_the_gate() {
     let inp = input(
         Q,
         2,
@@ -1827,7 +1827,7 @@ fn sb36_stuck_q_is_not_lowered_before_the_gate() {
 /// Fix 2: a voter that stops streaming but keeps its member record stays in
 /// `V`, so nothing is written while it is away nor when it comes back.
 #[test]
-fn sb36_briefly_offline_voter_is_kept_and_its_return_raises_nothing() {
+fn briefly_offline_voter_is_kept_and_its_return_raises_nothing() {
     let show = "ANY 1 (\"n1\",\"n2\")";
     let inp = input(
         Q,
@@ -1848,7 +1848,7 @@ fn sb36_briefly_offline_voter_is_kept_and_its_return_raises_nothing() {
 /// Once the voter's member record expired (or it is `nosync`), the usual
 /// removal applies: `S` shrinks first and `q` is kept.
 #[test]
-fn sb36_expired_or_nosync_offline_voter_is_removed_as_before() {
+fn expired_or_nosync_offline_voter_is_removed_as_before() {
     let show = "ANY 1 (\"n1\",\"n2\")";
     let mut nosync = input(
         Q,
@@ -1867,7 +1867,7 @@ fn sb36_expired_or_nosync_offline_voter_is_removed_as_before() {
 }
 
 #[test]
-fn sb36_keep_offline_voters_rule() {
+fn keep_offline_voters_rule() {
     let names = |v: &[&str]| -> Names { v.iter().map(|s| s.to_string()).collect() };
     let members = vec![
         member("n1", false),

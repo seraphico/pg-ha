@@ -1114,7 +1114,7 @@ async fn test_start_without_marker_when_last_ran_as_standby() {
 
 #[tokio::test]
 async fn test_start_marks_standby_forked_off_the_newest_timeline() {
-    let m = start_fork_case("sb31-start-diverged", "0/8038750", &[SEG8_TL1, HIST2])
+    let m = start_fork_case("start-fork-diverged", "0/8038750", &[SEG8_TL1, HIST2])
         .await
         .expect("rewind-check marker");
     assert!(
@@ -1128,11 +1128,11 @@ async fn test_start_marks_standby_forked_off_the_newest_timeline() {
 #[tokio::test]
 async fn test_start_no_marker_when_not_past_the_switchpoint() {
     assert_eq!(
-        start_fork_case("sb31-start-at-s", "0/8037260", &[SEG8_TL1, HIST2]).await,
+        start_fork_case("start-fork-at-s", "0/8037260", &[SEG8_TL1, HIST2]).await,
         None
     );
     assert_eq!(
-        start_fork_case("sb31-start-behind", "0/7000120", &[SEG8_TL1, HIST2]).await,
+        start_fork_case("start-fork-behind", "0/7000120", &[SEG8_TL1, HIST2]).await,
         None
     );
 }
@@ -1140,7 +1140,7 @@ async fn test_start_no_marker_when_not_past_the_switchpoint() {
 #[tokio::test]
 async fn test_start_no_marker_without_a_newer_history() {
     assert_eq!(
-        start_fork_case("sb31-start-no-hist", "0/8038750", &[SEG8_TL1]).await,
+        start_fork_case("start-fork-no-hist", "0/8038750", &[SEG8_TL1]).await,
         None
     );
 }
@@ -1150,7 +1150,7 @@ async fn test_start_no_marker_for_an_unrelated_timeline() {
     // Timeline 4's history lists only timeline 3; this node is on 1.
     let unrelated = ("00000004.history", "3\t0/10\tx\n");
     assert_eq!(
-        start_fork_case("sb31-start-unrelated", "0/8038750", &[SEG8_TL1, unrelated]).await,
+        start_fork_case("start-fork-unrelated", "0/8038750", &[SEG8_TL1, unrelated]).await,
         None
     );
 }

@@ -1,4 +1,4 @@
-//! SB-37: a standby restarts PostgreSQL to follow the lock holder only
+//! A standby restarts PostgreSQL to follow the lock holder only
 //! when the lock is confirmed (see `follow::follow_restart_refusal`).
 use super::*;
 use crate::quorum::WalPosition;

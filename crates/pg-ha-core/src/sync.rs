@@ -89,7 +89,7 @@ impl SyncManager {
     /// - `Priority`: the first `count` candidates (`FIRST count (...)`).
     /// - `Quorum`: ALL eligible candidates, sorted by name, with `count` as the
     ///   `ANY n` confirmation number (`ANY n (V)`, `quorum = |V| - n`).
-    ///   `count` is never used to truncate the list (SB-13: truncating made
+    ///   `count` is never used to truncate the list (truncating made
     ///   every listed name mandatory, which is not a quorum).
     ///
     /// Returns `None` if sync mode is Off.
@@ -382,7 +382,7 @@ mod tests {
 
     #[test]
     fn test_quorum_mode() {
-        // SB-13: Quorum lists ALL eligible voters (no truncation to N) and
+        // Quorum lists ALL eligible voters (no truncation to N) and
         // `quorum = |V| - n`. Previously this emitted `ANY 2 ("r1","r2")`.
         let mgr = SyncManager::new(SyncMode::Quorum, 2, false);
         let members = vec![

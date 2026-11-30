@@ -105,7 +105,7 @@ pub(crate) fn timeline_begin(data_dir: &Path, timeline: u64) -> Result<Option<u6
     }
 }
 
-/// SB-37: the ancestors of `timeline` and where each ended, from its own
+/// The ancestors of `timeline` and where each ended, from its own
 /// history file (empty for timeline 1). `Ok(None)` when the file does not
 /// exist. Every line must name a parent below `timeline`.
 pub(crate) fn timeline_ancestors(
@@ -160,7 +160,7 @@ pub(crate) fn newest_history(data_dir: &Path) -> Result<HistoryEvidence, String>
     })
 }
 
-/// SB-37 / SB-31: this standby's WAL left timeline `replay_timeline` after the
+/// This standby's WAL left timeline `replay_timeline` after the
 /// point where the newest timeline on disk (`newest`) branched off it, so
 /// PostgreSQL cannot follow `newest` ("new timeline N forked off current
 /// database system timeline M before current recovery point").
@@ -457,7 +457,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // ── SB-37 / SB-31: forked-off standby ──
+    // ── forked-off standby ──
     // Values of the PG 18.7 run (evidence/pr-b2-prestart-probe.md): the new
     // primary's 00000002.history is "1 0/8037260"; the named voter replayed
     // timeline 1 up to 0/8038750 (30 commits past the switchpoint), and its

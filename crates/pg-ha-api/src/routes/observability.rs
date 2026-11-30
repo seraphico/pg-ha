@@ -13,7 +13,7 @@ pub(crate) async fn get_metrics(State(state): State<RouterState>) -> impl IntoRe
 
     let role_str = s.role.as_str();
     let state_str = s.state.as_str();
-    // SB-10: unknown is not 0. HELP/TYPE stay, the sample line is omitted.
+    // Unknown is not 0. HELP/TYPE stay, the sample line is omitted.
     let timeline_sample = s
         .timeline
         .map(|v| format!("pg_ha_timeline {v}\n"))

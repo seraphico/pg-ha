@@ -1103,7 +1103,7 @@ proxy:
         assert_eq!(config.watchdog.safety_margin, 5);
     }
 
-    // ─── SB-03: REST API TLS config ───
+    // ─── REST API TLS config ───
 
     /// Without a `restapi.tls` block the REST API stays plaintext (absent = no TLS).
     #[test]

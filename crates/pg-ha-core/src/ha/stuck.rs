@@ -1,4 +1,4 @@
-//! SB-37: is the cluster leaderless and not healing?
+//! Is the cluster leaderless and not healing?
 //!
 //! `/replica` must stay 200 during an ordinary failover (the lock is absent
 //! for a few seconds) and turn 503 only when the cluster is stuck: no leader

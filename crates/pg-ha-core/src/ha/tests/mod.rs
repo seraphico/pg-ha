@@ -72,7 +72,7 @@ struct MockDcs {
     fail_cluster_reads: std::sync::atomic::AtomicBool,
     /// Number of `get_cluster` calls.
     cluster_reads: std::sync::atomic::AtomicUsize,
-    /// `quorum_confirmed()` (SB-37); true by default.
+    /// `quorum_confirmed()`; true by default.
     quorum_confirmed: std::sync::atomic::AtomicBool,
 }
 
@@ -677,7 +677,7 @@ fn lock_held_by(dcs: &MockDcs) -> Option<String> {
     dcs.leader_held_by.lock().unwrap().clone()
 }
 
-// ─────────────────── SB-29: commands validate a fresh cluster ───────────────────
+// ─────────────────── commands validate a fresh cluster ───────────────────
 
 fn with_member_state(mut cluster: Cluster, name: &str, state: MemberState) -> Cluster {
     for m in cluster.members.iter_mut().filter(|m| m.name == name) {
@@ -727,7 +727,7 @@ fn member_at(name: &str, conn_url: &str) -> Member {
     }
 }
 
-// ─────────────────── SB-13 PR3b: the quorum executor seam ───────────────────
+// ─────────────────── the quorum executor seam ───────────────────
 
 /// The sync-related inputs of one `quorum_executor_applies` probe.
 fn probe_applies(
@@ -921,7 +921,7 @@ enum FakeBin {
     PgCtlFastStopFails,
     /// pg_ctl stop: every mode fails. Modes recorded.
     PgCtlStopFails,
-    /// SB-28: pg_controldata prints the state in `pg-ha-test.state`; a
+    /// Pg_controldata prints the state in `pg-ha-test.state`; a
     /// `postgres --single` that dies when standby.signal / recovery.signal
     /// exists, otherwise sets the state to `shut down`; pg_rewind fails
     /// unless the state is clean (like the real one on a single-user
@@ -929,7 +929,7 @@ enum FakeBin {
     UncleanTarget,
     /// As `UncleanTarget`, but the single-user run fails (PANIC).
     UncleanTargetSingleUserFails,
-    /// SB-13 PR3c: pg_ctl records every invocation in
+    /// Pg_ctl records every invocation in
     /// `pg-ha-test.pg_ctl_calls` and succeeds (`promote -D <dir> -w`:
     /// `$3` is the data directory).
     PgCtlRecords,
@@ -1147,7 +1147,7 @@ fn assert_not_started(ha: &Ha) {
     assert_eq!(ha.start_fail_count, 0);
 }
 
-/// SB-37 / SB-31 start check: a standby (pg_control `in archive
+/// Start check: a standby (pg_control `in archive
 /// recovery`) with `min_recovery` as its minimum recovery point and the
 /// given files in pg_wal.
 async fn start_fork_case(label: &str, min_recovery: &str, wal: &[(&str, &str)]) -> Option<String> {
@@ -1240,7 +1240,7 @@ fn follower_msg(result: &CycleResult) -> &str {
     }
 }
 
-// ─────────── SB-13 PR4: an invalid stored /config never means async ───────────
+// ─────────── an invalid stored /config never means async ───────────
 
 const OLD_BOOL_CONFIG: &str = r#"{"synchronous_mode": true}"#;
 
@@ -1267,7 +1267,7 @@ async fn leader_on_fake_pg(label: &str) -> (Ha, PathBuf, Arc<MockDcs>, fake_pg::
     (ha, dir, dcs, pg)
 }
 
-// ─────────── SB-13 PR4 gap 2: a failed /config read is never async ───────────
+// ─────────── a failed /config read is never async ───────────
 fn fail_config_reads(dcs: &MockDcs, fail: bool) {
     dcs.fail_config_reads
         .store(fail, std::sync::atomic::Ordering::SeqCst);
@@ -1293,7 +1293,7 @@ impl tracing::Subscriber for ErrorCounter {
     fn exit(&self, _: &tracing::span::Id) {}
 }
 
-// ─────────────────── SB-13 PR3c: the pre-promote write ───────────────────
+// ─────────────────── the pre-promote write ───────────────────
 fn pg_ctl_calls(dir: &std::path::Path) -> Vec<String> {
     std::fs::read_to_string(dir.join("pg-ha-test.pg_ctl_calls"))
         .map(|s| s.lines().map(str::to_string).collect())
@@ -1386,7 +1386,7 @@ fn some_pending() -> crate::cluster::PendingPromote {
     }
 }
 
-// ─── /history (SB-09) ───
+// ─── /history ───
 
 fn pending_failover() -> history_log::PendingHistory {
     history_log::PendingHistory {
@@ -1626,9 +1626,9 @@ fn rewind_test_ha(label: &str, kind: FakeBin) -> (Ha, PathBuf, CommandSender) {
     (ha, dir, tx)
 }
 
-// ─────────────────── SB-28: clean shutdown before pg_rewind ───────────────────
+// ─────────────────── clean shutdown before pg_rewind ───────────────────
 
-fn sb28_calls(dir: &std::path::Path) -> Vec<String> {
+fn rewind_fake_calls(dir: &std::path::Path) -> Vec<String> {
     std::fs::read_to_string(dir.join("pg-ha-test.calls"))
         .unwrap_or_default()
         .lines()
@@ -1636,7 +1636,7 @@ fn sb28_calls(dir: &std::path::Path) -> Vec<String> {
         .collect()
 }
 
-fn sb28_single_user_cmd(dir: &std::path::Path) -> String {
+fn rewind_single_user_cmd(dir: &std::path::Path) -> String {
     format!("postgres --single -F -D {} template1", dir.display())
 }
 

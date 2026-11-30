@@ -104,7 +104,7 @@ pub(crate) async fn post_reinitialize(State(state): State<RouterState>) -> impl 
     send_command(state, ManagementCommand::Reinitialize).await
 }
 
-/// `POST /recovery` body (SB-37). Unknown fields are refused.
+/// `POST /recovery` body. Unknown fields are refused.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RecoveryRequest {
@@ -143,13 +143,13 @@ fn validate_recovery(body: RecoveryRequest) -> Result<(Vec<String>, String), Str
     Ok((lost, body.digest.to_ascii_lowercase()))
 }
 
-/// GET /recovery — SB-37 read-only quorum recovery assessment. It reads every
+/// GET /recovery — read-only quorum recovery assessment. It reads every
 /// member's `GET /wal`, so it is behind the management authentication.
 pub(crate) async fn get_recovery(State(state): State<RouterState>) -> impl IntoResponse {
     send_command(state, ManagementCommand::RecoveryExplain).await
 }
 
-/// POST /recovery — SB-37 authorize the recovery the explain proposed.
+/// POST /recovery — authorize the recovery the explain proposed.
 pub(crate) async fn post_recovery(
     State(state): State<RouterState>,
     body: Result<Json<RecoveryRequest>, axum::extract::rejection::JsonRejection>,
@@ -168,7 +168,7 @@ pub(crate) async fn post_recovery(
     }
 }
 
-/// DELETE /recovery — SB-37 delete an unused grant.
+/// DELETE /recovery — delete an unused grant.
 pub(crate) async fn delete_recovery(State(state): State<RouterState>) -> impl IntoResponse {
     send_command(state, ManagementCommand::RecoveryCancel).await
 }

@@ -857,7 +857,7 @@ mod tests {
         assert!(state.replicas().is_empty());
     }
 
-    /// SB-37: a 503 from `/replica` (the leaderless-stuck reason) is an HTTP
+    /// A 503 from `/replica` (the leaderless-stuck reason) is an HTTP
     /// answer, not a transport failure: the probe reports "not healthy", the
     /// backend leaves the RO pool, and a later 200 restores it. No proxy
     /// source change is needed for the new `/replica` rule.

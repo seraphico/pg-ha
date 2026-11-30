@@ -488,11 +488,11 @@ struct ConfigDcs {
     writes: std::sync::atomic::AtomicUsize,
     /// The `/sync` value `get_cluster` reports.
     sync: std::sync::Mutex<Option<pg_ha_core::cluster::SyncState>>,
-    /// The leader `get_cluster` reports (SB-40: `POST /vote` needs it empty).
+    /// The leader `get_cluster` reports (`POST /vote` needs it empty).
     leader: std::sync::Mutex<Option<pg_ha_core::cluster::Leader>>,
-    /// The `/recovery` grant `get_cluster` reports (SB-37).
+    /// The `/recovery` grant `get_cluster` reports.
     recovery: std::sync::Mutex<Option<pg_ha_core::cluster::Recovery>>,
-    /// The members `get_cluster` reports (SB-24: `/cluster` role values).
+    /// The members `get_cluster` reports (`/cluster` role values).
     members: std::sync::Mutex<Vec<pg_ha_core::cluster::Member>>,
 }
 
@@ -782,7 +782,7 @@ async fn body_text(state: AppState, uri: &str) -> (StatusCode, String) {
     (status, String::from_utf8(body.to_vec()).unwrap())
 }
 
-/// SB-37: a leaderless, stuck cluster makes `/replica` 503 with the reason;
+/// A leaderless, stuck cluster makes `/replica` 503 with the reason;
 /// `/primary` and `/health` keep answering from their own state, and clearing
 /// the flag brings the replica back.
 #[tokio::test]
@@ -815,7 +815,7 @@ async fn test_replica_is_503_with_the_reason_only_while_stuck() {
     state.update(|s| s.leaderless_stuck = false).await;
     assert_eq!(status_of(state, "/replica").await, StatusCode::OK);
 }
-/// SB-37: the flag never touches `/primary` or `/health` of the primary.
+/// The flag never touches `/primary` or `/health` of the primary.
 #[tokio::test]
 async fn test_stuck_flag_does_not_affect_the_primary_endpoints() {
     let state = test_state();
@@ -829,7 +829,7 @@ async fn test_stuck_flag_does_not_affect_the_primary_endpoints() {
     assert_eq!(status_of(state.clone(), "/primary").await, StatusCode::OK);
     assert_eq!(status_of(state, "/health").await, StatusCode::OK);
 }
-/// SB-37: a node that is not a healthy replica for another reason keeps its
+/// A node that is not a healthy replica for another reason keeps its
 /// own 503 and does not claim the stuck reason when the cluster is fine.
 #[tokio::test]
 async fn test_replica_503_without_the_flag_has_no_stuck_reason() {
@@ -840,7 +840,7 @@ async fn test_replica_503_without_the_flag_has_no_stuck_reason() {
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert!(!body.contains("election is stuck"), "{body}");
 }
-/// SB-10: an unknown lag fails open: 200 with `"lag": null`, never 503.
+/// An unknown lag fails open: 200 with `"lag": null`, never 503.
 #[tokio::test]
 async fn test_replica_lag_unknown_fails_open() {
     let state = test_state();
@@ -852,7 +852,7 @@ async fn test_replica_lag_unknown_fails_open() {
     assert!(json["lag"].is_null());
 }
 
-/// SB-10: the limit is exclusive of equality: lag == max passes, max+1 fails.
+/// The limit is exclusive of equality: lag == max passes, max+1 fails.
 #[tokio::test]
 async fn test_replica_lag_known_boundary() {
     let state = test_state();
@@ -867,7 +867,7 @@ async fn test_replica_lag_known_boundary() {
     );
 }
 
-/// SB-10: unknown timeline / lag omit the sample line (HELP/TYPE stay).
+/// Unknown timeline / lag omit the sample line (HELP/TYPE stay).
 #[tokio::test]
 async fn test_metrics_omit_unknown_samples() {
     let state = test_state();
@@ -885,7 +885,7 @@ async fn test_metrics_omit_unknown_samples() {
     assert!(!text.contains("\npg_ha_timeline "));
 }
 
-/// SB-10: /primary and /patroni expose the three fields.
+/// /primary and /patroni expose the three fields.
 #[tokio::test]
 async fn test_primary_and_patroni_show_fields() {
     let state = test_state();
@@ -975,7 +975,7 @@ mod wal_endpoint {
         assert_eq!(body["wal_position"], 4242);
         assert_eq!(body["pg_in_recovery"], true);
     }
-    /// SB-37: the node's own history file for its timeline is published,
+    /// The node's own history file for its timeline is published,
     /// absent when there is none.
     #[tokio::test]
     async fn timeline_history_is_published() {
@@ -1092,7 +1092,7 @@ async fn test_default_own_tags_keep_replica_200_and_report_defaults() {
     assert_eq!(json["tags"]["noloadbalance"], false);
 }
 
-// ─── GET /cluster: the `sync` object (SB-13) ───
+// ─── GET /cluster: the `sync` object ───
 
 fn sync_value(
     voters: Option<&str>,
@@ -1137,7 +1137,7 @@ async fn cluster_sync_is_null_without_a_sync_state() {
     assert!(json["sync"].is_null());
 }
 
-/// SB-37: `/cluster` carries the `election` object; `hint` only when stuck.
+/// `/cluster` carries the `election` object; `hint` only when stuck.
 #[tokio::test]
 async fn cluster_election_follows_the_flags() {
     let (state, _dcs) = config_state("{}");
@@ -1240,7 +1240,7 @@ async fn cluster_sync_for_priority_hides_the_legacy_quorum_field() {
     );
 }
 
-// ───────────────────────── POST /vote (SB-40) ─────────────────────────
+// ───────────────────────── POST /vote ─────────────────────────
 mod vote_endpoint {
     use super::*;
     use async_trait::async_trait;
@@ -1419,7 +1419,7 @@ mod vote_endpoint {
     }
 }
 
-// ───────────────────────── /recovery (SB-37) ─────────────────────────
+// ───────────────────────── /recovery ─────────────────────────
 mod recovery {
     use super::*;
     use pg_ha_core::commands::{CommandResponse, ManagementCommand};
@@ -1638,7 +1638,7 @@ mod recovery {
         assert!((9..=10).contains(&left), "{left}");
     }
 
-    /// SB-24: the `status` of every command response is lowercase.
+    /// The `status` of every command response is lowercase.
     #[tokio::test]
     async fn status_values_are_pinned_lowercase() {
         for (reply, text, code) in [
@@ -1673,7 +1673,7 @@ async fn json_of(state: &AppState, uri: &str) -> (StatusCode, serde_json::Value)
     (status, json)
 }
 
-/// SB-24: `/patroni` pins the exact JSON values for every role and state.
+/// `/patroni` pins the exact JSON values for every role and state.
 #[tokio::test]
 async fn test_patroni_pins_lowercase_role_and_state_values() {
     let roles = [
@@ -1710,7 +1710,7 @@ async fn test_patroni_pins_lowercase_role_and_state_values() {
     }
 }
 
-/// SB-24: every endpoint that returns `role`/`state` uses the lowercase value,
+/// Every endpoint that returns `role`/`state` uses the lowercase value,
 /// in the 503 bodies as well. No emitted role/state value has an uppercase letter.
 #[tokio::test]
 async fn test_no_emitted_role_or_state_value_has_an_uppercase_letter() {
@@ -1804,7 +1804,7 @@ fn collect_enum_values(v: &serde_json::Value, keys: &[&str], out: &mut Vec<(Stri
         _ => {}
     }
 }
-/// SB-24: `/cluster` pins `members[].role` for every role and `sync.kind`.
+/// `/cluster` pins `members[].role` for every role and `sync.kind`.
 #[tokio::test]
 async fn test_cluster_pins_member_roles_and_sync_kind() {
     use pg_ha_core::cluster::SyncKind;
@@ -1833,7 +1833,7 @@ async fn test_cluster_pins_member_roles_and_sync_kind() {
         }
     }
 }
-/// SB-24: `/history` pins every `event_type`.
+/// `/history` pins every `event_type`.
 #[tokio::test]
 async fn test_history_pins_every_event_type() {
     use pg_ha_core::history::{HistoryEntry, HistoryEventType as E};
@@ -1864,7 +1864,7 @@ async fn test_history_pins_every_event_type() {
         assert_eq!(e["event_type"], text);
     }
 }
-/// SB-24: `/config` returns `synchronous_mode` as `async`, `sync` or `quorum`.
+/// `/config` returns `synchronous_mode` as `async`, `sync` or `quorum`.
 #[tokio::test]
 async fn test_config_pins_synchronous_mode_values() {
     for mode in ["async", "sync", "quorum"] {
@@ -1874,7 +1874,7 @@ async fn test_config_pins_synchronous_mode_values() {
         assert_eq!(json["synchronous_mode"], mode);
     }
 }
-/// SB-24: `/sync` and `/async` pin the 200 roles and the 503 role.
+/// `/sync` and `/async` pin the 200 roles and the 503 role.
 #[tokio::test]
 async fn test_sync_and_async_bodies_are_pinned() {
     use pg_ha_core::cluster::SyncKind;
@@ -1897,7 +1897,7 @@ async fn test_sync_and_async_bodies_are_pinned() {
     assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(j["role"], "replica");
 }
-/// SB-24: one scan over every enum-valued key of every endpoint. The node is set
+/// One scan over every enum-valued key of every endpoint. The node is set
 /// up so the 200 and the 503 bodies of all endpoints are reached.
 #[tokio::test]
 async fn test_no_enum_value_of_any_endpoint_has_an_uppercase_letter() {

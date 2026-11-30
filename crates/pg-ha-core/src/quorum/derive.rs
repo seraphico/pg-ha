@@ -1,5 +1,4 @@
-//! Deriving the planner's [`QuorumState`] from what is actually observed
-//! (SB-13, PR3a). Pure.
+//! Deriving the planner's [`QuorumState`] from what is actually observed. Pure.
 //!
 //! The executor remembers nothing between cycles (plan 3.2): each cycle it
 //! reads DCS `/sync` and `SHOW synchronous_standby_names` and calls

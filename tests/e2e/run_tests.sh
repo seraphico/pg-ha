@@ -60,7 +60,7 @@ while [[ $# -gt 0 ]]; do
             echo "  smoke            Quick smoke test (quick_test.sh)"
             echo "  bootstrap        Cluster bootstrap tests"
             echo "  failover         Auto failover tests"
-            echo "  failover_ttl     /failover key TTL (SB-05) tests"
+            echo "  failover_ttl     /failover key TTL tests"
             echo "  switchover       Manual switchover tests"
             echo "  partition        Network partition tests"
             echo "  pause            Pause mode tests"
@@ -69,9 +69,9 @@ while [[ $# -gt 0 ]]; do
             echo "  connections      Database connection tests"
             echo "  rejoin           Old primary rejoin tests"
             echo "  tags             Node tags: DCS publication, candidate checks, nosync"
-            echo "  rewind_unclean   SB-28: ahead replica killed uncleanly rejoins by itself"
-            echo "  quorum_selfheal  SB-37: quorum cluster without a leader heals itself / reports stuck (QSH_NODES=3|5)"
-            echo "  quorum_recovery  SB-37: pg-ha-ctl recover for lost voters (QRC_NODES=3|5; the real recovery needs 5)"
+            echo "  rewind_unclean   ahead replica killed uncleanly rejoins by itself"
+            echo "  quorum_selfheal  quorum cluster without a leader heals itself / reports stuck (QSH_NODES=3|5)"
+            echo "  quorum_recovery  pg-ha-ctl recover for lost voters (QRC_NODES=3|5; the real recovery needs 5)"
             echo "  consistency      Cross-layer consistency tests"
             echo "  ha_full          Full HA lifecycle tests"
             echo ""
@@ -312,9 +312,9 @@ run_specific_test() {
         connections|db) file="test_db_connections.sh" ;;
         rejoin)     file="test_rejoin.sh" ;;
         tags)       file="test_tags.sh" ;;
-        rewind_unclean|sb28) file="test_rewind_unclean.sh" ;;
-        quorum_selfheal|sb37) file="test_quorum_selfheal.sh" ;;
-        quorum_recovery|sb37r) file="test_quorum_recovery.sh" ;;
+        rewind_unclean) file="test_rewind_unclean.sh" ;;
+        quorum_selfheal) file="test_quorum_selfheal.sh" ;;
+        quorum_recovery) file="test_quorum_recovery.sh" ;;
         consistency) file="test_consistency.sh" ;;
         ha_full|full) file="test_ha_full.sh" ;;
         *)

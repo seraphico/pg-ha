@@ -1,4 +1,4 @@
-//! SB-37: machine check of the prefix rule of
+//! Machine check of the prefix rule of
 //! [`quorum_vote_decision_with_history`] under UNDER-REPORTED timelines.
 //!
 //! # What is modelled
@@ -396,7 +396,7 @@ fn prefix_model_exercises_prefix_votes_and_under_reporting() {
         })
         .unwrap();
     let t = total.lock().unwrap().clone();
-    eprintln!("SB-37 prefix model coverage over {CASES} histories: {t:#?}");
+    eprintln!("prefix model coverage over {CASES} histories: {t:#?}");
     assert!(t.granted > 1_000, "{t:?}");
     assert!(
         t.granted_by_prefix > 50,

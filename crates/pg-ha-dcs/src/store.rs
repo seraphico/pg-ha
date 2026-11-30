@@ -1450,7 +1450,7 @@ mod tests {
     /// to disk and `new_persistent` reloads it, so `get_current_snapshot` returns
     /// the same snapshot (meta + bytes) even though `last_purged` is non-empty.
     /// Otherwise a far-behind follower hits "snapshot not found" and stops the
-    /// leader's Raft core (SB-06).
+    /// leader's Raft core.
     #[tokio::test]
     async fn snapshot_survives_restart_via_new_persistent() {
         let dir = tempdir();

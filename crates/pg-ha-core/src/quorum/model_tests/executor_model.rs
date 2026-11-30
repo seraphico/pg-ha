@@ -1,4 +1,4 @@
-//! Executor-in-model proptest (SB-13 PR3b, plan 5.2).
+//! Executor-in-model proptest (plan 5.2).
 //!
 //! The REAL `QuorumExec::cycle` runs against `ModelIo : SyncIo`, which is
 //! built on the same `World` the planner model uses (real logs, real
@@ -281,7 +281,7 @@ struct Core {
     /// Each node's own value while it is not the one in `pg`.
     standby_pg: Vec<PgVals>,
     since_restart: bool,
-    /// SB-38: a switch away from quorum started and PostgreSQL has not reached
+    /// A switch away from quorum started and PostgreSQL has not reached
     /// quorum again (also after the mode went back to quorum mid-leave). Only
     /// then may the file read async while the effective value still has quorum.
     leave_open: bool,
@@ -398,7 +398,7 @@ impl Core {
                     }
                 }
                 if !self.blind_open && !self.pg_standby {
-                    // SB-36 enabling window: PostgreSQL acknowledges nothing yet
+                    // Enabling window: PostgreSQL acknowledges nothing yet
                     // (asynchronous or the strict placeholder) and `/sync`
                     // already holds the settled `q < |V|`. SI-1 is false there
                     // by design; the guarantee starts with PG.
@@ -407,7 +407,7 @@ impl Core {
                         [("effective", &self.pg.effective), ("file", &self.pg.file)]
                     {
                         let (names, n) = sem(text);
-                        // SB-38: only while leaving quorum can the file be
+                        // Only while leaving quorum can the file be
                         // async while the effective value still has quorum;
                         // `/sync` keeps `q < |V|` until the hand-off write.
                         let leaving = self.leave_open;
@@ -689,7 +689,7 @@ impl Core {
             && !voters.is_empty()
             && new_q < voters.len()
         {
-            // SB-36 enabling write: the guarantee starts again when quorum is in
+            // Enabling write: the guarantee starts again when quorum is in
             // force in PG (as `World::run_planner` models it); what was
             // acknowledged before this enable is not covered.
             self.w.acked.clear();
@@ -722,7 +722,7 @@ impl Core {
 impl XWorld {
     fn new(standbys: usize, n0: usize, steady: bool) -> XWorld {
         let mut w = World::new(standbys, n0, steady);
-        // The real executor has both SB-36 fixes: commits made while PostgreSQL
+        // The real executor has both the enabling and the rejoin-window fixes: commits made while PostgreSQL
         // is asynchronous are not covered (`refresh_acks`).
         w.fix.enable_dcs_first = true;
         w.fix.keep_offline = true;
@@ -1218,7 +1218,7 @@ fn model_executor_actually_exercises_the_paths() {
     assert!(t.lease_fault > 1_500, "lease faults rare: {t:?}");
     assert!(t.t8_done > 60, "T8 rarely completed: {t:?}");
     assert!(t.t9_done > 70, "T9 rarely completed: {t:?}");
-    // SB-38: the hand-off now waits for every voter to catch up (about 78 here).
+    // The hand-off now waits for every voter to catch up (about 78 here).
     assert!(t.t7_done > 40, "T7 rarely completed: {t:?}");
     assert!(t.finalize_match > 90, "match finalization rare: {t:?}");
     assert!(t.finalize_reset > 20, "reset finalization rare: {t:?}");

@@ -34,9 +34,9 @@ pub(crate) async fn health_primary(State(state): State<RouterState>) -> impl Int
     }
 }
 
-/// SB-37: why `/replica` is 503 while the cluster is leaderless and stuck.
+/// Why `/replica` is 503 while the cluster is leaderless and stuck.
 pub(crate) const LEADERLESS_STUCK_REASON: &str = "cluster has no leader and the election is stuck";
-/// SB-37: where an operator is sent while the election is stuck.
+/// Where an operator is sent while the election is stuck.
 const ELECTION_STUCK_HINT: &str = "pg-ha-ctl recover";
 /// `/cluster` `election` object: whether this node sees the cluster stuck
 /// without a leader, and whether its own votes are refused.
@@ -79,7 +79,7 @@ pub(crate) async fn health_replica(
         );
     }
 
-    // Check lag threshold if specified. Fail-open (SB-10): an unknown lag (no
+    // Check lag threshold if specified. Fail-open: an unknown lag (no
     // leader record, missing position) never rejects; only a known lag above
     // the limit does.
     if let Some(max_lag) = params.lag
@@ -222,7 +222,7 @@ pub(crate) async fn node_status(State(state): State<RouterState>) -> impl IntoRe
     }))
 }
 
-/// The `sync` object of `GET /cluster`, from a fresh `/sync` read (SB-13).
+/// The `sync` object of `GET /cluster`, from a fresh `/sync` read.
 ///
 /// `kind` is `priority` or `quorum`; `voters` are the names in `/sync`;
 /// `quorum` is `q` and is null for `priority` (the field is legacy there).
@@ -247,7 +247,7 @@ fn sync_json(
     })
 }
 
-/// SB-37: the `recovery` object of `GET /cluster`: the quorum recovery grant,
+/// The `recovery` object of `GET /cluster`: the quorum recovery grant,
 /// or null.
 fn recovery_json(r: Option<&pg_ha_core::cluster::Recovery>) -> serde_json::Value {
     let Some(r) = r else {
@@ -334,7 +334,7 @@ pub(crate) async fn wal_endpoint(State(state): State<RouterState>) -> impl IntoR
         "pg_in_recovery": wal.in_recovery,
         "pg_ha_version": pg_ha_core::VERSION,
     });
-    // SB-37: this node's own history file for its timeline, so that a
+    // This node's own history file for its timeline, so that a
     // `recover` explain served by another node counts voters with the same
     // prefix rule as this node's own vote.
     if let Some(timeline) = wal.timeline
@@ -351,7 +351,7 @@ pub(crate) async fn wal_endpoint(State(state): State<RouterState>) -> impl IntoR
 }
 
 /// POST /vote
-/// SB-40: a quorum candidate asks for this node's vote. Before answering, the
+/// A quorum candidate asks for this node's vote. Before answering, the
 /// node stops streaming from its upstream and confirms it (see
 /// [`pg_ha_core::VoteFencer`]); the answer has the same body as `GET /wal`.
 /// Any failure is a 503, which the candidate counts as "no vote".

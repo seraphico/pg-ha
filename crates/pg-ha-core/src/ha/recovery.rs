@@ -1,4 +1,4 @@
-//! SB-37: the HA side of quorum recovery (design 7.2 to 7.6).
+//! The HA side of quorum recovery (design 7.2 to 7.6).
 //!
 //! * `GET /recovery` ([`Ha::handle_recovery_explain`]): reads every member's
 //!   live position with `GET /wal` (read-only; never `POST /vote`, which

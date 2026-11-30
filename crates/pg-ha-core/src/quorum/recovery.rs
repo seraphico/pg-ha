@@ -1,4 +1,4 @@
-//! SB-37: the read-only assessment behind `GET /recovery` and
+//! The read-only assessment behind `GET /recovery` and
 //! `pg-ha-ctl recover` (design 7.2, 7.6), and the digest the operator
 //! confirms with.
 //!
@@ -441,7 +441,7 @@ pub(crate) fn assess_with(input: &Inputs<'_>, prefix: PrefixTest) -> Assessment 
     // the vote still fails. The count `q` can then never be met (`q >= |V|`:
     // the candidate needs `q` OTHER voters), whatever the voters hold: the
     // dead leader is the only one that can relax `q`. The operator may give
-    // up one ONLINE voter to get out (maintainer decision SB-37 b). It is the
+    // up one ONLINE voter to get out (a maintainer decision). It is the
     // lowest one, so the claim is the smallest true one: the vote below
     // refuses when any voter is ahead of the candidate, named or not, and a
     // voter level with or behind the candidate holds nothing the candidate
@@ -558,7 +558,7 @@ mod tests {
     use super::*;
     use crate::cluster::{TimelineId, TimelineRecord};
 
-    /// SB-24: the `outcome` tag is the lowercase snake_case spelling.
+    /// The `outcome` tag is the lowercase snake_case spelling.
     #[test]
     fn outcome_tag_is_pinned_lowercase_snake_case() {
         let risk: Risk = serde_json::from_value(serde_json::json!({
@@ -907,7 +907,7 @@ mod tests {
         }
     }
 
-    /// SB-37 decision (b): every voter answers and `q >= |V|`, the vote can
+    /// When every voter answers and `q >= |V|`, the vote can
     /// never pass. The lowest ONLINE voter is proposed as given up.
     #[test]
     fn everyone_answers_and_q_too_high_names_the_lowest_online_voter() {

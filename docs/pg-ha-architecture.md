@@ -276,7 +276,7 @@ Primary 在持有 Leader Lock 时读取动态配置：
 
 当前范围：同步复制配置与状态发布已实现；Failover / Switchover 在 `synchronous_mode` 为 `"sync"` 或 `"quorum"` 时强制候选节点属于 DCS `/sync.sync_standby`（S5）。`"quorum"` 模式下 `/sync.kind` 为 quorum，选举前还会按投票节点的实时 WAL 位置判断候选是否安全（`ha/vote.rs`）；启用 `quorum` 要求所有节点运行相同版本的 pg-ha。
 
-### Quorum 模式（SB-13）
+### Quorum 模式
 
 `"quorum"` 模式下，`/sync` 里是 `kind: quorum`、投票节点集合 V（只含备库）和 `q`；PostgreSQL 里是 `ANY n (V)`。leader 上的 Quorum 执行器（`ha/quorum_sync.rs`）把变更拆成单步写入，并按安全顺序执行，使 `q = |V| − n`：先扩 V 和 `q`，最后才放宽 `q`，而且必须过 `quorum/mark.rs` 的 mark gate。failover 在申请 leader 锁之前要先过一次实时投票：
 
@@ -297,7 +297,7 @@ sequenceDiagram
 
 - 投票通过开放端点 `GET /wal` 读取各投票节点的实时 WAL 位置（每次调用会打开一个超级用户连接，所以同时最多 8 个，其余返回 503）。纯规则是 `quorum.rs` 的 `quorum_vote_decision`。任何失败都是拒绝。
 - `pre_promote_sync` 在 `pg_ctl promote` 之前先写入新一任的 `ANY n' (V')`，所以新主不会在更弱的设置下接收写入。失败就不晋升，并把锁还回去。
-- 从 async 启用时，先写 `/sync` 的 `(V, q = |V| − n)`，再写 PostgreSQL 的 `ANY n (V)`（SB-36）。failover 之后，或成员记录已过期的投票节点回来时，`q` 暂时等于 `|V|`，没有节点能赢得投票。主库在这个窗口内丢失，集群就没有主库，也没有任何东西去放宽 `q`。投票节点永久丢失时，`pg-ha-ctl recover` 写一次性的 DCS 键 `/recovery`（只能创建、TTL 等于锁 TTL、任何一次拿到锁都会删除），让被点名的候选在没有被点名投票节点的情况下赢得投票（不变量 S7）；它要求所有节点运行相同版本的 pg-ha。运维视角见[运维指南](operations-guide.md#法定人数同步复制quorum)。
+- 从 async 启用时，先写 `/sync` 的 `(V, q = |V| − n)`，再写 PostgreSQL 的 `ANY n (V)`。failover 之后，或成员记录已过期的投票节点回来时，`q` 暂时等于 `|V|`，没有节点能赢得投票。主库在这个窗口内丢失，集群就没有主库，也没有任何东西去放宽 `q`。投票节点永久丢失时，`pg-ha-ctl recover` 写一次性的 DCS 键 `/recovery`（只能创建、TTL 等于锁 TTL、任何一次拿到锁都会删除），让被点名的候选在没有被点名投票节点的情况下赢得投票（不变量 S7）；它要求所有节点运行相同版本的 pg-ha。运维视角见[运维指南](operations-guide.md#法定人数同步复制quorum)。
 
 ## 模块依赖关系
 

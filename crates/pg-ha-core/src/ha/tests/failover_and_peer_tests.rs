@@ -1121,8 +1121,8 @@ async fn test_marked_standby_with_ready_leader_runs_rewind_check() {
 
 #[tokio::test]
 async fn test_marked_standby_waits_for_a_confirmed_lock_before_rewind() {
-    // SB-37 follow gate on the RewindCheck path (SB-31 marks running
-    // standbys): pg_rewind stops PostgreSQL, so an unconfirmed lock waits.
+    // Follow gate on the RewindCheck path (a forked-off running
+    // standby is marked): pg_rewind stops PostgreSQL, so an unconfirmed lock waits.
     let dcs = Arc::new(MockDcs::with_leader("node1"));
     dcs.quorum_confirmed
         .store(false, std::sync::atomic::Ordering::SeqCst);

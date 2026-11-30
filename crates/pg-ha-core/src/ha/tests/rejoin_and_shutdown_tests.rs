@@ -6,17 +6,20 @@ async fn test_rejoin_unclean_target_runs_single_user_then_pg_rewind() {
         .into_iter()
         .enumerate()
     {
-        let (mut ha, dir, _tx) =
-            unclean_target_ha(&format!("sb28-ok{i}"), FakeBin::UncleanTarget, state);
+        let (mut ha, dir, _tx) = unclean_target_ha(
+            &format!("clean-shutdown-ok{i}"),
+            FakeBin::UncleanTarget,
+            state,
+        );
         std::fs::write(dir.join("recovery.signal"), "r").unwrap();
 
         let result = ha.rejoin_as_replica("node1").await;
 
         assert_eq!(
-            sb28_calls(&dir),
+            rewind_fake_calls(&dir),
             [
                 "controldata".to_string(),
-                sb28_single_user_cmd(&dir),
+                rewind_single_user_cmd(&dir),
                 "controldata".to_string(),
                 "pg_rewind".to_string(),
             ],
@@ -46,10 +49,10 @@ async fn test_rejoin_unclean_target_runs_single_user_then_pg_rewind() {
 
 #[tokio::test]
 async fn test_start_fail_count_with_unclean_target_rewinds_after_single_user() {
-    // The SB-28 path: PostgreSQL cannot start, the directory is not cleanly
+    // The single-user crash recovery path: PostgreSQL cannot start, the directory is not cleanly
     // shut down, standby.signal exists.
     let (mut ha, dir, _tx) = unclean_target_ha(
-        "sb28-fail-count",
+        "clean-shutdown-fail-count",
         FakeBin::UncleanTarget,
         "in archive recovery",
     );
@@ -58,10 +61,10 @@ async fn test_start_fail_count_with_unclean_target_rewinds_after_single_user() {
     let _ = ha.handle_postgres_not_running().await;
 
     assert_eq!(
-        sb28_calls(&dir),
+        rewind_fake_calls(&dir),
         [
             "controldata".to_string(),
-            sb28_single_user_cmd(&dir),
+            rewind_single_user_cmd(&dir),
             "controldata".to_string(),
             "pg_rewind".to_string(),
         ]
@@ -77,13 +80,16 @@ async fn test_rejoin_clean_target_skips_single_user() {
         .into_iter()
         .enumerate()
     {
-        let (mut ha, dir, _tx) =
-            unclean_target_ha(&format!("sb28-clean{i}"), FakeBin::UncleanTarget, state);
+        let (mut ha, dir, _tx) = unclean_target_ha(
+            &format!("clean-shutdown-clean{i}"),
+            FakeBin::UncleanTarget,
+            state,
+        );
 
         let _ = ha.rejoin_as_replica("node1").await;
 
         assert_eq!(
-            sb28_calls(&dir),
+            rewind_fake_calls(&dir),
             ["controldata".to_string(), "pg_rewind".to_string()],
             "{state}: no single-user run on a clean target"
         );
@@ -94,7 +100,7 @@ async fn test_rejoin_clean_target_skips_single_user() {
 #[tokio::test]
 async fn test_rejoin_single_user_failure_holds_like_a_rewind_failure() {
     let (mut ha, dir, _tx) = unclean_target_ha(
-        "sb28-hold",
+        "clean-shutdown-hold",
         FakeBin::UncleanTargetSingleUserFails,
         "in archive recovery",
     );
@@ -106,8 +112,8 @@ async fn test_rejoin_single_user_failure_holds_like_a_rewind_failure() {
         "{result}"
     );
     assert_eq!(
-        sb28_calls(&dir),
-        ["controldata".to_string(), sb28_single_user_cmd(&dir)],
+        rewind_fake_calls(&dir),
+        ["controldata".to_string(), rewind_single_user_cmd(&dir)],
         "pg_rewind is not run after a failed clean-shutdown step"
     );
     assert!(!rewind_called(&dir));
@@ -128,7 +134,7 @@ async fn test_rejoin_single_user_failure_holds_like_a_rewind_failure() {
 #[tokio::test]
 async fn test_rejoin_single_user_failure_rebuilds_when_enabled() {
     let (mut ha, dir, _tx) = unclean_target_ha(
-        "sb28-rebuild",
+        "clean-shutdown-rebuild",
         FakeBin::UncleanTargetSingleUserFails,
         "in production",
     );

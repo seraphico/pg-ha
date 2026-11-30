@@ -6,9 +6,9 @@
 #   - Old leader becomes replica
 #   - Cluster remains healthy after switchover
 #   - The first switchover is posted right after the cluster is ready, with no
-#     sleep and no retry (SB-29: a stale cluster view rejected it)
+#     sleep and no retry (a stale cluster view used to reject it)
 #   - Switchover posted to the new primary right after a failover never gets
-#     HTTP 500 and never fences that primary (SB-29); a true 409 'is not
+#     HTTP 500 and never fences that primary; a true 409 'is not
 #     running' is accepted while the candidate restarts to follow the new
 #     primary, and a switchover once the candidate is a healthy replica must
 #     then be accepted
@@ -59,7 +59,7 @@ test_switchover_to_candidate() {
     log_info "Switchover candidate: $candidate_name ($candidate_url)"
 
     # Perform switchover
-    # No sleep and no retry: the cluster was just reported ready (SB-29).
+    # No sleep and no retry: the cluster was just reported ready.
     log_info "Posting switchover request..."
     local response
     response=$(post_with_status "$primary_url/switchover" "{\"candidate\": \"$candidate_name\"}")
@@ -163,7 +163,7 @@ test_switchover_auto_candidate() {
     fi
 }
 
-# --- Test: Switchover right after a failover (SB-29) ---
+# --- Test: Switchover right after a failover ---
 test_switchover_after_failover() {
     log_info "Testing switchover right after a failover..."
     wait_quorum_settled_if_quorum
@@ -193,7 +193,7 @@ test_switchover_after_failover() {
     done
     local candidate_name
     candidate_name=$(get_node_name "$candidate_url")
-    # 1) Post at once, no sleep and no retry. This is the SB-29 check: main
+    # 1) Post at once, no sleep and no retry. This is the stale-cluster-view check: main
     #    answered HTTP 500 "leader lock renewal failed" here and fenced the new
     #    primary. The candidate may legitimately be restarting PostgreSQL to
     #    follow the new primary at this moment, so a true "is not running" 409

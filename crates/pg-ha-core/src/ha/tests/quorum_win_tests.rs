@@ -1,5 +1,5 @@
-// ─────────────────── SB-13: quorum vote step ───────────────────
-// ─────────── SB-13: refuse a switchover / failover the vote cannot grant ───────────
+// ─────────────────── quorum vote step ───────────────────
+// ─────────── refuse a switchover / failover the vote cannot grant ───────────
 use super::*;
 use crate::cluster::SyncKind;
 use crate::quorum::{Names, VoteDecision, WalPosition, quorum_vote_decision};
