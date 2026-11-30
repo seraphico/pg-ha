@@ -668,8 +668,6 @@ fn fix_with_unfenceable_voters_is_safe_and_live_exactly_when_enough_can_fence_im
     }
 }
 
-/// Prints the shortest counterexamples quoted in `evidence/model.md`
-/// (`cargo test -p pg-ha-core print_counterexamples -- --nocapture --ignored`).
 /// Slow: every `(n, q)` of the matrix on 2 and 5 nodes.
 /// `cargo test --release -p pg-ha-core full_matrix -- --ignored`
 #[test]
@@ -701,6 +699,8 @@ fn five_nodes_two_commits() {
     }
 }
 
+/// Prints the shortest counterexample for each broken protocol variant
+/// (`cargo test -p pg-ha-core print_counterexamples -- --nocapture --ignored`).
 #[test]
 #[ignore]
 fn print_counterexamples() {

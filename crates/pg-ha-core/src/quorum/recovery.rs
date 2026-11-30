@@ -1090,7 +1090,7 @@ mod tests {
         assert!(!is_digest(""));
     }
 
-    /// The PG 18.7 state of evidence/pr-b2-accepted-loss-online-*: a
+    /// A state measured on a PG 18.7 5-node cluster: a
     /// switchover node2 -> node1, node1 killed while /sync was V={node2..5},
     /// q=4. node2 (the demoted old primary) answers on timeline 2 at
     /// 117671168; node3..5 answer on timeline 1 at 0/70383C0 = 117670848,

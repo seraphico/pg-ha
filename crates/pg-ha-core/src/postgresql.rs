@@ -2565,7 +2565,7 @@ mod tests {
     }
 
     /// Lines of `pg_controldata` on the PG 18.7 named voter (stopped, killed
-    /// as a standby), evidence/pr-b2-prestart-probe.md.
+    /// as a standby).
     const CONTROLDATA_NODE5: &str = "Database cluster state:               in archive recovery\n\
         Latest checkpoint location:           0/7000080\n\
         Latest checkpoint's REDO location:    0/7000028\n\

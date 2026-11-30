@@ -1191,7 +1191,7 @@ mod tests {
     }
 
     // ── timeline prefix rule ──
-    /// The PG 18 3-node scenario 8 values (evidence pr-a-pg18-3n-r2.md):
+    /// The PG 18 3-node scenario 8 values measured on a PG 18 3-node cluster:
     /// candidate node2 on timeline 3, `00000003.history` = 1 0/5000060,
     /// 2 0/5037050; voter node3 on timeline 2 at exactly 0/5037050.
     const S1: u64 = 0x5000060;

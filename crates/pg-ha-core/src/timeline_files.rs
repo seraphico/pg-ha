@@ -458,7 +458,7 @@ mod tests {
     }
 
     // ── forked-off standby ──
-    // Values of the PG 18.7 run (evidence/pr-b2-prestart-probe.md): the new
+    // Values measured on a PG 18.7 cluster: the new
     // primary's 00000002.history is "1 0/8037260"; the named voter replayed
     // timeline 1 up to 0/8038750 (30 commits past the switchpoint), and its
     // pg_control minimum recovery point was 0/7000120.
