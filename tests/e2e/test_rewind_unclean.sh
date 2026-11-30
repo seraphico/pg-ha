@@ -1,8 +1,8 @@
 #!/bin/bash
-# tests/e2e/test_rewind_unclean.sh — SB-28: an ahead replica that is killed
+# tests/e2e/test_rewind_unclean.sh — an ahead replica that is killed
 # uncleanly must rejoin by itself (no pg-ha.rewind_failed, no operator action)
 #
-# Scenario (the SB-28 investigation's scenario e):
+# Scenario (the unclean-shutdown scenario):
 #   - node3 is tagged nofailover (PG_HA_TAG_NOFAILOVER, rendered by
 #     docker/entrypoint.sh), so it can never be promoted. It is recreated in
 #     place (volume kept) with the tag; the other two nodes are not touched.
@@ -29,16 +29,16 @@
 #   - control: a clean `docker stop -t 120` + start of node3 also ends as a
 #     running streaming replica with equal row counts.
 #
-# Since SB-31 a RUNNING ahead replica is rewound by pg-ha within a few HA
+# Now a RUNNING ahead replica is rewound by pg-ha within a few HA
 # cycles, so a SIGKILL tens of seconds after the promote would hit an already
-# rewound replica and never reach the SB-28 restart path (single-user crash
+# rewound replica and never reach the restart path (single-user crash
 # recovery before pg_rewind). The scenario therefore SIGKILLs A right after the
 # "A is ahead" precondition read, before the running-standby rewind can act, and
 # only then lets the old primary and A come back. After the rejoin the run
 # checks that A's log shows "Single-user crash recovery finished" since the
-# restart; without it the SB-28 path was not reached and the run is INVALID (a
+# restart; without it the single-user path was not reached and the run is INVALID (a
 # counted failure, never a PASS).
-#   RU_SB31=1        the SB-31 scenario (no kill; the running replica is rewound)
+#   RU_RUNNING_REPLICA=1        the running-replica scenario (no kill; the running replica is rewound)
 #   RU_LATE_KILL=1   NEGATIVE CONTROL of the path check: the kill is taken only
 #                    after the 30 s wait (A is rewound by then), so the run must
 #                    report INVALID and fail
@@ -50,7 +50,7 @@
 # time). To keep the project name unique, start
 # the cluster under its own compose project, with the images pinned by ID, and
 # pass that project:
-#   E2E_COMPOSE_PROJECT=sb28e2e bash tests/e2e/test_rewind_unclean.sh
+#   E2E_COMPOSE_PROJECT=rewindunclean bash tests/e2e/test_rewind_unclean.sh
 # Recreation pins each service to the image ID its container runs now (override
 # file), so a moved or rebuilt image tag can never change the code under test.
 # Killed containers are always started again; node3 is recreated without the
@@ -58,7 +58,7 @@
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/lib.sh"
-log_section "TEST: SB-28 unclean shutdown of an ahead replica (pg_rewind)"
+log_section "TEST: unclean shutdown of an ahead replica (pg_rewind)"
 
 PROJECT="${E2E_COMPOSE_PROJECT:-$(docker inspect pg-ha-node1 --format '{{ index .Config.Labels "com.docker.compose.project" }}' 2>/dev/null || true)}"
 PROJECT="${PROJECT:-pg-ha}"
@@ -215,22 +215,22 @@ setup_scenario() {
 
 make_a_ahead() {
     local i na nb stopped
-    dpsql "$P" "drop table if exists sb28; create table sb28(id serial primary key, v text)" > /dev/null
-    dpsql "$P" "insert into sb28(v) select 'base' from generate_series(1,$ROWS_BASE)" > /dev/null
+    dpsql "$P" "drop table if exists rewind_rows; create table rewind_rows(id serial primary key, v text)" > /dev/null
+    dpsql "$P" "insert into rewind_rows(v) select 'base' from generate_series(1,$ROWS_BASE)" > /dev/null
     for i in $(seq 1 30); do
-        [ "$(dpsql "$A" 'select count(*) from sb28')" = "$ROWS_BASE" ] && [ "$(dpsql "$B" 'select count(*) from sb28')" = "$ROWS_BASE" ] && break
+        [ "$(dpsql "$A" 'select count(*) from rewind_rows')" = "$ROWS_BASE" ] && [ "$(dpsql "$B" 'select count(*) from rewind_rows')" = "$ROWS_BASE" ] && break
         sleep 2
     done
     stopped=$(walreceiver_signal "$B" STOP | tail -n 1)
     assert_eq "1" "$stopped" "Walreceiver of $B stopped (SIGSTOP)" || return 1
     sleep 1
-    dpsql "$P" "insert into sb28(v) select repeat('ahead',50) from generate_series(1,$ROWS_AHEAD)" > /dev/null
+    dpsql "$P" "insert into rewind_rows(v) select repeat('ahead',50) from generate_series(1,$ROWS_AHEAD)" > /dev/null
     for i in $(seq 1 30); do
-        na=$(dpsql "$A" 'select count(*) from sb28')
+        na=$(dpsql "$A" 'select count(*) from rewind_rows')
         [ "$na" = "$((ROWS_BASE + ROWS_AHEAD))" ] && break
         sleep 2
     done
-    nb=$(dpsql "$B" 'select count(*) from sb28')
+    nb=$(dpsql "$B" 'select count(*) from rewind_rows')
     log_info "rows: $A=$na $B=$nb (primary $P has $((ROWS_BASE + ROWS_AHEAD)))"
     assert_eq "$((ROWS_BASE + ROWS_AHEAD))" "$na" "$A received all rows before the primary dies" || return 1
     TESTS_RUN=$((TESTS_RUN + 1))
@@ -252,11 +252,11 @@ fail_over_to_b() {
         sleep 2
     done
     assert_eq "200" "$(http_get_status "$(name_to_url "$B")/primary")" "$B became primary after $P was killed" || return 1
-    # The precondition is read right after the promote: since SB-31 is fixed
+    # The precondition is read right after the promote: now that running replicas are rewound
     # a running ahead replica is rewound within a few HA cycles.
     local na0 nb0
     for i in $(seq 1 15); do
-        na0=$(dpsql "$A" 'select count(*) from sb28'); nb0=$(dpsql "$B" 'select count(*) from sb28')
+        na0=$(dpsql "$A" 'select count(*) from rewind_rows'); nb0=$(dpsql "$B" 'select count(*) from rewind_rows')
         [ -n "$na0" ] && [ -n "$nb0" ] && break
         sleep 1
     done
@@ -286,19 +286,19 @@ start_old_primary() {
 }
 A_STARTED=""
 
-# SB-31: the ahead replica keeps running (no restart). It must be rewound by
+# The ahead replica keeps running (no restart). It must be rewound by
 # pg-ha (rewind-check marker from the forked-off check, then pg_rewind),
 # stream on the new timeline and hold exactly the new primary's rows.
 test_running_ahead_replica() {
     start_old_primary
     sleep 30   # $A's walreceiver loops on "new timeline 2 forked off ... before current recovery point" until pg-ha rewinds it
-    check_a_rejoined "running, no restart (SB-31)"
+    check_a_rejoined "running, no restart"
     local logs
     logs=$(docker logs "pg-ha-$A" 2>&1)
-    assert_contains "$logs" "Created rewind-check marker: standby forked off the newest timeline" "[SB-31] $A logged the forked-off check with T, S and the replay LSN"
-    assert_contains "$logs" "pg_rewind completed successfully" "[SB-31] $A was rewound by pg_rewind"
+    assert_contains "$logs" "Created rewind-check marker: standby forked off the newest timeline" "[running replica] $A logged the forked-off check with T, S and the replay LSN"
+    assert_contains "$logs" "pg_rewind completed successfully" "[running replica] $A was rewound by pg_rewind"
     echo "$logs" | grep -E "forked off the newest timeline|pg_rewind|rejoined" | cut -c1-300 | tail -n 6 | sed 's/^/[INFO] /'
-    assert_eq "$A_STARTED" "$(docker inspect -f '{{.State.StartedAt}}' "pg-ha-$A")" "[SB-31] the $A container was not restarted"
+    assert_eq "$A_STARTED" "$(docker inspect -f '{{.State.StartedAt}}' "pg-ha-$A")" "[running replica] the $A container was not restarted"
 }
 
 # After a restart of A: running replica, no hold file, streaming on B's timeline, equal row count.
@@ -339,7 +339,7 @@ check_a_rejoined() { # <label>
         TESTS_FAILED=$((TESTS_FAILED + 1)); log_fail "[$label] $A is not on the new timeline (primary '$new_tli', receiver '$a_tli')"
     fi
     for i in $(seq 1 30); do
-        na=$(dpsql "$A" 'select count(*) from sb28'); nb=$(dpsql "$B" 'select count(*) from sb28')
+        na=$(dpsql "$A" 'select count(*) from rewind_rows'); nb=$(dpsql "$B" 'select count(*) from rewind_rows')
         [ -n "$na" ] && [ "$na" = "$nb" ] && break
         sleep 2
     done
@@ -354,13 +354,13 @@ check_a_rejoined() { # <label>
     fi
 }
 
-sb28_marker_count() { # how often A's log shows the single-user crash recovery of the SB-28 path
+single_user_marker_count() { # how often A's log shows the single-user crash recovery of the single-user path
     docker logs "pg-ha-$A" 2>&1 | grep -c "Single-user crash recovery finished"
 }
 test_unclean_kill() {
     local state before after
     if [ "${RU_LATE_KILL:-0}" = 1 ]; then
-        log_warn "RU_LATE_KILL=1 (negative control): the kill is taken after the 30 s wait, the SB-28 path is expected NOT to be reached"
+        log_warn "RU_LATE_KILL=1 (negative control): the kill is taken after the 30 s wait, the single-user path is expected NOT to be reached"
         start_old_primary
         sleep 30
     fi
@@ -375,7 +375,7 @@ test_unclean_kill() {
     fi
     if [ "${RU_LATE_KILL:-0}" != 1 ]; then
         # Killed right after the promote, $A has not fetched the new timeline's history file yet; its restart
-        # would then only see an ordinary standby and the SB-28 path (marker, then pg_rewind on the unclean
+        # would then only see an ordinary standby and the single-user path (marker, then pg_rewind on the unclean
         # directory) would not be reached. Kill the moment the history file is on disk, before pg-ha's
         # running-standby rewind (a few HA cycles) can act. If the window is missed the path check says INVALID.
         local tli hist="" k
@@ -386,7 +386,7 @@ test_unclean_kill() {
         done
         log_info "history file $tli.history on $A before the kill: ${hist:-no} (polled ${k}x0.2s); rewind-check marker: $(docker exec "pg-ha-$A" test -f "$PGDATA_DIR/pg-ha.rewind_check" 2>/dev/null && echo yes || echo no)"
     fi
-    before=$(sb28_marker_count)
+    before=$(single_user_marker_count)
     KILLED+=("pg-ha-$A")
     docker kill "pg-ha-$A" > /dev/null
     if [ "${RU_LATE_KILL:-0}" != 1 ]; then
@@ -398,14 +398,14 @@ test_unclean_kill() {
     docker start "pg-ha-$A" > /dev/null
     KILLED=()
     check_a_rejoined "SIGKILL"
-    after=$(sb28_marker_count)
+    after=$(single_user_marker_count)
     log_info "single-user crash recovery lines in the log of $A: before the restart $before, after $after"
-    docker logs "pg-ha-$A" 2>&1 | grep -E "running single-user crash recovery|Single-user crash recovery finished|Created rewind-check marker|pg_rewind completed" | cut -c1-260 | sed 's/^/[INFO] [SB-28 log] /' || true
+    docker logs "pg-ha-$A" 2>&1 | grep -E "running single-user crash recovery|Single-user crash recovery finished|Created rewind-check marker|pg_rewind completed" | cut -c1-260 | sed 's/^/[INFO] [single-user log] /' || true
     TESTS_RUN=$((TESTS_RUN + 1))
     if [ "${after:-0}" -gt "${before:-0}" ]; then
-        TESTS_PASSED=$((TESTS_PASSED + 1)); log_pass "[SIGKILL] the SB-28 path was reached: $A ran single-user crash recovery before pg_rewind after the restart"
+        TESTS_PASSED=$((TESTS_PASSED + 1)); log_pass "[SIGKILL] the single-user path was reached: $A ran single-user crash recovery before pg_rewind after the restart"
     else
-        TESTS_FAILED=$((TESTS_FAILED + 1)); log_fail "INVALID: the SB-28 restart path was not reached (no single-user crash recovery on $A after the kill); the SIGKILL checks above do not cover SB-28"
+        TESTS_FAILED=$((TESTS_FAILED + 1)); log_fail "INVALID: the single-user restart path was not reached (no single-user crash recovery on $A after the kill); the SIGKILL checks above do not cover the single-user path"
     fi
 }
 test_clean_stop_control() {
@@ -419,18 +419,18 @@ test_clean_stop_control() {
     check_a_rejoined "clean stop"
 }
 
-if [ "${RU_SB31:-0}" = 1 ]; then
-    # SB-31 reproduction: the same scenario without the restart step.
+if [ "${RU_RUNNING_REPLICA:-0}" = 1 ]; then
+    # Running-replica reproduction: the same scenario without the restart step.
     if setup_scenario && make_a_ahead && fail_over_to_b; then
         test_running_ahead_replica
     else
-        TESTS_RUN=$((TESTS_RUN + 1)); TESTS_FAILED=$((TESTS_FAILED + 1)); log_fail "INVALID: setup failed, the SB-31 checks were not run"
+        TESTS_RUN=$((TESTS_RUN + 1)); TESTS_FAILED=$((TESTS_FAILED + 1)); log_fail "INVALID: setup failed, the running-replica checks were not run"
     fi
 elif setup_scenario && make_a_ahead && fail_over_to_b; then
     test_unclean_kill
     test_clean_stop_control
     log_info "images at the end: $(docker inspect --format '{{.Name}} {{.Image}}' pg-ha-node1 pg-ha-node2 pg-ha-node3 | tr '\n' ' ')"
 else
-    TESTS_RUN=$((TESTS_RUN + 1)); TESTS_FAILED=$((TESTS_FAILED + 1)); log_fail "setup failed, the SB-28 checks were not run"
+    TESTS_RUN=$((TESTS_RUN + 1)); TESTS_FAILED=$((TESTS_FAILED + 1)); log_fail "setup failed, the single-user checks were not run"
 fi
 print_results

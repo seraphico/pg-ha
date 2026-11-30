@@ -1,4 +1,4 @@
-//! SB-13: the live quorum vote a candidate must win before it asks for the
+//! The live quorum vote a candidate must win before it asks for the
 //! leader lock.
 //!
 //! It applies when `/sync` says `kind == Quorum` and either `synchronous_mode`
@@ -6,7 +6,7 @@
 //! before the executor has taken `/sync` back). Otherwise [`Ha::quorum_vote`] returns `NotApplicable` before doing
 //! any I/O, so the Priority election is unchanged.
 //!
-//! SB-40: asking a voter is `POST /vote`, not a plain read. The voter stops
+//! Asking a voter is `POST /vote`, not a plain read. The voter stops
 //! streaming from its upstream, confirms it, and only then reports its WAL
 //! position; a voter that cannot confirm answers 503, which is no vote. This
 //! closes the window where a hung old primary keeps collecting acknowledgements
@@ -53,7 +53,7 @@ pub(super) enum VoteGate {
 
 impl Ha {
     /// Read the voters' live WAL positions and apply the SI-2 rule (and, when
-    /// configured, the SB-11 lag ceiling with the same live values).
+    /// configured, the failover lag ceiling with the same live values).
     ///
     /// Every failure is a refusal ("no leader rather than a lost commit"),
     /// never a cycle error.
@@ -138,7 +138,7 @@ impl Ha {
             );
         }
 
-        // SB-37: under the operator's recovery grant the named loss replaces
+        // Under the operator's recovery grant the named loss replaces
         // the count of `q`: every voter outside `lost` must answer, none ahead.
         let grant = self.live_recovery_grant();
         let grant_lost: Option<Names> =
@@ -169,7 +169,7 @@ impl Ha {
                         "Quorum recovery: won the vote under the operator's grant without counting the named voters; accepting the {text}"
                     );
                 }
-                // SB-11 ceiling with the SAME live values as the vote (no
+                // Failover lag ceiling with the SAME live values as the vote (no
                 // mixing of published and live readings).
                 let max_lag = self
                     .dynamic_config_state
@@ -193,7 +193,7 @@ impl Ha {
         }
     }
 
-    /// SB-37: the candidate's own history for the prefix rule of
+    /// The candidate's own history for the prefix rule of
     /// [`quorum_vote_decision_with_history`]: the ancestors of `timeline` from
     /// `pg_wal/<timeline>.history`. Empty (rule off, the plain rule applies)
     /// unless this node is shown on the latest timeline (D6 `Eligible`; not

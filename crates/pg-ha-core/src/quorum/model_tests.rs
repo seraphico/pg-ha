@@ -1,4 +1,4 @@
-//! Machine check of the SB-13 safety argument (design sections 1.2, 3, 4, 9.1).
+//! Machine check of the quorum safety argument (design sections 1.2, 3, 4, 9.1).
 //!
 //! The model drives the REAL `quorum::{plan, post_promotion_state,
 //! quorum_vote_decision}` and the REAL `SyncManager::select_sync_standbys`
@@ -49,7 +49,7 @@
 //! * Network: reads are instantaneous and consistent; there is no staleness, so
 //!   SI-3 (read after the old leader stopped acknowledging) is true by
 //!   construction. A zombie primary that keeps acknowledging is NOT modelled
-//!   here; `model_tests/sb40_zombie.rs` models it (SB-40).
+//!   here; `model_tests/zombie_primary.rs` models it.
 //! * Real PostgreSQL semantics (`ANY` vs `FIRST` equivalence, sync-rep waiting
 //!   details), real LSN byte arithmetic, REST, DCS CAS races, two leaders.
 //! * Voter-set sizes above 5, and multiple simultaneous failures of the DCS.
@@ -68,12 +68,12 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+mod enabling_and_rejoin_fixes;
 mod executor_model;
-mod sb36_fixes;
-mod sb37_prefix;
-mod sb37_recovery;
-mod sb38_leave;
-mod sb40_zombie;
+mod leave_quorum;
+mod recovery_grant;
+mod timeline_prefix;
+mod zombie_primary;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Entry {
@@ -141,22 +141,22 @@ struct Stats {
     generations: usize,
     /// Promotions where `/sync.leader` differed from the real previous leader.
     stale_promotions: usize,
-    /// SB-36 fix 1: enabling DCS writes (V, |V|-n) made while `S` was empty.
+    /// Enabling fix: DCS writes (V, |V|-n) made while `S` was empty.
     enable_writes: usize,
-    /// SB-36 fix 1: granted elections while the enabling window was open.
+    /// Enabling fix: granted elections while the enabling window was open.
     granted_in_enable_window: usize,
-    /// SB-36 fix 2: planner runs where an offline voter was kept in the target.
+    /// Rejoin-window fix: planner runs where an offline voter was kept in the target.
     kept_offline: usize,
-    /// SB-38: planner steps that left `/sync` at `q >= |V|` (nobody electable)
+    /// Planner steps that left `/sync` at `q >= |V|` (nobody electable)
     /// while quorum was being switched off and the hand-off had not happened.
     leave_vote_impossible: usize,
-    /// SB-38: hand-offs to the Priority/async code that completed.
+    /// Hand-offs to the Priority/async code that completed.
     handed_off: usize,
-    /// SB-38: elections by the async rule (highest WAL) after the hand-off.
+    /// Elections by the async rule (highest WAL) after the hand-off.
     async_elections: usize,
 }
 
-/// SB-36 switches. All off = the model of the code before the fixes, so every
+/// Fix switches (enabling rule and rejoin window). All off = the model of the code before the fixes, so every
 /// existing test is unchanged. The mutation tests flip them the wrong way.
 #[derive(Debug, Clone, Copy, Default)]
 struct Fixes {
@@ -168,23 +168,23 @@ struct Fixes {
     enable_q_too_low: bool,
     /// Fix 2: an offline voter whose member record has not expired stays in `V*`.
     keep_offline: bool,
-    /// SB-38: order of the writes when `synchronous_mode` leaves quorum.
+    /// Order of the writes when `synchronous_mode` leaves quorum.
     /// false = the order of the code today (planner nobody-eligible branch and
-    /// steps F then G); true = the proposed order (see `sb38_leave.rs`).
+    /// steps F then G); true = the proposed order (see `leave_quorum.rs`).
     leave_new: bool,
-    /// SB-38 mutation of the new order (sync): remove from `V` without the
+    /// Mutation of the new leave order (sync): remove from `V` without the
     /// SI-4 gate (`q` straight to the target value).
     leave_no_gate: bool,
-    /// SB-38 mutation of the new order (async): empty `/sync` before PG.
+    /// Mutation of the new leave order (async): empty `/sync` before PG.
     leave_dcs_first: bool,
-    /// SB-38 (maintainer decision): the async hand-off `(V = {}, q = 0)` waits
+    /// (Maintainer decision.) The async hand-off `(V = {}, q = 0)` waits
     /// until every voter is caught up to the mark taken after PG went
     /// asynchronous (`|V \ caught_up| == 0`). false = hand-off ungated (the
     /// code before this decision), which can lose an acknowledged commit.
     leave_gate: bool,
 }
 
-/// The `synchronous_mode` the planner is driving toward (SB-38).
+/// The `synchronous_mode` the planner is driving toward.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum Tm {
     #[default]
@@ -287,16 +287,16 @@ struct World {
     hold_promotion: bool,
     granted: Option<usize>,
     stats: Stats,
-    /// SB-36 switches (all off outside `sb36_fixes`).
+    /// Fix switches (all off outside `enabling_and_rejoin_fixes`).
     fix: Fixes,
     /// Bit `i % 8`: node `i` is offline and its member record has expired.
     expired: u8,
-    /// SB-38: the mode being driven toward (default quorum: nothing changes).
+    /// The mode being driven toward (default quorum: nothing changes).
     mode: Tm,
-    /// SB-38: the hand-off to the Priority/async code happened. The quorum
+    /// The hand-off to the Priority/async code happened. The quorum
     /// guarantee ends there (commits under the new mode follow its rules).
     handed_off: bool,
-    /// SB-38: the asynchronous election after the hand-off already happened.
+    /// The asynchronous election after the hand-off already happened.
     async_elected: bool,
 }
 
@@ -355,7 +355,7 @@ impl World {
         }
     }
 
-    /// SB-38: `/sync` and PG have reached the state the Priority/async code
+    /// `/sync` and PG have reached the state the Priority/async code
     /// takes over from (T7: `V = S = {}`, `q = 0`; T9: `q = 0`, `V = S`,
     /// `|S| = n`).
     fn leave_done(&self) -> bool {
@@ -372,7 +372,7 @@ impl World {
         }
     }
 
-    /// SB-38: PG is asynchronous while `/sync` still holds `V` with `q < |V|`,
+    /// PG is asynchronous while `/sync` still holds `V` with `q < |V|`,
     /// on the way out of quorum. Commits here are not covered; the commits
     /// acknowledged earlier still are (invariant I stays checked).
     fn leaving_window(&self) -> bool {
@@ -383,7 +383,7 @@ impl World {
             && self.st.quorum < self.st.voters.len()
     }
 
-    /// SB-36: `S` is empty while `V` is non-empty with `q < |V|`. The cluster
+    /// `S` is empty while `V` is non-empty with `q < |V|`. The cluster
     /// is asynchronous, quorum is not in force in PG yet, and commits here are
     /// not covered (maintainer decision).
     fn enabling_window(&self) -> bool {
@@ -714,7 +714,7 @@ impl World {
         Ok(())
     }
 
-    /// The planner, plus the SB-36 enabling rule when a fix switch is on.
+    /// The planner, plus the enabling rule when a fix switch is on.
     /// From an empty `S` (asynchronous) with something to enable, the first two
     /// steps are `SetDcs (V*, q*)` and `SetPg (V*, n*)` where `q*` is the
     /// settled `|V*| - n*` of `QuorumTarget::quorum`; everything after that is
@@ -760,7 +760,7 @@ impl World {
         }
     }
 
-    /// SB-38: after an async hand-off (`/sync` empty, no vote) the candidate
+    /// After an async hand-off (`/sync` empty, no vote) the candidate
     /// that holds the highest WAL among the live, eligible nodes wins. Every
     /// commit acknowledged while quorum was in force must be on it. Sync
     /// hand-offs keep the Priority rules and are not checked here.
@@ -1413,7 +1413,7 @@ proptest! {
     }
 }
 
-/// SB-38: the planner when `synchronous_mode` leaves quorum, in the proposed
+/// The planner when `synchronous_mode` leaves quorum, in the proposed
 /// order. Runs the real planner's `next_step` for everything except the two
 /// places that publish `q >= |V|`:
 ///

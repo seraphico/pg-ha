@@ -38,7 +38,7 @@ pub enum HistoryEventType {
     Failover,
     Switchover,
     Promote,
-    /// SB-37: a promotion under the operator's quorum recovery grant.
+    /// A promotion under the operator's quorum recovery grant.
     QuorumRecovery,
 }
 

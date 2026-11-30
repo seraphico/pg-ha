@@ -1,5 +1,5 @@
 //! Parsing and rendering of `synchronous_standby_names` values for the
-//! quorum executor (SB-13, PR3a). Pure: no I/O, nothing here is wired yet.
+//! quorum executor. Pure: no I/O, nothing here is wired yet.
 //!
 //! `SHOW synchronous_standby_names` returns the text exactly as it was
 //! written (verified on PostgreSQL 16, 17, 18 and 19rc1): any keyword case, a

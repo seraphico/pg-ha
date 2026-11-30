@@ -203,7 +203,7 @@ get_replicas() {
 }
 
 get_node_role() {
-    # /patroni returns the raw role (SB-24: lowercase snake_case). Not re-cased
+    # /patroni returns the raw role (lowercase snake_case). Not re-cased
     # here, so a regression to "Primary" makes the callers' comparisons fail.
     local node_url="$1"
     local resp
@@ -212,7 +212,7 @@ get_node_role() {
 }
 
 get_node_state() {
-    # /patroni returns the raw state (SB-24: lowercase). Not re-cased here.
+    # /patroni returns the raw state (lowercase). Not re-cased here.
     local node_url="$1"
     local resp
     resp=$(http_get "$node_url/patroni")
@@ -406,7 +406,7 @@ get_sync_mode() {
 }
 
 wait_quorum_settled() {
-    # Wait until q is relaxed to |V| - n (SB-13). After a voter is added
+    # Wait until q is relaxed to |V| - n. After a voter is added
     # (quorum just enabled, or a node rejoined) /sync holds q = |V| for about
     # 20 s, nobody can win a vote then, and a kill or switchover inside that
     # window leaves the cluster without a primary. Signal: the leader's

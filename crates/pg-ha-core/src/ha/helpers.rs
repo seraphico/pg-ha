@@ -119,7 +119,7 @@ impl Ha {
             .map_err(std::io::Error::other)??;
             info!("Created rewind-check marker: {reason}");
         } else if let Some(fork) = self.start_fork_check().await {
-            // SB-37 / SB-31: a standby whose replayed WAL left its timeline
+            // A standby whose replayed WAL left its timeline
             // after the newest timeline on disk branched off it.
             let reason = format!("standby forked off the newest timeline: {fork}");
             let data_dir = self.config.postgresql.data_dir.clone();
@@ -204,7 +204,7 @@ impl Ha {
             snapshot.role = MemberRole::Replica;
         }
         snapshot.pg_in_recovery = None;
-        // SB-10: a demoted primary's lag against the new leader is unknown
+        // A demoted primary's lag against the new leader is unknown
         // (the Primary-derived 0 no longer holds); position and timeline are
         // still the last sample and stay.
         snapshot.replication_lag = None;
@@ -812,13 +812,13 @@ impl Ha {
             .split(':')
             .next()
             .unwrap_or("127.0.0.1");
-        // SB-07: the superuser password is NEVER written into conn_url, so it
+        // The superuser password is NEVER written into conn_url, so it
         // never reaches the DCS/Raft log/state_machine.json/snapshots on disk.
         // conn_url carries host/port/dbname/user only; the disaster-recovery
         // paths (pg_rewind/pg_basebackup/liveness probe) obtain the peer
         // credential from the node's own local postgresql.superuser.password at
         // command time (see postgresql.rs). Remaining conninfo values are
-        // libpq-quoted (defensive, reusing the SB-01 helper).
+        // libpq-quoted (defensive, reusing the existing libpq quoting helper).
         use crate::standby_config::libpq_quote;
         let conn_url = format!(
             "host={} port={} dbname={} user={}",
@@ -840,7 +840,7 @@ impl Ha {
         } else {
             (None, None)
         };
-        // SB-10: keep the sample for api_snapshot (no second query).
+        // Keep the sample for api_snapshot (no second query).
         *self
             .wal_sample
             .lock()
@@ -945,7 +945,7 @@ impl Ha {
         match verdict {
             Ok(()) => OwnEligibility::Eligible,
             Err(why) => {
-                // SB-37: a quorum recovery grant that accepted the timeline
+                // A quorum recovery grant that accepted the timeline
                 // loss has the marker file's effect, for a node that is only
                 // behind the recorded timeline.
                 let granted = matches!(why, lineage::Ineligible::Behind { .. })
@@ -987,7 +987,7 @@ impl Ha {
     }
 
     /// Whether the rewind-check marker (PGDATA/pg-ha.rewind_check) exists (D4).
-    /// SB-37 / SB-31, before a standby start: [`timeline_files::local_fork`]
+    /// Before a standby start: [`timeline_files::local_fork`]
     /// with pg_control's minimum recovery point as the replayed position.
     /// Any read error gives None (no marker, today's behaviour), logged.
     pub(super) async fn start_fork_check(&self) -> Option<crate::timeline_files::ForkedOff> {
@@ -1014,7 +1014,7 @@ impl Ha {
         }
     }
 
-    /// SB-37 / SB-31, on a running standby without the marker: the newest
+    /// On a running standby without the marker: the newest
     /// history in `pg_wal` is above every timeline the node has WAL on
     /// (cheap, local), and the live replay LSN is past the point where that
     /// timeline left the replay timeline. Then the rewind-check marker is

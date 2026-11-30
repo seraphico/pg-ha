@@ -1,5 +1,5 @@
 #!/bin/bash
-# tests/e2e/test_quorum_recovery.sh — SB-37 PR B: `pg-ha-ctl recover` against real
+# tests/e2e/test_quorum_recovery.sh — `pg-ha-ctl recover` against real
 # PostgreSQL containers.
 #
 #   T1 refusals on a healthy cluster (nothing to do, usage errors, wrong digest,
@@ -701,7 +701,7 @@ test_candidate_killed_after_apply() {
 
 QRC_TESTS="${QRC_TESTS:-t1 t2 t3 t4a t4b}"
 qrc_wants() { case " $QRC_TESTS " in *" $1 "*) return 0 ;; esac; return 1; }
-log_section "TEST: SB-37 quorum recovery ($QRC_NODES nodes, REST_TLS=$REST_TLS, tests: $QRC_TESTS)"
+log_section "TEST: quorum recovery ($QRC_NODES nodes, REST_TLS=$REST_TLS, tests: $QRC_TESTS)"
 qrc_wants t1 && test_refusals_and_auth
 qrc_wants t2 && test_pause_and_will_heal
 if [ "$QRC_NODES" = 5 ]; then

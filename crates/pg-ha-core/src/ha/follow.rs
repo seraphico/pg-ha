@@ -16,7 +16,7 @@ use crate::quorum::WalPosition;
 use crate::quorum::round::{PEER_REQUEST_TIMEOUT, PeerProbeError, PeerTarget};
 /// How often the "not restarting PostgreSQL to follow" WARN is repeated.
 const FOLLOW_DEFERRED_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
-/// SB-37: may a standby restart PostgreSQL now to follow `upstream`?
+/// May a standby restart PostgreSQL now to follow `upstream`?
 ///
 /// Restarting PostgreSQL drops what the running server knows that its
 /// control file does not (the timeline it streamed last, see
@@ -131,7 +131,7 @@ impl Ha {
                         "rewind-check marker present; waiting for {lock_owner} to run as a primary before pg_rewind"
                     ));
                 }
-                // SB-37 follow gate: pg_rewind stops PostgreSQL, so it waits
+                // Follow gate: pg_rewind stops PostgreSQL, so it waits
                 // for a confirmed lock like a restart to follow does.
                 if let Some(why) = self.follow_restart_deferred(lock_owner, lock_owner).await {
                     let now = std::time::Instant::now();
@@ -222,7 +222,7 @@ impl Ha {
                 ));
             }
             FollowerAction::Follow => {
-                // SB-37 / SB-31: a running standby whose replayed WAL forked
+                // A running standby whose replayed WAL forked
                 // off the newest timeline never streams again; mark it so
                 // the next cycle takes the RewindCheck path.
                 if let Some(r) = self.mark_forked_off_standby().await {
@@ -317,7 +317,7 @@ impl Ha {
     ///    and in a live check), without counting it as a failure
     /// 1. Stop PostgreSQL (a primary through `fence_primary`)
     /// 2. Check the source live again, make sure the data directory is cleanly
-    ///    shut down (SB-28: single-user crash recovery without the signal
+    ///    shut down (single-user crash recovery without the signal
     ///    files, only when pg_control says it is not), then run pg_rewind
     /// 3. Remove the marker, write standby.signal + primary_conninfo
     /// 4. Start PostgreSQL in standby mode
@@ -422,7 +422,7 @@ impl Ha {
             ));
         }
 
-        // SB-28: pg_rewind needs a cleanly shut down target. After an unclean
+        // Pg_rewind needs a cleanly shut down target. After an unclean
         // stop it would run a single-user server itself, which dies on
         // standby.signal; do the crash recovery here without the signal files.
         // A failure ends in the same hold (or opt-in rebuild) as a pg_rewind failure.
@@ -673,7 +673,7 @@ pub(super) fn needs_upstream_reconfig(current: Option<&str>, expected_host: &str
 mod tests {
     use super::*;
 
-    /// SB-40: a voter that fenced has no `primary_conninfo`. Whoever holds the
+    /// A voter that fenced has no `primary_conninfo`. Whoever holds the
     /// lock next (a different winner, or the old leader back) is followed again.
     #[test]
     fn fenced_voter_follows_whoever_holds_the_lock() {

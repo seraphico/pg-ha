@@ -20,12 +20,12 @@ impl Ha {
     /// Process pending management commands from the API
     ///
     /// Commands run before `run_cycle` loads the cluster, so `self.cluster`
-    /// would be the previous cycle's view (SB-29). The first command of a
+    /// would be the previous cycle's view. The first command of a
     /// batch that is not rejected for shutdown reloads it from the DCS; a
     /// failed read keeps the old snapshot.
     pub(super) async fn process_commands(&mut self) {
         let mut refreshed = false;
-        // SB-37: the recovery commands must not judge an old snapshot.
+        // The recovery commands must not judge an old snapshot.
         let mut dcs_error: Option<String> = None;
         while let Ok((cmd, reply_tx)) = self.cmd_rx.try_recv() {
             if self.shutting_down {
@@ -87,7 +87,7 @@ impl Ha {
         }
         let sync_mode = self.dynamic_config_state.last_config.sync_mode();
         if sync_failover_allowed(candidate, sync_mode, self.cluster.sync_state.as_ref()) {
-            // SB-13: under a quorum `/sync`, a candidate that cannot win the
+            // Under a quorum `/sync`, a candidate that cannot win the
             // vote is refused here, before the leader gives up the lock.
             return self
                 .quorum_win_refusal(candidate)

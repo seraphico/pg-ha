@@ -1,4 +1,4 @@
-//! One bounded round of live WAL reads from the voters (SB-13, PR2).
+//! One bounded round of live WAL reads from the voters.
 //!
 //! The pure vote rule lives in the parent module. This file only gathers its
 //! input: one live reading per reachable voter, with hard time limits so a
@@ -65,7 +65,7 @@ impl std::error::Error for PeerProbeError {}
 #[async_trait]
 pub trait PeerWalProbe: Send + Sync {
     async fn read(&self, target: &PeerTarget) -> Result<WalPosition, PeerProbeError>;
-    /// The reading plus what the peer reports about itself (SB-37). Defaults
+    /// The reading plus what the peer reports about itself. Defaults
     /// to nothing reported.
     async fn read_with_meta(
         &self,
@@ -74,7 +74,7 @@ pub trait PeerWalProbe: Send + Sync {
         self.read(target).await.map(|p| (p, PeerMeta::default()))
     }
 }
-/// SB-37: what a `GET /wal` answer says besides the position.
+/// What a `GET /wal` answer says besides the position.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PeerMeta {
     /// The peer's pg-ha version (None when it does not report one).

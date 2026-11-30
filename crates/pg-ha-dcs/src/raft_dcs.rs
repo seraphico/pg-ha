@@ -290,7 +290,7 @@ impl RaftDcs {
     fn failover_path(&self) -> String {
         format!("{}failover", self.base_path)
     }
-    /// SB-37: one-shot quorum recovery grant (TTL = lock ttl).
+    /// One-shot quorum recovery grant (TTL = lock ttl).
     fn recovery_path(&self) -> String {
         format!("{}recovery", self.base_path)
     }
@@ -467,12 +467,12 @@ fn repeat_is_harmless(request: &Request) -> bool {
 }
 /// The contacted node is not the Raft leader (its `ForwardToLeader`), so it
 /// appended nothing.
-/// SB-37: the longest a Raft leader may go without a quorum acknowledgement
+/// The longest a Raft leader may go without a quorum acknowledgement
 /// and still count as confirmed: the election timeout ceiling (3000 ms). A
 /// follower in the majority hears a heartbeat every 500 ms; past this bound
 /// the majority has elected another leader or this leader is cut off.
 const QUORUM_ACK_MAX_MS: u64 = 3000;
-/// SB-37: the condition behind [`DcsAdapter::quorum_confirmed`]. A follower
+/// The condition behind [`DcsAdapter::quorum_confirmed`]. A follower
 /// is confirmed while it knows a current leader (openraft clears it when the
 /// election timeout fires without heartbeats). A leader is confirmed only
 /// while a quorum acknowledged it within [`QUORUM_ACK_MAX_MS`]: openraft 0.9
@@ -540,7 +540,7 @@ impl DcsAdapter for RaftDcs {
             .await
             .and_then(|e| serde_json::from_str::<Failover>(&e.value).ok());
 
-        // SB-37: the recovery grant; a malformed value counts as absent.
+        // The recovery grant; a malformed value counts as absent.
         let recovery = self
             .store
             .get(&self.recovery_path())
@@ -910,7 +910,7 @@ fn timeline_write_request(
     })
 }
 
-/// SB-37: create-only request for `/recovery` with the lock ttl: a second
+/// Create-only request for `/recovery` with the lock ttl: a second
 /// grant while one is live is `NotChanged`; an expired one counts as absent.
 fn recovery_create_request(key: String, value: &str, ttl: u64, now: u64) -> Request {
     Request::Set {
@@ -923,7 +923,7 @@ fn recovery_create_request(key: String, value: &str, ttl: u64, now: u64) -> Requ
         now,
     }
 }
-/// SB-37: the stored `/recovery` value as a grant; None when it does not parse.
+/// The stored `/recovery` value as a grant; None when it does not parse.
 fn recovery_from_entry(value: &str, expire_at: Option<u64>) -> Option<Recovery> {
     Recovery::parse(value).map(|r| Recovery {
         expire_at_ms: expire_at,
@@ -1207,7 +1207,7 @@ mod tests {
             leader.raft().metrics().borrow().current_leader,
             Some(leader_id)
         );
-        // SB-37: a leader acknowledged by a quorum is confirmed, and so is a
+        // A leader acknowledged by a quorum is confirmed, and so is a
         // follower that knows it.
         assert!(leader.quorum_confirmed(), "healthy Raft leader");
         let follower = nodes
@@ -1250,7 +1250,7 @@ mod tests {
             Some(leader_id),
             "openraft 0.9 keeps the minority leader"
         );
-        // SB-37: ...but it is no longer confirmed: no quorum acknowledgement
+        // ...but it is no longer confirmed: no quorum acknowledgement
         // for longer than the election timeout ceiling. A lock read on it
         // may belong to a dead node.
         assert!(
@@ -1302,7 +1302,7 @@ mod tests {
             let dcs = RaftDcs::new(
                 *id,
                 format!("node{id}"),
-                "sb34".into(),
+                "test-scope".into(),
                 "service".into(),
                 30,
                 10,
@@ -1343,7 +1343,7 @@ mod tests {
         servers[i].abort();
         nodes[i].raft().shutdown().await.unwrap();
     }
-    /// SB-34: the lock holder is a follower. The Raft leader dies and the
+    /// The lock holder is a follower. The Raft leader dies and the
     /// renewal, issued at once, waits for the new leader inside `retry_timeout`
     /// instead of failing on the first forward.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1503,7 +1503,7 @@ mod tests {
     /// The `/failover` key that `set_failover_value` writes: a non-empty
     /// intent carries the lease TTL and the state machine's wall-clock expiry
     /// filters it out of the cluster view once the window passes, so a dead or
-    /// non-member candidate stops blocking the cluster (SB-05). The
+    /// non-member candidate stops blocking the cluster. The
     /// empty-string clear still removes the intent regardless of TTL.
     #[test]
     fn failover_intent_expires_and_clear_still_works() {
@@ -1609,7 +1609,7 @@ mod tests {
         })
         .unwrap()
     }
-    /// SB-37: `/recovery` is create-only with the lock ttl: a second grant
+    /// `/recovery` is create-only with the lock ttl: a second grant
     /// while one is live loses, an expired one counts as absent, a delete
     /// removes it, and the cluster view reads it with its expiry.
     #[test]

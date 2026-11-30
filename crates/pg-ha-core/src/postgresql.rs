@@ -60,8 +60,8 @@ const RECOVERY_OBSERVE_TIMEOUT: Duration = Duration::from_secs(5);
 /// PGCONNECT_TIMEOUT=5).
 const SOURCE_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Upper bound for the single-user crash recovery run before `pg_rewind`
-/// (SB-28). It replays all WAL since the last checkpoint, which `max_wal_size`
+/// Upper bound for the single-user crash recovery run before `pg_rewind`.
+/// It replays all WAL since the last checkpoint, which `max_wal_size`
 /// (default 1 GB) and `checkpoint_timeout` normally keep to seconds or a few
 /// minutes; a deployment with a very large `max_wal_size` on slow storage can
 /// need much longer. 30 minutes is far above the normal case (a limit that
@@ -469,7 +469,7 @@ pub(crate) fn format_lsn(lsn: u64) -> String {
     format!("{:X}/{:X}", lsn >> 32, lsn & 0xFFFF_FFFF)
 }
 
-/// SB-37 / SB-31: what a stopped data directory says about its replayed WAL,
+/// What a stopped data directory says about its replayed WAL,
 /// from `pg_controldata`: (timeline lower bound, LSN lower bound). The LSN
 /// is `Minimum recovery ending location`, which PostgreSQL only advances to
 /// WAL already replayed; the timeline is the higher of `Min recovery ending
@@ -489,7 +489,7 @@ pub(crate) fn parse_controldata_replay_bound(stdout: &str) -> Option<(u64, u64)>
     (lsn > 0).then_some((min_tli.max(ckpt_tli), lsn))
 }
 
-/// SB-37 / SB-31: lower bound of the timeline of a running replica's
+/// Lower bound of the timeline of a running replica's
 /// replayed WAL: the checkpoint timeline, the receiver's timeline, and the
 /// `pg_control_recovery()` timeline once replay reached its LSN (as in
 /// [`resolve_replica_wal`]; each is at or below the replay timeline).
@@ -831,7 +831,7 @@ impl Postgresql {
         }
     }
 
-    /// SB-07: the peer superuser password for the disaster-recovery commands
+    /// The peer superuser password for the disaster-recovery commands
     /// (pg_basebackup/pg_rewind/liveness probe) is sourced from this node's own
     /// local `postgresql.superuser.password` and passed via the child process
     /// `PGPASSWORD` env — never on argv and never through the DCS conn_url. The
@@ -1008,7 +1008,7 @@ impl Postgresql {
         ))
     }
 
-    /// SB-28: make the (stopped) target of a `pg_rewind` cleanly shut down.
+    /// Make the (stopped) target of a `pg_rewind` cleanly shut down.
     ///
     /// `pg_rewind` wants `shut down` / `shut down in recovery` in pg_control.
     /// Otherwise it runs `postgres --single -F -D <pgdata> template1` itself,
@@ -1444,7 +1444,7 @@ impl Postgresql {
             Err(_) => Err(Error::Postgres("live WAL read timed out".into())),
         }
     }
-    // ───────────────── SB-40: the voter's fence ─────────────────
+    // ───────────────── the voter's fence ─────────────────
 
     /// Open a connection to the local PostgreSQL (the connection task is
     /// bounded like the other probes).
@@ -1488,7 +1488,7 @@ impl Postgresql {
         Ok(fence_confirmed(receivers, &conninfo))
     }
 
-    /// SB-40 voter fence: stop streaming from the current upstream, confirm it,
+    /// Voter fence: stop streaming from the current upstream, confirm it,
     /// and only then read the WAL position.
     ///
     /// A standby removes `primary_conninfo` from `postgresql.auto.conf` (a
@@ -1633,7 +1633,7 @@ impl Postgresql {
         })
     }
 
-    /// SB-37 / SB-31: (replay timeline lower bound, `pg_last_wal_replay_lsn()`)
+    /// (replay timeline lower bound, `pg_last_wal_replay_lsn()`)
     /// of a running replica, from one statement. `Ok(None)` when the server
     /// is not in recovery or has replayed nothing.
     pub async fn replay_point(&self) -> Result<Option<(u64, u64)>> {
@@ -1666,7 +1666,7 @@ impl Postgresql {
         Err(Error::Postgres("replay point query returned no row".into()))
     }
 
-    /// SB-37 / SB-31: [`parse_controldata_replay_bound`] of this data
+    /// [`parse_controldata_replay_bound`] of this data
     /// directory (PostgreSQL stopped).
     pub async fn controldata_replay_bound(&self) -> Result<Option<(u64, u64)>> {
         let output = Command::new(self.pg_controldata_bin())
@@ -2052,7 +2052,7 @@ mod tests {
         );
     }
 
-    /// SB-07: the disaster-recovery commands must authenticate to the peer
+    /// The disaster-recovery commands must authenticate to the peer
     /// with the local superuser password supplied via the child `PGPASSWORD`
     /// env, and the source connstr argv must carry no `password=`. One fixture
     /// exercises both pg_rewind and the psql probe (pg_basebackup shares the
@@ -2063,7 +2063,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let bin_dir = std::env::temp_dir().join(format!(
-            "pg-ha-sb07-pgpass-{}-{:?}",
+            "pg-ha-pgpass-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
         ));
@@ -2098,7 +2098,7 @@ mod tests {
         config.data_dir = data_dir.clone();
         let pg = Postgresql::new(config);
 
-        // A password-free member conn_url, as SB-07 now produces.
+        // A password-free member conn_url, as the current code produces.
         let source = "host=peer port=5432 dbname=postgres user=postgres";
 
         pg.rewind(source).await.expect("fake pg_rewind succeeds");
@@ -2133,7 +2133,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&bin_dir);
     }
 
-    // ─────────────────── SB-28: clean shutdown before pg_rewind ───────────────────
+    // ─────────────────── clean shutdown before pg_rewind ───────────────────
 
     /// Fake `postgres --single` bodies. The common prefix records the call,
     /// stores its PID and, like the real server, dies when standby.signal (or
@@ -2143,7 +2143,7 @@ mod tests {
         "echo 'PANIC:  could not locate a valid checkpoint record' >&2\nexit 1\n";
     const FAKE_SINGLE_HANGS: &str = "exec sleep 30\n";
     const FAKE_SINGLE_LEAVES_STATE: &str = "exit 0\n";
-    const SB28_SINGLE_BODIES: [&str; 4] = [
+    const FAKE_SINGLE_USER_BODIES: [&str; 4] = [
         FAKE_SINGLE_OK,
         FAKE_SINGLE_FAILS,
         FAKE_SINGLE_HANGS,
@@ -2162,22 +2162,22 @@ mod tests {
         }
     }
 
-    static SB28_BINS: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    static FAKE_BIN_DIRS: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
     /// Shared bin_dir for one fake postgres body, with or without a fake
     /// pg_controldata. The scripts take every path from their arguments, so
     /// they are written, synced and closed once for all tests (no ETXTBSY on
     /// Linux from a test writing a script while another test forks).
-    fn sb28_bin(single: &str, with_controldata: bool) -> PathBuf {
+    fn fake_pg_bin_dir(single: &str, with_controldata: bool) -> PathBuf {
         use std::io::Write;
         use std::os::unix::fs::PermissionsExt;
-        let root = SB28_BINS.get_or_init(|| {
-            let root = std::env::temp_dir().join(format!("pg-ha-sb28-bins-{}", std::process::id()));
+        let root = FAKE_BIN_DIRS.get_or_init(|| {
+            let root = std::env::temp_dir().join(format!("pg-ha-fake-bins-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&root);
             // -D <dir>: $2 is the data directory.
             let controldata = "echo controldata >> \"$2/pg-ha-test.calls\"\n\
                  echo \"Database cluster state:               $(cat \"$2/pg-ha-test.state\")\"\n";
-            for (i, body) in SB28_SINGLE_BODIES.iter().enumerate() {
+            for (i, body) in FAKE_SINGLE_USER_BODIES.iter().enumerate() {
                 let postgres = format!(
                     "d=\"$4\"\necho \"postgres $*\" >> \"$d/pg-ha-test.calls\"\necho $$ > \"$d/pg-ha-test.postgres_pid\"\n\
                      if [ -e \"$d/standby.signal\" ] || [ -e \"$d/recovery.signal\" ]; then\n\
@@ -2203,7 +2203,7 @@ mod tests {
             }
             root
         });
-        let i = SB28_SINGLE_BODIES
+        let i = FAKE_SINGLE_USER_BODIES
             .iter()
             .position(|b| *b == single)
             .expect("known fake body");
@@ -2215,7 +2215,7 @@ mod tests {
         /// pg_controldata in bin_dir). `single` = body of the fake postgres.
         fn new(label: &str, state: Option<&str>, single: &str) -> Self {
             let root = std::env::temp_dir().join(format!(
-                "pg-ha-sb28-{label}-{}-{:?}",
+                "pg-ha-clean-shutdown-{label}-{}-{:?}",
                 std::process::id(),
                 std::thread::current().id()
             ));
@@ -2226,7 +2226,7 @@ mod tests {
                 std::fs::write(data.join("pg-ha-test.state"), state).unwrap();
             }
             let mut config = test_config();
-            config.bin_dir = sb28_bin(single, state.is_some());
+            config.bin_dir = fake_pg_bin_dir(single, state.is_some());
             config.data_dir = data.clone();
             Self {
                 root,
@@ -2268,7 +2268,7 @@ mod tests {
     }
 
     #[test]
-    fn sb28_clean_shutdown_state_table() {
+    fn clean_shutdown_state_table() {
         for (state, clean) in [
             ("shut down", true),
             ("shut down in recovery", true),
@@ -2284,7 +2284,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sb28_clean_states_change_nothing_and_never_run_postgres() {
+    async fn clean_states_change_nothing_and_never_run_postgres() {
         for (i, state) in ["shut down", "shut down in recovery"]
             .into_iter()
             .enumerate()
@@ -2303,7 +2303,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sb28_unclean_state_runs_single_user_without_signals_in_order() {
+    async fn unclean_state_runs_single_user_without_signals_in_order() {
         for (i, state) in ["in archive recovery", "in production", "in crash recovery"]
             .into_iter()
             .enumerate()
@@ -2334,7 +2334,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sb28_absent_signal_files_stay_absent() {
+    async fn absent_signal_files_stay_absent() {
         let only_recovery =
             CleanShutdownFixture::new("only-rec", Some("in production"), FAKE_SINGLE_OK);
         only_recovery.put("recovery.signal", "x");
@@ -2366,7 +2366,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sb28_single_user_failure_is_an_error_and_restores_signals() {
+    async fn single_user_failure_is_an_error_and_restores_signals() {
         let fx = CleanShutdownFixture::new("fails", Some("in archive recovery"), FAKE_SINGLE_FAILS);
         fx.put("standby.signal", "");
         fx.put("recovery.signal", "rc");
@@ -2391,7 +2391,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sb28_single_user_timeout_kills_the_child_and_restores_signals() {
+    async fn single_user_timeout_kills_the_child_and_restores_signals() {
         let fx =
             CleanShutdownFixture::new("timeout", Some("in archive recovery"), FAKE_SINGLE_HANGS);
         fx.put("standby.signal", "");
@@ -2430,7 +2430,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sb28_state_that_is_still_not_clean_is_an_error() {
+    async fn state_that_is_still_not_clean_is_an_error() {
         let fx =
             CleanShutdownFixture::new("not-clean", Some("in production"), FAKE_SINGLE_LEAVES_STATE);
         fx.put("standby.signal", "");
@@ -2454,7 +2454,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sb28_refuses_while_a_postmaster_is_running() {
+    async fn refuses_while_a_postmaster_is_running() {
         let mut fx = CleanShutdownFixture::new("running", Some("in production"), FAKE_SINGLE_OK);
         fx.put("standby.signal", "");
         fx.put("recovery.signal", "rc");
@@ -2479,7 +2479,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sb28_unreadable_controldata_leaves_the_check_to_pg_rewind() {
+    async fn unreadable_controldata_leaves_the_check_to_pg_rewind() {
         let fx = CleanShutdownFixture::new("no-controldata", None, FAKE_SINGLE_OK);
         fx.put("standby.signal", "");
         fx.pg.ensure_clean_shutdown_for_rewind().await.unwrap();
@@ -2492,7 +2492,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sb28_leftover_aside_files_of_a_dead_run_are_restored() {
+    async fn leftover_aside_files_of_a_dead_run_are_restored() {
         let fx = CleanShutdownFixture::new("leftover", Some("in production"), FAKE_SINGLE_OK);
         // standby.signal: parked, original missing -> comes back.
         fx.put("standby.signal.pg-ha-aside", "parked");
@@ -2506,9 +2506,9 @@ mod tests {
     }
 
     #[test]
-    fn sb28_signal_guard_restores_on_drop() {
+    fn signal_guard_restores_on_drop() {
         // The panic / dropped-future path: restore() is never called.
-        let root = std::env::temp_dir().join(format!("pg-ha-sb28-guard-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("pg-ha-signal-guard-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("standby.signal"), "s").unwrap();
@@ -2526,7 +2526,7 @@ mod tests {
     }
 
     #[test]
-    fn sb28_single_user_timeout_is_generous_but_bounded() {
+    fn single_user_timeout_is_generous_but_bounded() {
         assert!(SINGLE_USER_RECOVERY_TIMEOUT >= Duration::from_secs(10 * 60));
         assert!(SINGLE_USER_RECOVERY_TIMEOUT <= Duration::from_secs(2 * 60 * 60));
     }
@@ -2565,7 +2565,7 @@ mod tests {
     }
 
     /// Lines of `pg_controldata` on the PG 18.7 named voter (stopped, killed
-    /// as a standby), evidence/pr-b2-prestart-probe.md.
+    /// as a standby).
     const CONTROLDATA_NODE5: &str = "Database cluster state:               in archive recovery\n\
         Latest checkpoint location:           0/7000080\n\
         Latest checkpoint's REDO location:    0/7000028\n\
@@ -3284,7 +3284,7 @@ mod tests {
         }
     }
 
-    // The captures behind these rows are in the SB-37 evidence
+    // The captures behind these rows are in the recorded PostgreSQL 18 evidence
     // (pg18-restart-timeline.md, X1/X2/X3b): real PostgreSQL 18 values.
     #[test]
     fn the_control_file_pair_is_a_lower_bound_built_from_the_captures() {
@@ -3547,7 +3547,7 @@ mod tests {
     #[tokio::test]
     async fn vote_fence_not_running_is_err_and_writes_nothing() {
         use crate::live_wal::VoteFencer;
-        let dir = std::env::temp_dir().join(format!("pg-ha-sb40-fence-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("pg-ha-voter-fence-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut cfg = test_config();
         cfg.data_dir = dir.clone();
@@ -3570,7 +3570,7 @@ mod tests {
         assert!(err.contains("not running"), "{err}");
     }
 
-    // ───────────── SHOW synchronous_standby_names (SB-13 PR3a) ─────────────
+    // ───────────── SHOW synchronous_standby_names ─────────────
 
     /// The bound covers the whole call. A server that accepts the TCP
     /// connection and then never answers the startup message must produce an

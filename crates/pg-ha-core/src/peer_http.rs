@@ -76,10 +76,10 @@ struct WalBody {
     timeline: Option<u64>,
     wal_position: Option<u64>,
     pg_in_recovery: bool,
-    /// SB-37: the peer's pg-ha version (`GET /wal`; absent before 0.1.26).
+    /// The peer's pg-ha version (`GET /wal`; absent before 0.1.26).
     #[serde(default)]
     pg_ha_version: Option<String>,
-    /// SB-37: the peer's own history file for its timeline (`GET /wal`).
+    /// The peer's own history file for its timeline (`GET /wal`).
     #[serde(default)]
     timeline_history: Option<Vec<HistoryEntryBody>>,
 }
@@ -90,7 +90,7 @@ struct HistoryEntryBody {
     switchpoint: u64,
 }
 
-/// Asks a peer for its vote at `POST /vote` (SB-40): the peer stops streaming
+/// Asks a peer for its vote at `POST /vote`: the peer stops streaming
 /// from its upstream, confirms that, and answers with its live WAL position.
 /// The request is never retried: it is not a plain read.
 ///
@@ -196,7 +196,7 @@ async fn wal_answer_with_meta(
         },
     ))
 }
-/// SB-37: reads a peer's live position at `GET /wal`, which changes nothing
+/// Reads a peer's live position at `GET /wal`, which changes nothing
 /// on the peer (unlike [`ReqwestPeerWalProbe`]). The follow path uses it to
 /// check that the node it would restart PostgreSQL to follow is reachable and,
 /// for the lock holder, runs as a primary.
@@ -288,7 +288,7 @@ mod tests {
         assert!(got.in_recovery);
     }
 
-    /// SB-37: the follow-path reader only reads: `GET /wal`, never `/vote`.
+    /// The follow-path reader only reads: `GET /wal`, never `/vote`.
     #[tokio::test]
     async fn reader_asks_with_get_wal_and_parses_the_answer() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -316,7 +316,7 @@ mod tests {
         let request = seen.await.unwrap();
         assert!(request.starts_with("GET /wal "), "{request}");
     }
-    /// SB-37: the reader returns the version a peer reports, None when an
+    /// The reader returns the version a peer reports, None when an
     /// older peer reports none.
     #[tokio::test]
     async fn reader_returns_the_reported_version() {

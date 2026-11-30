@@ -1,4 +1,4 @@
-//! SB-36 model proof: the two fixes, proven before any production change.
+//! Model proof: the two fixes, proven before any production change.
 //!
 //! * **Fix 1 (enable quorum).** From an empty `S` (asynchronous) the planner
 //!   writes DCS `(V*, q*)` with `q* = |V*| - n*` (`QuorumTarget::quorum`, the
@@ -136,7 +136,7 @@ fn control_without_fix_1_the_same_history_is_stuck() {
     for standbys in [2usize, 4] {
         let mut w = world(Fixes::default(), standbys, 1, false);
         w.apply(&Action::Plan(1)).unwrap();
-        assert_eq!(w.st.quorum, standbys, "q = |V| (the SB-36 window)");
+        assert_eq!(w.st.quorum, standbys, "q = |V| (the enabling window)");
         for a in enable_then_death(standbys) {
             w.apply(&a).unwrap();
         }
@@ -358,7 +358,7 @@ proptest! {
 
 /// The histories above must reach the new paths, or the property proves nothing.
 #[test]
-fn sb36_model_actually_exercises_the_fixes() {
+fn model_actually_exercises_the_fixes() {
     use proptest::test_runner::TestRng;
     let total = Mutex::new(Stats::default());
     let config = Config {
@@ -383,7 +383,7 @@ fn sb36_model_actually_exercises_the_fixes() {
         })
         .unwrap();
     let t = total.lock().unwrap().clone();
-    eprintln!("sb36 coverage over {CASES} histories: {t:#?}");
+    eprintln!("enabling-and-rejoin coverage over {CASES} histories: {t:#?}");
     assert!(t.enable_writes > 200, "enabling write rarely run: {t:?}");
     assert!(t.kept_offline > 500, "offline voters rarely kept: {t:?}");
     assert!(

@@ -1,4 +1,4 @@
-//! The quorum-sync executor, leader side (SB-13, PR3b).
+//! The quorum-sync executor, leader side.
 //!
 //! `QuorumExec::cycle` is the quorum counterpart of
 //! `Ha::enforce_synchronous_replication`. It decides which acknowledged commits
@@ -233,7 +233,7 @@ pub(crate) struct QuorumExec {
     /// Consecutive cycles `q > |V| - n` has held (None: not open). Rate limit
     /// for the "failover is not possible" warning.
     window_cycles: Option<u32>,
-    /// Consecutive cycles the async hand-off has waited for voters (SB-38).
+    /// Consecutive cycles the async hand-off has waited for voters.
     handoff_wait_cycles: Option<u32>,
 }
 
@@ -430,7 +430,7 @@ fn build_target(input: &ExecInput, snapshot: &ReplicationSnapshot, voters: &Name
     }
     keep_offline_voters(target, voters, &input.members, snapshot, &input.me)
 }
-/// SB-36 fix 2: a voter that is not streaming (briefly offline) stays in `V*`
+/// Rejoin window: a voter that is not streaming (briefly offline) stays in `V*`
 /// while its member record is still in the DCS (and is not tagged `nosync`),
 /// so its return does not make the planner add it again and raise `q` to
 /// `|V|`. A name with no member record has expired and is dropped. An empty
@@ -725,13 +725,13 @@ impl QuorumExec {
         self.observed_n = Some(n_now);
         let quorum_kind = live.is_some_and(|s| s.kind == SyncKind::Quorum);
         let (v_now, q_now) = (state.voters.len(), state.quorum);
-        // The SB-36 enabling window is transient (PG follows in this cycle).
+        // The enabling window is transient (PG follows in this cycle).
         let enabling = obs.reasonable
             && in_enabling_window(&state, &build_target(input, &snapshot, &state.voters));
         let window_open = quorum_kind
             && v_now > 0
             && !enabling
-            // SB-38: PG already async with q < |V| is the leave waiting for the
+            // PG already async with q < |V| is the leave waiting for the
             // hand-off; it has its own message below.
             && !(input.mode != SynchronousMode::Quorum && n_now == 0 && q_now < v_now)
             && !crate::cluster::quorum_is_settled(v_now, q_now, n_now);
@@ -829,7 +829,7 @@ impl QuorumExec {
                 warn!("{}", w.text());
             }
         }
-        // SB-38: the hand-off to async waits for every voter to catch up.
+        // The hand-off to async waits for every voter to catch up.
         let lagging: Vec<&String> = if input.mode != SynchronousMode::Quorum
             && obs.reasonable
             && target.voters.is_empty()
@@ -941,10 +941,10 @@ impl QuorumExec {
         let mut cur = state.clone();
 
         // Keep SI-1 true in the state the planner starts from (raise only).
-        // Not in the enabling window (SB-36): there `/sync` is already settled
+        // Not in the enabling window: there `/sync` is already settled
         // and PostgreSQL is about to follow; raising q would undo that.
-        // Not while leaving to async with PostgreSQL already asynchronous
-        // (SB-38): `q < |V|` stays until the hand-off write.
+        // Not while leaving to async with PostgreSQL already asynchronous,
+        // `q < |V|` stays until the hand-off write.
         let leaving_async = input.mode == SynchronousMode::Async
             && obs.reasonable
             && cur.pg_names.is_empty()
@@ -1132,7 +1132,7 @@ pub(crate) fn executor_applies(mode: SynchronousMode, sync: Option<&SyncState>) 
 pub(crate) const PRE_PROMOTE_CONFIRM_TIMEOUT: Duration = Duration::from_secs(2);
 pub(crate) const PRE_PROMOTE_CONFIRM_STEP: Duration = Duration::from_millis(100);
 
-/// The PRE-PROMOTE write (SB-13 PR3c, plan 4): before `pg_ctl promote`, install
+/// The PRE-PROMOTE write: before `pg_ctl promote`, install
 /// `ANY n' (V')` on this standby so that the moment it becomes writable the
 /// value already satisfies SI-1 against the old `/sync` (`post_promotion_state`,
 /// design T10). Finalization of `/sync` itself is the executor's job afterwards.
@@ -1147,7 +1147,7 @@ pub(crate) const PRE_PROMOTE_CONFIRM_STEP: Duration = Duration::from_millis(100)
 /// the new shape within [`PRE_PROMOTE_CONFIRM_TIMEOUT`]. When SHOW already
 /// shows the shape (a retry after a failed `pg_ctl promote`) nothing is written.
 ///
-/// SB-37: `recovery_lost` is set when this node won the lock under a quorum
+/// `recovery_lost` is set when this node won the lock under a quorum
 /// recovery grant. The inherited value would name voters that are gone, and a
 /// standby promoted under it blocks its first write (E4). It installs
 /// `ANY 1 (V ∖ lost ∖ {me})` instead (the voters that just answered the vote),
