@@ -36,14 +36,14 @@ pg-ha 是用 Rust 写的 PostgreSQL 高可用方案，对标 [Patroni](https://g
 ## 快速开始
 
 ```bash
-# 克隆并启动 3 节点集群
+# 克隆并启动 3 节点开发集群（需要 Docker；先编译 Linux 二进制，默认 PostgreSQL 18）
 git clone https://github.com/seraphico/pg-ha.git && cd pg-ha
 make up
 
 # 看集群
 curl -s http://localhost:8008/cluster | jq .
 
-# 经代理连主库（读写端口）
+# 经代理连主库（读写端口）；开发环境密码是 `secret`
 psql -h localhost -p 6432 -U postgres
 
 # 停掉集群

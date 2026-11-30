@@ -233,14 +233,15 @@ flowchart LR
 /service/{scope}/
 ├── leader          → "node1"              (TTL default 30s, Docker dev cluster is 15s, CAS atomic operation)
 ├── members/
-│   ├── node1       → {conn_url, api_url, state, role, wal_position, timeline, rewind_check, lineage, tags}  (TTL)
-│   ├── node2       → {conn_url, api_url, state, role, wal_position, timeline, rewind_check, lineage, tags}  (TTL)
-│   └── node3       → {conn_url, api_url, state, role, wal_position, timeline, rewind_check, lineage, tags}  (TTL)
+│   ├── node1       → {conn_url, api_url, state, role, wal_position, timeline, version, rewind_check, lineage, tags}  (TTL)
+│   ├── node2       → {conn_url, api_url, state, role, wal_position, timeline, version, rewind_check, lineage, tags}  (TTL)
+│   └── node3       → {conn_url, api_url, state, role, wal_position, timeline, version, rewind_check, lineage, tags}  (TTL)
 ├── timeline        → {timeline, begin, primary, generation, pending?}  (no TTL, CAS, written by the lock holder; see invariants D6)
 ├── initialize      → "system_id"          (atomic create, initialization race)
 ├── config          → {loop_wait, ttl, synchronous_mode, postgresql: {...}}
-├── failover        → {leader, candidate}  (switchover request)
-├── sync            → {leader, sync_standby, quorum}
+├── failover        → {leader, candidate, scheduled_at}  (switchover / failover request; a non-empty value carries the cluster ttl and expires by itself)
+├── recovery        → {candidate, lost, snapshot, …}  (one-shot grant written by pg-ha-ctl recover; create-only, TTL = lock ttl, see S7)
+├── sync            → {leader, sync_standby, quorum, kind?}  (kind appears only in quorum mode)
 └── history         → [{timestamp, event_type, old_leader, new_leader, reason, timeline?, lsn?}]  (no TTL, CAS, at most 100 entries, appended by the lock-holding primary in the Hold cycle after promote)
 ```
 
@@ -274,7 +275,7 @@ Only these three lowercase strings are accepted; any other value (including `tru
 
 When the target value is unchanged, skip the repeated `ALTER SYSTEM` + reload. The `/sync` and `/async` health checks read `/sync.sync_standby` to decide the node role.
 
-Current scope: synchronous replication configuration and status publication are implemented; when `synchronous_mode` is `"sync"` or `"quorum"`, Failover / Switchover require the candidate to belong to DCS `/sync.sync_standby` (S5). In `"quorum"` mode `/sync.kind` is quorum, and the election also checks the voters' live WAL positions before a candidate is considered safe (`ha/vote.rs`). Enabling `quorum` requires every node to run the same pg-ha version.
+Current scope: synchronous replication configuration and status publication are implemented; when `synchronous_mode` is `"sync"` or `"quorum"`, Failover / Switchover require the candidate to belong to DCS `/sync.sync_standby` ([S5](invariants.md)). In `"quorum"` mode `/sync.kind` is quorum, and the election also checks the voters' live WAL positions before a candidate is considered safe (`ha/vote.rs`). Enabling `quorum` requires every node to run the same pg-ha version.
 
 ### Quorum mode
 
@@ -286,8 +287,9 @@ sequenceDiagram
     participant P as Voters
     participant D as DCS
     C->>C: read own live WAL position and timeline
-    C->>P: GET /wal (2 s per peer, 3 s per round)
-    P-->>C: timeline, wal_position, pg_in_recovery
+    C->>P: POST /vote (2 s per peer, 3 s per round)
+    P->>P: remove primary_conninfo, confirm the walreceiver is gone, then read the live position
+    P-->>C: timeline, wal_position, pg_in_recovery, fenced
     C->>C: quorum_vote_decision (refuse, or granted)
     C->>D: acquire leader lock (only after a granted vote)
     C->>C: pre_promote_sync: ANY n' (V') confirmed by SHOW
@@ -295,9 +297,9 @@ sequenceDiagram
     C->>D: next cycle: write /sync (V', q)
 ```
 
-- The vote reads the voters' live WAL positions through the open `GET /wal` endpoint (each call opens a superuser connection, so at most 8 run at once; the rest get 503). The pure rule is `quorum_vote_decision` in `quorum.rs`. Any failure is a refusal.
+- The candidate sends `POST /vote` to every voter. A voter first stops streaming from the old primary and confirms it, then reads its live WAL position and answers; without that confirmation there is no vote. `POST /vote` is protected by Basic Auth like `/switchover` and is served only while no leader lock is held. Each call opens a superuser connection, so together with the open read-only `GET /wal` at most 8 run at once; the rest get 503. The pure rule is `quorum_vote_decision` in `quorum.rs`. Any failure is a refusal.
 - `pre_promote_sync` writes the new term's `ANY n' (V')` before `pg_ctl promote`, so a new primary never takes writes under a weaker setting. A failure means no promotion and the lock is given back.
-- Enabling from async writes `/sync` `(V, q = |V| − n)` before PostgreSQL `ANY n (V)`. After a failover, or when a voter whose member record expired rejoins, `q` is temporarily `|V|` and nobody can win a vote. A primary lost in that window leaves the cluster without a primary and nothing relaxes `q`. When voters are gone for good, `pg-ha-ctl recover` writes a one-shot DCS key `/recovery` (create-only, TTL = lock ttl, deleted on any lock acquisition) that lets the named candidate win the vote without the named voters (invariant S7); it needs the same pg-ha version on every node. The operator view is in the [Operations Guide](operations-guide.md#quorum-synchronous-replication).
+- Enabling from async writes `/sync` `(V, q = |V| − n)` before PostgreSQL `ANY n (V)` (#90). After a failover, or when a voter whose member record expired rejoins, `q` is temporarily `|V|` and nobody can win a vote. A primary lost in that window leaves the cluster without a primary and nothing relaxes `q`. When voters are gone for good, `pg-ha-ctl recover` writes a one-shot DCS key `/recovery` (create-only, TTL = lock ttl, deleted on any lock acquisition) that lets the named candidate win the vote without the named voters (invariant [S7](invariants.md)); it needs the same pg-ha version on every node. The operator view is in the [Operations Guide](operations-guide.md#quorum-synchronous-replication).
 
 ## Module Dependencies
 
@@ -308,6 +310,8 @@ pg-ha (binary)
 │   ├── postgresql.rs   pg_ctl start/stop/promote/rewind/reload
 │   ├── bootstrap.rs    initdb / clone / custom bootstrap
 │   ├── dynamic_config.rs  GlobalConfig + change detection + patch
+│   ├── quorum.rs / quorum/  quorum vote rule, mark gate, vote round
+│   ├── live_wal.rs     live WAL position probe (GET /wal, POST /vote)
 │   ├── slots.rs        replication slot management
 │   ├── sync.rs         synchronous replication management
 │   ├── cascading.rs    cascading replication
@@ -319,6 +323,8 @@ pg-ha (binary)
 │   ├── raft_dcs.rs     DcsAdapter implementation
 │   ├── store.rs        Raft storage (persistent)
 │   ├── state_machine.rs KV + TTL + CAS
+│   ├── wal.rs          append-only Raft log (raft_log.wal)
+│   ├── raft_tls.rs     Raft RPC mTLS and member identity check
 │   └── raft_server.rs  HTTP RPC
 ├── pg-ha-api       REST API (axum)
 │   ├── routes/         health checks + management endpoints + /metrics
@@ -397,7 +403,7 @@ flowchart LR
         GET_METRICS["GET /metrics"]
         GET_PATRONI["GET /patroni"]
         GET_HISTORY["GET /history"]
-        GET_WAL["GET /wal (quorum vote)"]
+        GET_WAL["GET /wal (quorum live position, read-only)"]
         GET_STANDBY["GET /standby-leader"]
         GET_ROOT["GET / and /read-write"]
         GET_SYNC_ALIAS["GET /synchronous"]
@@ -405,7 +411,8 @@ flowchart LR
     end
 
     subgraph ProtectedEndpoints["Management operations - Basic Auth"]
-        POST_SWITCHOVER["POST /switchover"]
+        POST_SWITCHOVER["POST/DELETE /switchover"]
+        POST_VOTE["POST /vote (quorum vote)"]
         POST_FAILOVER["POST /failover"]
         RECOVERY["GET/POST/DELETE /recovery"]
         POST_RESTART["POST /restart"]
@@ -508,8 +515,8 @@ sequenceDiagram
 **Key design decisions:**
 
 1. **Release the lock only after the database has stopped**: the lock stays with this node until PostgreSQL is confirmed stopped. Deleting the lock first would let another node promote while this node can still write.
-2. **Renew the lock during drain**: `drain_timeout_secs` (default 30 seconds) is longer than the default lease (25 seconds); without renewal the lock would expire during drain. A failed renewal fences as loss of the lock (except under pause, W1).
-3. **Teardown is bounded by the lease**: the last renewal is at the end of drain, and its lease (`ttl − safety_margin`) bounds CHECKPOINT and the stop, racing the same way as `run_cycle_bounded`. If the deadline arrives first, fence as a lease expiry and do not release the lock, so this node is already not writable before the lock expires and another node promotes (L5 time bound).
+2. **Renew the lock during drain**: `drain_timeout_secs` (default 30 seconds) is longer than the default lease (25 seconds); without renewal the lock would expire during drain. A failed renewal fences as loss of the lock (except under pause, [W1](invariants.md)).
+3. **Teardown is bounded by the lease**: the last renewal is at the end of drain, and its lease (`ttl − safety_margin`) bounds CHECKPOINT and the stop, racing the same way as `run_cycle_bounded`. If the deadline arrives first, fence as a lease expiry and do not release the lock, so this node is already not writable before the lock expires and another node promotes ([L5](invariants.md) time bound).
 4. **fast, then immediate on failure**: `-m fast` disconnects clients and performs a shutdown checkpoint; if it fails and PG is still running, try `-m immediate` once more. Both attempts are inside the lease race.
 5. **Do not exit if it will not stop**: after exit the lock would expire, and nothing would fence this PostgreSQL that might still be writable. pg-ha keeps running the normal HA loop (renew the lock, and retry the stop each round according to `stop_pending`), logs ERROR each round and gives the manual stop command, and releases the lock and exits only after the stop is confirmed. A further SIGTERM / SIGINT still does not cause an exit. PostgreSQL observed in recovery also counts as possibly writable, unless it does not hold the lock and has `standby.signal`: a recovery that holds the lock (pg-ha would promote it) and a recovery without `standby.signal` (`recovery.signal`, which promotes itself when it ends), if they cannot be stopped, likewise do not exit; the HA loop only retries the stop and does not promote. During shutdown, while not holding the lock, each round only stops again with `-m immediate`, and does not enter the election or follow. Only a standby that does not hold the lock and has `standby.signal`, when it cannot be stopped, logs ERROR and then exits. The REST API is served by a separate task and stays available throughout this time, and `/primary` stays 503.
 6. **SIGKILL is out of scope**: after systemd `TimeoutStopSec` or `docker stop -t` expires, pg-ha is killed and the rules above cannot run, so the timeout must be greater than the time for drain + CHECKPOINT + stop (see the operations guide). Switch over before stopping the primary.
@@ -535,28 +542,29 @@ pg-ha uses `tracing` + `tracing-subscriber` to provide dual-mode text/json log o
 |---------|---|------|
 | `PG_HA_LOG_FORMAT` | `text` (default) | Human-readable colored logs |
 | `PG_HA_LOG_FORMAT` | `json` | Structured JSON logs (recommended for production) |
-| `RUST_LOG` | tracing filter expression | Controls log level and module filters |
+| `RUST_LOG` | tracing filter expression | Controls log level and module filters; the program always appends built-in directives, see below |
 
-**Text mode example (default):**
+**Text mode example (default; excerpt of the real output of node node2 after startup, terminal color codes removed):**
 
 ```
-2024-01-15T10:30:00.123Z  INFO pg_ha: Starting pg-ha agent name="node1" scope="prod-cluster"
-2024-01-15T10:30:02.456Z  INFO pg_ha_dcs: Raft cluster bootstrapped with 3 members
-2024-01-15T10:30:05.789Z  INFO pg_ha_core::ha: run_cycle completed role=Primary leader=true
+2026-11-29T10:35:07.631869Z  INFO pg_ha: Starting pg-ha agent name=node2 scope=test-cluster
+2026-11-29T10:35:10.655761Z  INFO pg_ha: REST API listening (HTTP) api_addr=0.0.0.0:8008
+2026-11-29T10:35:11.910977Z  INFO pg_ha_dcs::raft_dcs: Acquired leader lock node=node2
+2026-11-29T10:35:15.492672Z  INFO pg_ha: Leader: no action. I am (node2), the leader with the lock
 ```
 
-**JSON mode example (`PG_HA_LOG_FORMAT=json`):**
+**JSON mode example (`PG_HA_LOG_FORMAT=json`; excerpt of the real output of the dev image; event fields are under `fields`):**
 
 ```json
-{"timestamp":"2024-01-15T10:30:00.123Z","level":"INFO","target":"pg_ha","message":"Starting pg-ha agent","name":"node1","scope":"prod-cluster"}
-{"timestamp":"2024-01-15T10:30:02.456Z","level":"INFO","target":"pg_ha_dcs","message":"Raft cluster bootstrapped with 3 members"}
-{"timestamp":"2024-01-15T10:30:05.789Z","level":"INFO","target":"pg_ha_core::ha","message":"run_cycle completed","role":"Primary","leader":true}
+{"timestamp":"2026-11-29T10:42:28.261525Z","level":"INFO","fields":{"message":"Starting pg-ha agent","name":"node4","scope":"test-cluster"},"target":"pg_ha"}
+{"timestamp":"2026-11-29T10:42:28.261587Z","level":"INFO","fields":{"message":"Raft node identity","node_id":2,"self_addr":"node4:2380"},"target":"pg_ha"}
+{"timestamp":"2026-11-29T10:42:28.261661Z","level":"INFO","fields":{"message":"Raft storage: persistent mode","dir":"\"/var/lib/pg-ha/raft\""},"target":"pg_ha_dcs::raft_dcs"}
 ```
 
 **RUST_LOG environment variable:**
 
 ```bash
-# Default level (built-in)
+# Built-in directives (always appended; you do not need to set them)
 RUST_LOG="pg_ha=info,openraft::replication=off"
 
 # Debug the HA decision loop
@@ -568,12 +576,13 @@ RUST_LOG="pg_ha_dcs=debug,openraft=debug,pg_ha=info"
 # Debug network communication
 RUST_LOG="pg_ha_dcs::network=trace,pg_ha=info"
 
-# Full trace (verbose output, debugging only)
+# Full trace (verbose output, debugging only): it only opens up third-party crates such as openraft and hyper;
+# pg-ha's own targets stay capped by the built-in pg_ha=info, so use the more specific targets above to see their debug output
 RUST_LOG="trace"
 ```
 
 **Log format precedence:**
 
-1. The `PG_HA_LOG_FORMAT` environment variable overrides the default
-2. The `RUST_LOG` environment variable overrides the built-in filter expression
-3. Built-in default: `pg_ha=info` + `openraft::replication=off` (suppresses high-frequency replication logs)
+1. The `PG_HA_LOG_FORMAT` environment variable overrides `log_format` in the YAML
+2. `RUST_LOG` is parsed first, then the program appends the built-in directives `pg_ha=info` and `openraft::replication=off` (which suppress high-frequency replication logs). A directive for the same target that is added later replaces an earlier one, so `pg_ha=...` or `openraft::replication=...` in `RUST_LOG` has no effect (for example `RUST_LOG=off` still prints `pg_ha` INFO lines). `pg_ha` is a prefix that also matches `pg_ha_core`, `pg_ha_dcs`, `pg_ha_api` and `pg_ha_proxy`; a more specific directive such as `pg_ha_core::ha=debug` takes precedence, so use those to raise or lower one module
+3. When `RUST_LOG` is unset, only these two built-in directives apply (plus the default ERROR level for other crates)
