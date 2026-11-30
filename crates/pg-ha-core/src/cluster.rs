@@ -794,13 +794,13 @@ mod tests {
         assert_eq!(back.kind, SyncKind::Quorum);
         #[derive(Deserialize)]
         #[allow(dead_code)]
-        struct PreSb13 {
+        struct OldSyncStateReader {
             leader: String,
             sync_standby: Option<String>,
             #[serde(default)]
             quorum: u32,
         }
-        let old_reader: PreSb13 = serde_json::from_str(&json).unwrap();
+        let old_reader: OldSyncStateReader = serde_json::from_str(&json).unwrap();
         assert_eq!(old_reader.sync_standby.as_deref(), Some("node2"));
     }
 
