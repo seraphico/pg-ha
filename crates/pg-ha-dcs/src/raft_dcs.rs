@@ -93,7 +93,7 @@ impl RaftDcs {
         let store = match data_dir {
             Some(dir) => {
                 info!(?dir, "Raft storage: persistent mode");
-                Arc::new(MemStore::new_persistent(dir))
+                Arc::new(MemStore::new_persistent(dir)?)
             }
             None => {
                 info!("Raft storage: in-memory mode (no data_dir configured)");
@@ -1666,3 +1666,6 @@ mod tests {
         assert!(recovery_from_entry(&grant_value("node2"), None).is_some());
     }
 }
+
+#[cfg(test)]
+mod crash_cluster_tests;

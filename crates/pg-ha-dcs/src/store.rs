@@ -19,12 +19,16 @@ use openraft::{
     BasicNode, Entry, ErrorSubject, ErrorVerb, LogId, RaftLogReader, RaftSnapshotBuilder,
     RaftStorage, SnapshotMeta, StorageError, StoredMembership, Vote,
 };
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 use tracing::{error, info, warn};
 
 use crate::state_machine::{KvStateMachine, Request, Response};
-use crate::wal::{COMPACTION_THRESHOLD, PurgePayload, RecordType, TruncatePayload, WalWriter};
+use crate::wal::{
+    COMPACTION_THRESHOLD, PurgePayload, RecordType, TruncatePayload, WalWriter,
+    is_unsupported_version,
+};
 
 // ─────────────────── Display impls required by openraft AppData ───────────────────
 
@@ -84,6 +88,93 @@ fn storage_err(
 ) -> StorageError<NodeId> {
     error!("Raft storage persistence failed ({subject:?} {verb:?}): {e}");
     StorageError::from_io_error(subject, verb, e)
+}
+
+// ─────────────────── On-disk format version of the JSON files ───────────────────
+
+/// Format version written into `hard_state.json`, `state_machine.json`,
+/// `membership.json` and `snapshot.json` as a top-level `format_version`
+/// number. A file without the key was written before versions existed and is
+/// read as version 0 (same fields). A larger number than this constant is
+/// refused with a `StorageError`. See the storage section of the architecture
+/// document for the version table.
+pub const JSON_FORMAT_VERSION: u32 = 1;
+
+const FORMAT_VERSION_KEY: &str = "format_version";
+
+/// Serialize `value` as a JSON object with a top-level `format_version`.
+fn to_versioned_json<T: Serialize>(value: &T, pretty: bool) -> std::io::Result<String> {
+    let invalid = |e: serde_json::Error| std::io::Error::new(std::io::ErrorKind::InvalidData, e);
+    let mut v = serde_json::to_value(value).map_err(invalid)?;
+    match v.as_object_mut() {
+        Some(obj) => {
+            obj.insert(FORMAT_VERSION_KEY.into(), JSON_FORMAT_VERSION.into());
+        }
+        None => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "persisted value is not a JSON object",
+            ));
+        }
+    }
+    if pretty {
+        serde_json::to_string_pretty(&v)
+    } else {
+        serde_json::to_string(&v)
+    }
+    .map_err(invalid)
+}
+
+/// Load `<dir>/<file>`. A missing or unparsable file yields `None` (the
+/// caller starts fresh, as before versions existed). A file that declares a
+/// newer format version than this build understands is an error.
+#[allow(clippy::result_large_err)] // openraft's StorageError is the error type of every storage method
+fn load_versioned_json<T: DeserializeOwned>(
+    dir: &std::path::Path,
+    file: &str,
+) -> Result<Option<T>, StorageError<NodeId>> {
+    let path = dir.join(file);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            warn!("Failed to read {file}: {e} — starting fresh");
+            return Ok(None);
+        }
+    };
+    let value: serde_json::Value = match serde_json::from_str(&text) {
+        Ok(v) => v,
+        Err(e) => {
+            warn!("Failed to parse {file}: {e} — starting fresh");
+            return Ok(None);
+        }
+    };
+    if let Some(found) = value.get(FORMAT_VERSION_KEY) {
+        // A version we cannot read as a number is as unknown as a larger one.
+        let unsupported = match found.as_u64() {
+            Some(n) if n <= u64::from(JSON_FORMAT_VERSION) => None,
+            _ => Some(found.to_string()),
+        };
+        if let Some(found) = unsupported {
+            return Err(StorageError::from_io_error(
+                ErrorSubject::Store,
+                ErrorVerb::Read,
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "{file} has format_version {found}, this build supports up to {JSON_FORMAT_VERSION}; refusing to read it"
+                    ),
+                ),
+            ));
+        }
+    }
+    match serde_json::from_value::<T>(value) {
+        Ok(v) => Ok(Some(v)),
+        Err(e) => {
+            warn!("Failed to parse {file}: {e} — starting fresh");
+            Ok(None)
+        }
+    }
 }
 
 // ─────────────────── Persisted hard state (vote + committed) ───────────────────
@@ -165,7 +256,12 @@ impl MemStore {
     }
 
     /// Create a store with disk persistence. Loads existing state from `data_dir` if available.
-    pub fn new_persistent(data_dir: PathBuf) -> Self {
+    ///
+    /// Fails with a `StorageError` only when a persisted file declares a format
+    /// version newer than this build supports. Other unreadable files are
+    /// logged and treated as absent, as before format versions existed.
+    #[allow(clippy::result_large_err)] // openraft's StorageError, as in the storage trait methods
+    pub fn new_persistent(data_dir: PathBuf) -> Result<Self, StorageError<NodeId>> {
         // Ensure directory exists
         if let Err(e) = std::fs::create_dir_all(&data_dir) {
             warn!("Failed to create raft data dir {}: {e}", data_dir.display());
@@ -174,20 +270,17 @@ impl MemStore {
         let mut inner = MemStoreInner::default();
 
         // Load hard state (vote + committed)
-        let hard_state_path = data_dir.join("hard_state.json");
-        if let Ok(json) = std::fs::read_to_string(&hard_state_path) {
-            if let Ok(hs) = serde_json::from_str::<PersistedHardState>(&json) {
-                info!("Loaded hard state from disk: vote={:?}", hs.vote);
-                inner.vote = hs.vote;
-                inner.committed = hs.committed;
-            } else {
-                warn!("Failed to parse hard_state.json — starting fresh");
-            }
+        if let Some(hs) = load_versioned_json::<PersistedHardState>(&data_dir, "hard_state.json")? {
+            info!("Loaded hard state from disk: vote={:?}", hs.vote);
+            inner.vote = hs.vote;
+            inner.committed = hs.committed;
         }
 
         // Load state machine
-        let sm_path = data_dir.join("state_machine.json");
-        inner.state_machine = KvStateMachine::load_from_disk(&sm_path);
+        if let Some(sm) = load_versioned_json::<KvStateMachine>(&data_dir, "state_machine.json")? {
+            info!("Loaded state machine from disk");
+            inner.state_machine = sm;
+        }
 
         // Load Raft log from WAL (append-only). Legacy log_entries.json is ignored.
         let wal_path = data_dir.join("raft_log.wal");
@@ -203,6 +296,13 @@ impl MemStore {
                 inner.last_purged = replayed.last_purged;
                 Some(Arc::new(Mutex::new(writer)))
             }
+            Err(e) if is_unsupported_version(&e) => {
+                return Err(StorageError::from_io_error(
+                    ErrorSubject::Logs,
+                    ErrorVerb::Read,
+                    e,
+                ));
+            }
             Err(e) => {
                 warn!("Failed to open raft_log.wal — log persistence disabled: {e}");
                 None
@@ -210,40 +310,31 @@ impl MemStore {
         };
 
         // Load membership
-        let membership_path = data_dir.join("membership.json");
-        if let Ok(json) = std::fs::read_to_string(&membership_path) {
-            if let Ok(pm) = serde_json::from_str::<PersistedMembership>(&json) {
-                info!(
-                    "Loaded membership from disk: last_applied={:?}",
-                    pm.last_applied_log
-                );
-                inner.last_applied_log = pm.last_applied_log;
-                inner.last_membership = pm.last_membership;
-            } else {
-                warn!("Failed to parse membership.json — starting fresh");
-            }
+        if let Some(pm) = load_versioned_json::<PersistedMembership>(&data_dir, "membership.json")?
+        {
+            info!(
+                "Loaded membership from disk: last_applied={:?}",
+                pm.last_applied_log
+            );
+            inner.last_applied_log = pm.last_applied_log;
+            inner.last_membership = pm.last_membership;
         }
 
         // Load snapshot. A missing snapshot is normal (none built yet), so it
         // must not fail startup; a corrupt one is logged and treated as none.
-        let snapshot_path = data_dir.join("snapshot.json");
-        if let Ok(json) = std::fs::read_to_string(&snapshot_path) {
-            if let Ok(snap) = serde_json::from_str::<StoredSnapshot>(&json) {
-                info!(
-                    "Loaded snapshot from disk: last_log_id={:?}",
-                    snap.meta.last_log_id
-                );
-                inner.snapshot = Some(snap);
-            } else {
-                warn!("Failed to parse snapshot.json — treating as no snapshot");
-            }
+        if let Some(snap) = load_versioned_json::<StoredSnapshot>(&data_dir, "snapshot.json")? {
+            info!(
+                "Loaded snapshot from disk: last_log_id={:?}",
+                snap.meta.last_log_id
+            );
+            inner.snapshot = Some(snap);
         }
 
-        Self {
+        Ok(Self {
             inner: Arc::new(RwLock::new(inner)),
             data_dir: Some(data_dir),
             wal,
-        }
+        })
     }
 
     /// Read a key from the state machine (for external queries)
@@ -266,6 +357,12 @@ impl MemStore {
             .collect()
     }
 
+    /// Index of the last purged log entry (crash tests check their premises).
+    #[cfg(test)]
+    pub(crate) async fn last_purged_index(&self) -> Option<u64> {
+        self.inner.read().await.last_purged.map(|l| l.index)
+    }
+
     // ─────────────────── Persistence helpers ───────────────────
 
     /// Persist vote + committed to `hard_state.json`.
@@ -280,8 +377,7 @@ impl MemStore {
             committed: inner.committed,
         };
         let path = dir.join("hard_state.json");
-        let json = serde_json::to_string(&hs)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let json = to_versioned_json(&hs, false)?;
         let result =
             tokio::task::spawn_blocking(move || Self::atomic_write_json(&path, json.as_bytes()))
                 .await;
@@ -412,8 +508,7 @@ impl MemStore {
             return Ok(());
         };
         let path = dir.join("state_machine.json");
-        let json = serde_json::to_string_pretty(&inner.state_machine)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let json = to_versioned_json(&inner.state_machine, true)?;
         let result =
             tokio::task::spawn_blocking(move || Self::atomic_write_json(&path, json.as_bytes()))
                 .await;
@@ -430,8 +525,7 @@ impl MemStore {
             last_membership: inner.last_membership.clone(),
         };
         let path = dir.join("membership.json");
-        let json = serde_json::to_string(&pm)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let json = to_versioned_json(&pm, false)?;
         let result =
             tokio::task::spawn_blocking(move || Self::atomic_write_json(&path, json.as_bytes()))
                 .await;
@@ -452,8 +546,7 @@ impl MemStore {
             return Ok(());
         };
         let path = dir.join("snapshot.json");
-        let json = serde_json::to_string(snapshot)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let json = to_versioned_json(snapshot, false)?;
         let result =
             tokio::task::spawn_blocking(move || Self::atomic_write_json(&path, json.as_bytes()))
                 .await;
@@ -471,14 +564,23 @@ impl MemStore {
             .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "bad path"))?;
 
         let temp_path = dir.join(format!("{file_name}.{}.tmp", std::process::id()));
+        // Test-only crash points; compiled out of production builds.
+        #[cfg(test)]
+        let fault = |stage: &str| crate::fault::hit(dir, &format!("{file_name}:{stage}"));
+        #[cfg(test)]
+        fault("pre_tmp")?;
         // 1) Write to temporary file
         {
             let mut file = std::fs::File::create(&temp_path)?;
             file.write_all(bytes)?;
             file.sync_all()?;
         }
+        #[cfg(test)]
+        fault("post_tmp")?;
         // 2) Atomically rename temporary file to target file
         std::fs::rename(&temp_path, path)?;
+        #[cfg(test)]
+        fault("post_rename")?;
 
         // 3) Sync directory so the rename itself is durable
         if let Ok(dir_file) = std::fs::File::open(dir) {
@@ -757,6 +859,13 @@ impl RaftStorage<TypeConfig> for Arc<MemStore> {
 }
 
 #[cfg(test)]
+mod crash_tests;
+#[cfg(test)]
+mod format_tests;
+#[cfg(test)]
+mod reference_dir;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use proptest::prelude::*;
@@ -921,7 +1030,7 @@ mod tests {
             std::env::temp_dir().join(format!("raft_blocking_test_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&tmp_dir);
 
-        let store = MemStore::new_persistent(tmp_dir.clone());
+        let store = MemStore::new_persistent(tmp_dir.clone()).expect("open store");
 
         // Populate the store with entries to make persist_log do real work
         {
@@ -1083,7 +1192,7 @@ mod tests {
                 let tmp_dir = tempdir();
 
                 // Create a store with given hard state and persist it
-                let store = MemStore::new_persistent(tmp_dir.clone());
+                let store = MemStore::new_persistent(tmp_dir.clone()).expect("open store");
                 {
                     let mut inner = store.inner.write().await;
                     inner.vote = vote;
@@ -1094,7 +1203,7 @@ mod tests {
                 // Wait briefly for spawn_blocking to complete
 
                 // Reload from disk
-                let reloaded = MemStore::new_persistent(tmp_dir);
+                let reloaded = MemStore::new_persistent(tmp_dir).expect("open store");
                 let reloaded_inner = reloaded.inner.read().await;
 
                 prop_assert_eq!(reloaded_inner.vote, vote,
@@ -1122,7 +1231,7 @@ mod tests {
                 };
 
                 // Create store, insert entries, rewrite WAL from memory snapshot
-                let store = MemStore::new_persistent(tmp_dir.clone());
+                let store = MemStore::new_persistent(tmp_dir.clone()).expect("open store");
                 {
                     let mut inner = store.inner.write().await;
                     inner.last_purged = last_purged;
@@ -1133,7 +1242,7 @@ mod tests {
                 }
 
                 // Reload from disk
-                let reloaded = MemStore::new_persistent(tmp_dir);
+                let reloaded = MemStore::new_persistent(tmp_dir).expect("open store");
                 let reloaded_inner = reloaded.inner.read().await;
 
                 prop_assert_eq!(reloaded_inner.last_purged, last_purged,
@@ -1163,7 +1272,7 @@ mod tests {
                 let tmp_dir = tempdir();
 
                 // Create store, apply some entries to build state machine, persist
-                let store = MemStore::new_persistent(tmp_dir.clone());
+                let store = MemStore::new_persistent(tmp_dir.clone()).expect("open store");
                 {
                     let mut inner = store.inner.write().await;
                     for (idx, (key, value)) in keys.iter().enumerate() {
@@ -1184,7 +1293,7 @@ mod tests {
                 // Wait for spawn_blocking
 
                 // Reload from disk
-                let reloaded = MemStore::new_persistent(tmp_dir);
+                let reloaded = MemStore::new_persistent(tmp_dir).expect("open store");
                 let reloaded_inner = reloaded.inner.read().await;
 
                 // Verify state machine preserves keys (note: later sets to same key overwrite)
@@ -1238,7 +1347,7 @@ mod tests {
                 let stored_membership = StoredMembership::new(last_applied_log, membership);
 
                 // Create store, set membership, persist
-                let store = MemStore::new_persistent(tmp_dir.clone());
+                let store = MemStore::new_persistent(tmp_dir.clone()).expect("open store");
                 {
                     let mut inner = store.inner.write().await;
                     inner.last_applied_log = last_applied_log;
@@ -1249,7 +1358,7 @@ mod tests {
                 // Wait for spawn_blocking
 
                 // Reload from disk
-                let reloaded = MemStore::new_persistent(tmp_dir);
+                let reloaded = MemStore::new_persistent(tmp_dir).expect("open store");
                 let reloaded_inner = reloaded.inner.read().await;
 
                 prop_assert_eq!(reloaded_inner.last_applied_log, last_applied_log,
@@ -1277,7 +1386,7 @@ mod tests {
                 let tmp_dir = tempdir();
 
                 // Create and populate store
-                let store = MemStore::new_persistent(tmp_dir.clone());
+                let store = MemStore::new_persistent(tmp_dir.clone()).expect("open store");
                 {
                     let mut inner = store.inner.write().await;
                     inner.vote = vote;
@@ -1311,7 +1420,7 @@ mod tests {
                 // Wait for all spawn_blocking tasks
 
                 // Reload everything from disk
-                let reloaded = MemStore::new_persistent(tmp_dir);
+                let reloaded = MemStore::new_persistent(tmp_dir).expect("open store");
                 let reloaded_inner = reloaded.inner.read().await;
 
                 // Verify hard state
@@ -1353,7 +1462,7 @@ mod tests {
     #[tokio::test]
     async fn save_vote_returns_error_when_hard_state_write_fails() {
         let dir = tempdir();
-        let mut store = Arc::new(MemStore::new_persistent(dir.clone()));
+        let mut store = Arc::new(MemStore::new_persistent(dir.clone()).expect("open store"));
         block_json_file(&dir, "hard_state.json");
 
         let result = store.save_vote(&Vote::new(3, 1)).await;
@@ -1368,7 +1477,7 @@ mod tests {
     #[tokio::test]
     async fn save_committed_returns_error_when_hard_state_write_fails() {
         let dir = tempdir();
-        let mut store = Arc::new(MemStore::new_persistent(dir.clone()));
+        let mut store = Arc::new(MemStore::new_persistent(dir.clone()).expect("open store"));
         block_json_file(&dir, "hard_state.json");
 
         let committed = Some(LogId::new(openraft::CommittedLeaderId::new(1, 1), 5));
@@ -1384,7 +1493,7 @@ mod tests {
     #[tokio::test]
     async fn append_to_log_returns_error_when_wal_write_fails() {
         let dir = tempdir();
-        let mut store = Arc::new(MemStore::new_persistent(dir.clone()));
+        let mut store = Arc::new(MemStore::new_persistent(dir.clone()).expect("open store"));
 
         // Sanity check: with a healthy WAL the append succeeds.
         store
@@ -1460,7 +1569,7 @@ mod tests {
         let built_meta;
         let built_bytes;
         {
-            let mut store = Arc::new(MemStore::new_persistent(dir.clone()));
+            let mut store = Arc::new(MemStore::new_persistent(dir.clone()).expect("open store"));
             store
                 .apply_to_state_machine(&[blank_entry(1), blank_entry(2)])
                 .await
@@ -1478,7 +1587,7 @@ mod tests {
         }
 
         // Restart: recreate the store from the same data_dir.
-        let mut reloaded = Arc::new(MemStore::new_persistent(dir.clone()));
+        let mut reloaded = Arc::new(MemStore::new_persistent(dir.clone()).expect("open store"));
 
         {
             let inner = reloaded.inner.read().await;

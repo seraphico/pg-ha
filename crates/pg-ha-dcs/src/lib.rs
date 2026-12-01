@@ -11,6 +11,8 @@
 //! - `raft_tls`: mutual TLS and member identity check for the Raft RPC port
 //! - `raft_dcs`: DcsAdapter implementation bridging HA engine to Raft
 
+#[cfg(test)]
+mod fault;
 pub mod network;
 pub mod raft_dcs;
 pub mod raft_server;

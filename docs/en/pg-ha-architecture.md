@@ -227,6 +227,17 @@ flowchart LR
 
 **Persistent files**: `raft_log.wal` (append-only log), `hard_state.json`, `state_machine.json`, `membership.json`, and `snapshot.json`. `snapshot.json` stores the Raft snapshot — snapshots are now written to disk, `new_persistent` reads them back on restart, and therefore `get_current_snapshot` can still return a snapshot after a restart (the snapshot not found that used to appear after a restart and before the next automatic snapshot no longer occurs).
 
+**On-disk format and versions**: every persisted file carries a format version, so a later release can recognise an older layout and migrate it.
+
+| File | Where the version is | Version 0 (no version) | Version 1 (current) |
+|------|----------------------|------------------------|---------------------|
+| `raft_log.wal` | The first record of the file is a `Header` (type 4) whose payload is a bincode-encoded u32 | No `Header`, only Append / Purge / Truncate records | A `Header`, then the same records |
+| `hard_state.json`, `state_machine.json`, `membership.json`, `snapshot.json` | Top-level number field `format_version` | The field is absent, all other fields are the same | The same fields plus `format_version: 1` |
+
+Reading rules: a file without a version is read as version 0, which has the same content as today's format, so upgrading needs no action. A non-empty version 0 WAL keeps being appended to and only gets the version 1 `Header` when the next compaction (`WalWriter::compact`) rewrites it. If a file declares a version newer than this build supports (or `format_version` is not a number), startup fails with a `StorageError` that names the file and the version. The program does not guess the layout and does not start over with empty data. Downgrading (an older build reading files written by a newer one) is not supported: an older build treats the `Header` as a corrupt tail, truncates the whole WAL and starts from an empty log. The snapshot `data` (the state machine's JSON bytes) is what nodes send each other and has no version of its own; it evolves with the version of `snapshot.json`.
+
+**Known limitation (crash consistency)**: each of these files is written atomically (temp file, fsync, rename, directory fsync), but the files are not written together. Applying entries writes `state_machine.json` first and then `membership.json`, which holds `last_applied_log`. A process crash between the two writes can only leave the data newer than `last_applied_log`, and after the restart openraft re-applies those entries with the same result. The reverse (`last_applied_log` durable while the data file is not) needs a rename that did not reach the disk, for example a failed directory fsync (that error is ignored), and then the entry is lost on that node. The crash-injection tests (`store/crash_tests.rs`, `raft_dcs/crash_cluster_tests.rs`) cover every persistence point; this gap is kept as one `#[ignore]` test.
+
 ## DCS KV Layout
 
 ```
