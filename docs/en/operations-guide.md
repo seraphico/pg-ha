@@ -1440,6 +1440,7 @@ colima ssh -- sudo dmesg | grep -c 'softdog: Triggered'   # number of triggers
 After a normal switchover or failover, the old primary should be `inactive` and should have no new trigger. When the lease is lost and the stop fails, it should stay `active` and trigger once. When you are done: `colima ssh -- sudo rmmod softdog`.
 
 ### Scenario 5: DCS (Raft) data corruption
+When pg-ha finds a damaged or unreadable Raft data file at startup, it refuses to start and names the file in the log, for example `state_machine.json exists but cannot be read: ...; refusing to start without it` or `raft_log.wal is damaged at byte offset N: ...` (a torn record that a crash left at the end of the WAL is discarded automatically and does not cause this error). Check the disk first (`dmesg`, `df -h`). If the file can be restored from a backup, restore it and restart; otherwise rebuild the Raft data of every node with the steps below. Do not delete the files of only this node to make it start: it would forget the votes it has cast.
 
 ```bash
 # 1. Stop every node
