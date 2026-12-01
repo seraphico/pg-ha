@@ -1210,13 +1210,10 @@ pub(crate) async fn pre_promote_sync<IO: SyncIo>(
     if !io.lease_ok() {
         return Err("the leader lease is gone".into());
     }
-    // Idempotent retry: already in force, write nothing.
-    if let Ok(raw) = bounded("SHOW synchronous_standby_names", io.show_sync_names()).await
-        && shows(&raw, &key)
-    {
-        info!("pre-promote: synchronous_standby_names already {raw:?}");
-        return Ok(());
-    }
+    // Always write, even when SHOW already shows the shape: SHOW is the value in
+    // force, `postgresql.auto.conf` may hold something else (an earlier write whose
+    // reload never landed), and the new leader's first reload would apply it.
+    // `ALTER SYSTEM` plus reload is idempotent.
     bounded("pre-promote set", io.set_pg(&text))
         .await
         .map_err(|e| format!("pre-promote write failed: {e}"))?;
