@@ -227,6 +227,17 @@ flowchart LR
 
 **持久化文件**：`raft_log.wal`（append-only 日志）、`hard_state.json`、`state_machine.json`、`membership.json`，以及 `snapshot.json`。`snapshot.json` 保存 Raft 快照——快照现在落盘，`new_persistent` 重启时读回，`get_current_snapshot` 因此在重启后仍能返回快照（不再出现重启后、下一次自动快照前的 snapshot not found）。
 
+**磁盘格式与版本**：每个持久化文件都带格式版本，以便以后升级格式时能识别并迁移。
+
+| 文件 | 版本记在哪里 | 版本 0（没有版本号） | 版本 1（当前） |
+|------|--------------|----------------------|----------------|
+| `raft_log.wal` | 文件的第一条记录是 `Header`（类型 4），载荷为 bincode 编码的 u32 | 没有 `Header`，只有 Append / Purge / Truncate 记录 | `Header` 之后是同样的记录 |
+| `hard_state.json`、`state_machine.json`、`membership.json`、`snapshot.json` | 顶层数字字段 `format_version` | 没有该字段，其余字段相同 | 同样的字段加 `format_version: 1` |
+
+读取规则：没有版本号的文件按版本 0 读取，内容和今天的格式一致，升级后无需任何操作；非空的版本 0 WAL 继续追加，下一次压缩（`WalWriter::compact`）重写时才带上版本 1 的 `Header`。文件声明的版本比本程序支持的新（或 `format_version` 不是数字）时，启动失败并返回指出文件名和版本的 `StorageError`，程序不会猜测格式，也不会当作空数据重新开始。降级（用旧版本程序读新版本写的文件）不受支持：旧程序会把 `Header` 当成损坏的尾部，把整个 WAL 截断为空并从空日志开始。快照里的 `data`（状态机的 JSON 字节）是节点之间传输的内容，没有单独的版本号，它随 `snapshot.json` 的版本一起演进。
+
+**已知限制（崩溃一致性）**：上述文件各自原子写入（临时文件、fsync、rename、目录 fsync），但彼此之间不是一个原子操作。应用日志时先写 `state_machine.json`，再写保存 `last_applied_log` 的 `membership.json`；进程在两次写之间崩溃，只会留下"数据比 `last_applied_log` 新"的状态，重启后 openraft 会重放这些条目，结果不变。反过来（`last_applied_log` 已持久而数据文件没有）只在数据文件的 rename 没有真正落盘时出现，例如目录 fsync 失败（该错误被忽略），此时该条目会在这个节点上丢失。崩溃注入测试（`store/crash_tests.rs`、`raft_dcs/crash_cluster_tests.rs`）覆盖了每个持久化点；这个缺口用一个标记为 `#[ignore]` 的测试保留。
+
 ## DCS KV 存储结构
 
 ```

@@ -1,0 +1,1 @@
+{"last_applied_log":{"leader_id":{"term":1,"node_id":1},"index":7},"last_membership":{"log_id":{"leader_id":{"term":1,"node_id":1},"index":5},"membership":{"configs":[[1,2,3],[1,2,4]],"nodes":{"1":{"addr":"10.0.0.1:2380"},"2":{"addr":"10.0.0.2:2380"},"3":{"addr":"10.0.0.3:2380"},"4":{"addr":"10.0.0.4:2380"}}}}}

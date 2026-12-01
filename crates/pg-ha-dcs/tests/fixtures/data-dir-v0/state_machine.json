@@ -1,0 +1,40 @@
+{
+  "data": {
+    "/svc/a/config": {
+      "value": "{\"ttl\":30}",
+      "created_at": 1000000,
+      "updated_at": 1000000,
+      "expire_at": null,
+      "version": 2
+    },
+    "/svc/a/members/node2": {
+      "value": "{\"role\":\"replica\"}",
+      "created_at": 1000000,
+      "updated_at": 1000000,
+      "expire_at": 1015000,
+      "version": 6
+    },
+    "/svc/a/timeline": {
+      "value": "{\"timeline\":2}",
+      "created_at": 1000000,
+      "updated_at": 1000000,
+      "expire_at": null,
+      "version": 7
+    },
+    "/svc/a/leader": {
+      "value": "node1",
+      "created_at": 1000000,
+      "updated_at": 1000000,
+      "expire_at": 1030000,
+      "version": 1
+    },
+    "/svc/a/members/node1": {
+      "value": "{\"role\":\"primary\"}",
+      "created_at": 1000000,
+      "updated_at": 1000000,
+      "expire_at": 1015000,
+      "version": 4
+    }
+  },
+  "last_applied_log": 7
+}
