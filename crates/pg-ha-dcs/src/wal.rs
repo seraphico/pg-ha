@@ -37,12 +37,24 @@
 //!
 //! # Crash Recovery
 //!
-//! During replay, incomplete or CRC-failed records cause replay to stop.
-//! The trailing corrupted data is safely discarded — Raft guarantees that
-//! uncommitted log entries can be dropped without data loss.
+//! A crash can only damage the bytes written after the last fsync, which are
+//! always at the end of the file. Replay therefore tells two cases apart when
+//! it meets a record it cannot read (incomplete, bad magic, bad length, CRC
+//! mismatch):
 //!
-//! [`WalWriter::open`] truncates any torn tail back to [`WalReplayResult::valid_len`]
+//! - nothing after it is a valid record: a torn tail. It is discarded. Those
+//!   entries were never fsynced, so they were never acknowledged to Raft.
+//! - a valid record follows it: the damage is in the middle of the file.
+//!   Replay fails with [`WalCorrupted`] instead of dropping the records after
+//!   it, which may be committed entries.
+//!
+//! A record whose CRC is valid but whose content cannot be used (unknown
+//! record type, undecodable payload, a `Header` after the first record) was
+//! not produced by a torn write and also fails with [`WalCorrupted`].
+//!
+//! [`WalWriter::open`] truncates a torn tail back to [`WalReplayResult::valid_len`]
 //! before appending, so subsequent records are never written after garbage.
+//! It never truncates a file that replay refused.
 //!
 //! # Compaction
 //!
@@ -52,7 +64,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use openraft::LogId;
@@ -161,6 +173,38 @@ impl std::fmt::Display for UnsupportedFormatVersion {
 }
 
 impl std::error::Error for UnsupportedFormatVersion {}
+
+/// Error returned (wrapped in `io::Error`, kind `InvalidData`) when the file
+/// is damaged somewhere other than a torn tail (see the module docs).
+#[derive(Debug)]
+pub struct WalCorrupted {
+    /// Byte offset of the record that could not be used.
+    pub offset: u64,
+    pub reason: String,
+}
+
+impl std::fmt::Display for WalCorrupted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "raft_log.wal is damaged at byte offset {}: {}; refusing to read it \
+             (only the end of the file can be torn by a crash)",
+            self.offset, self.reason
+        )
+    }
+}
+
+impl std::error::Error for WalCorrupted {}
+
+fn corrupted(offset: u64, reason: impl Into<String>) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        WalCorrupted {
+            offset,
+            reason: reason.into(),
+        },
+    )
+}
 
 /// True when `e` was produced by an unsupported WAL format version.
 pub fn is_unsupported_version(e: &io::Error) -> bool {
@@ -384,7 +428,8 @@ fn write_record_bytes(
 /// Replay a WAL file from the beginning, reconstructing the log state.
 ///
 /// Returns an empty result if the file does not exist (first startup).
-/// Stops replay gracefully on EOF or any corrupted/incomplete trailing record.
+/// Discards a torn tail; fails with [`WalCorrupted`] on any other damage and
+/// with [`UnsupportedFormatVersion`] on a newer header (see the module docs).
 pub fn replay_wal(path: &Path) -> io::Result<WalReplayResult> {
     let mut result = WalReplayResult {
         log: BTreeMap::new(),
@@ -393,86 +438,82 @@ pub fn replay_wal(path: &Path) -> io::Result<WalReplayResult> {
         format_version: 0,
     };
 
-    let file = match File::open(path) {
-        Ok(f) => f,
+    // The file is bounded by compaction (a few MiB) and its entries are held
+    // in memory anyway, so reading it whole keeps the scan below simple.
+    let buf = match std::fs::read(path) {
+        Ok(b) => b,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(result),
         Err(e) => return Err(e),
     };
 
-    let mut reader = BufReader::new(file);
-    loop {
-        match read_one_record(&mut reader) {
-            Ok(Some((record_type, payload, record_len))) => {
-                if let Err(e) = apply_record(&mut result, record_type, &payload) {
-                    if is_unsupported_version(&e) {
-                        return Err(e);
-                    }
-                    warn!("WAL replay stopped: {e}");
-                    break;
-                }
-                result.valid_len += record_len;
+    let mut pos = 0usize;
+    while pos < buf.len() {
+        let offset = pos as u64;
+        let Some((type_byte, payload, record_len)) = parse_record(&buf[pos..]) else {
+            if let Some(next) = find_valid_record(&buf[pos + 1..]) {
+                return Err(corrupted(
+                    offset,
+                    format!(
+                        "unreadable record followed by a valid record at byte offset {}",
+                        pos + 1 + next
+                    ),
+                ));
             }
-            Ok(None) => break, // Clean EOF
-            Err(_) => break,   // Corrupted / incomplete tail — discard
-        }
+            warn!(
+                "WAL replay: discarding a torn tail of {} bytes at byte offset {offset}",
+                buf.len() - pos
+            );
+            break;
+        };
+        let record_type = RecordType::from_u8(type_byte)
+            .ok_or_else(|| corrupted(offset, format!("unknown record type {type_byte}")))?;
+        apply_record(&mut result, record_type, payload).map_err(|e| {
+            if is_unsupported_version(&e) {
+                e
+            } else {
+                corrupted(offset, e.to_string())
+            }
+        })?;
+        pos += record_len;
+        result.valid_len = pos as u64;
     }
     Ok(result)
 }
 
-/// Attempt to read one WAL record from the reader.
+/// Parse one framed record at the start of `buf`.
 ///
-/// Returns:
-/// - `Ok(Some((type, payload, record_len)))` — successfully read one record
-/// - `Ok(None)` — reached end of file (no more data)
-/// - `Err(_)` — data corruption or incomplete record
-fn read_one_record(reader: &mut BufReader<File>) -> io::Result<Option<(RecordType, Vec<u8>, u64)>> {
-    let mut header = [0u8; HEADER_SIZE];
-    match reader.read_exact(&mut header) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(e),
-    }
-
+/// Returns `(type byte, payload, record length)` when the magic, length and
+/// CRC are all valid, and `None` for anything else (incomplete or damaged).
+/// The type byte is not interpreted here.
+fn parse_record(buf: &[u8]) -> Option<(u8, &[u8], usize)> {
+    let header = buf.get(..HEADER_SIZE)?;
     if header[0..2] != WAL_MAGIC {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "bad magic"));
+        return None;
     }
-
-    let record_type = RecordType::from_u8(header[2])
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "unknown record type"))?;
-
-    let length = u32::from_le_bytes(header[3..7].try_into().unwrap()) as usize;
+    let length = u32::from_le_bytes(header[3..7].try_into().ok()?) as usize;
     if length > MAX_PAYLOAD_SIZE {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "payload too large",
-        ));
+        return None;
     }
-
-    let mut payload = vec![0u8; length];
-    reader.read_exact(&mut payload)?;
-
-    let mut crc_bytes = [0u8; CRC_SIZE];
-    reader.read_exact(&mut crc_bytes)?;
-    let stored_crc = u32::from_le_bytes(crc_bytes);
+    let record_len = HEADER_SIZE + length + CRC_SIZE;
+    let record = buf.get(..record_len)?;
+    let payload = &record[HEADER_SIZE..HEADER_SIZE + length];
+    let stored_crc = u32::from_le_bytes(record[HEADER_SIZE + length..].try_into().ok()?);
 
     let mut hasher = crc32fast::Hasher::new();
-    hasher.update(&[header[2]]);
-    hasher.update(&header[3..7]);
-    hasher.update(&payload);
-    let computed_crc = hasher.finalize();
+    hasher.update(&header[2..7]);
+    hasher.update(payload);
+    (hasher.finalize() == stored_crc).then_some((header[2], payload, record_len))
+}
 
-    if computed_crc != stored_crc {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "CRC mismatch"));
-    }
-
-    let record_len = (HEADER_SIZE + length + CRC_SIZE) as u64;
-    Ok(Some((record_type, payload, record_len)))
+/// Offset in `buf` of the first position where a valid record starts, if any.
+fn find_valid_record(buf: &[u8]) -> Option<usize> {
+    (0..buf.len()).find(|&i| buf[i..].starts_with(&WAL_MAGIC) && parse_record(&buf[i..]).is_some())
 }
 
 /// Apply a single WAL record to the replay result.
 ///
-/// Deserialization failure is treated as corruption and returned as an error
-/// so the caller can stop replay without advancing `valid_len`.
+/// A record that cannot be applied is returned as an error; the caller
+/// reports it as corruption (its CRC was valid, so it is not a torn write).
 fn apply_record(
     result: &mut WalReplayResult,
     record_type: RecordType,
@@ -703,21 +744,129 @@ mod tests {
     }
 
     #[test]
-    fn header_after_the_first_record_is_treated_as_corruption() {
+    fn header_after_the_first_record_is_refused() {
         let path = temp_wal_path("late-header");
         {
             let mut f = File::create(&path).unwrap();
             let payload = bincode::serialize(&blank(1)).unwrap();
             write_record_bytes(&mut f, RecordType::Append, &payload).unwrap();
             let header = bincode::serialize(&HeaderPayload {
-                format_version: WAL_FORMAT_VERSION + 1,
+                format_version: WAL_FORMAT_VERSION,
             })
             .unwrap();
             write_record_bytes(&mut f, RecordType::Header, &header).unwrap();
         }
+        let err = replay_wal(&path)
+            .err()
+            .expect("a late header is not a torn write");
+        assert!(is_corrupted(&err), "{err}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    fn is_corrupted(e: &io::Error) -> bool {
+        e.get_ref().is_some_and(|inner| inner.is::<WalCorrupted>())
+    }
+
+    /// Records 1..=3 in the current format; returns the byte offset of each record.
+    fn write_three(path: &Path) -> Vec<usize> {
+        {
+            let (mut w, _) = WalWriter::open(path.to_path_buf()).unwrap();
+            for i in 1..=3 {
+                let payload = bincode::serialize(&blank(i)).unwrap();
+                w.append_record(RecordType::Append, &payload).unwrap();
+            }
+        }
+        let bytes = std::fs::read(path).unwrap();
+        let mut offsets = Vec::new();
+        let mut pos = 0;
+        while let Some((_, _, len)) = parse_record(&bytes[pos..]) {
+            offsets.push(pos);
+            pos += len;
+        }
+        assert_eq!(pos, bytes.len());
+        offsets
+    }
+
+    #[test]
+    fn damage_in_the_middle_is_refused_and_the_file_is_kept() {
+        let path = temp_wal_path("mid");
+        let offsets = write_three(&path);
+        let mut bytes = std::fs::read(&path).unwrap();
+        // Flip one payload byte of entry 2 (offsets[0] is the header record).
+        bytes[offsets[2] + HEADER_SIZE] ^= 0xff;
+        std::fs::write(&path, &bytes).unwrap();
+
+        let err = replay_wal(&path).err().expect("mid-file damage must fail");
+        assert!(is_corrupted(&err), "{err}");
+        assert!(
+            err.to_string().contains(&format!("offset {}", offsets[2])),
+            "{err}"
+        );
+        let err = WalWriter::open(path.clone())
+            .err()
+            .expect("open must fail too");
+        assert!(is_corrupted(&err), "{err}");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            bytes,
+            "file must be left untouched"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn damaged_last_record_is_a_torn_tail() {
+        let path = temp_wal_path("last");
+        let offsets = write_three(&path);
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[offsets[3] + HEADER_SIZE] ^= 0xff;
+        std::fs::write(&path, &bytes).unwrap();
+
         let replayed = replay_wal(&path).unwrap();
-        assert_eq!(replayed.log.keys().copied().collect::<Vec<_>>(), [1]);
-        assert!(replayed.valid_len < std::fs::metadata(&path).unwrap().len());
+        assert_eq!(replayed.log.keys().copied().collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(replayed.valid_len, offsets[3] as u64);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn zero_filled_tail_is_a_torn_tail() {
+        let path = temp_wal_path("zeros");
+        write_three(&path);
+        let good_len = std::fs::metadata(&path).unwrap().len();
+        {
+            let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+            f.write_all(&[0u8; 4096]).unwrap();
+        }
+        let (_w, replayed) = WalWriter::open(path.clone()).unwrap();
+        assert_eq!(replayed.log.keys().copied().collect::<Vec<_>>(), [1, 2, 3]);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), good_len);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn unknown_record_type_with_a_valid_crc_is_refused() {
+        let path = temp_wal_path("unknown-type");
+        write_three(&path);
+        {
+            let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+            let payload = [1u8, 2, 3];
+            let mut hasher = crc32fast::Hasher::new();
+            hasher.update(&[9u8]);
+            hasher.update(&(payload.len() as u32).to_le_bytes());
+            hasher.update(&payload);
+            f.write_all(&WAL_MAGIC).unwrap();
+            f.write_all(&[9u8]).unwrap();
+            f.write_all(&(payload.len() as u32).to_le_bytes()).unwrap();
+            f.write_all(&payload).unwrap();
+            f.write_all(&hasher.finalize().to_le_bytes()).unwrap();
+        }
+        let len = std::fs::metadata(&path).unwrap().len();
+        let err = WalWriter::open(path.clone())
+            .err()
+            .expect("unknown type must fail");
+        assert!(is_corrupted(&err), "{err}");
+        assert!(err.to_string().contains("unknown record type 9"), "{err}");
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), len);
         let _ = std::fs::remove_file(&path);
     }
 }

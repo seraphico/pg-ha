@@ -1,6 +1,7 @@
 //! On-disk format tests: the checked-in v0 data directory still opens and
 //! returns the same state, files carry a format version, unversioned files
-//! keep working and newer versions are refused.
+//! keep working, newer versions are refused, and damaged or unreadable files
+//! fail startup instead of being treated as absent.
 
 use super::reference_dir::{self, log_id};
 use super::*;
@@ -219,4 +220,89 @@ async fn newer_wal_format_version_is_refused() {
         err.contains("raft_log.wal") && err.contains("format_version"),
         "unclear error: {err}"
     );
+}
+
+/// Damages the file at the given path in place.
+type Damage = fn(&std::path::Path);
+
+#[tokio::test]
+async fn damaged_or_unreadable_json_is_refused_for_every_file() {
+    // Not JSON, JSON with a wrong field type, and a path that cannot be read.
+    let damage: [(&str, Damage); 3] = [
+        ("truncated", |p| {
+            let text = std::fs::read(p).unwrap();
+            std::fs::write(p, &text[..text.len() / 2]).unwrap();
+        }),
+        ("wrong type", |p| {
+            std::fs::write(p, r#"{"format_version":1,"vote":"x","committed":7,"last_applied_log":"x","last_membership":"x","meta":"x","data":"x"}"#).unwrap();
+        }),
+        ("unreadable", |p| {
+            std::fs::remove_file(p).unwrap();
+            std::fs::create_dir(p).unwrap();
+        }),
+    ];
+    for file in JSON_FILES {
+        for (kind, f) in damage {
+            let dir = current_reference_dir("damaged-json").await;
+            let path = dir.join(file);
+            f(&path);
+            let err = MemStore::new_persistent(dir.clone())
+                .expect_err(&format!("{file} {kind}"))
+                .to_string();
+            assert!(
+                err.contains(file) && err.contains("refusing to start"),
+                "unclear error for {file} ({kind}): {err}"
+            );
+        }
+    }
+}
+
+/// Offset of the first byte after the WAL header record (magic, type,
+/// length, 4-byte payload, crc), i.e. where the first log record starts.
+const FIRST_RECORD: usize = 2 + 1 + 4 + 4 + 4;
+
+#[tokio::test]
+async fn wal_damaged_before_its_last_record_is_refused() {
+    let dir = current_reference_dir("damaged-wal").await;
+    let path = dir.join("raft_log.wal");
+    let mut bytes = std::fs::read(&path).unwrap();
+    let before = crate::wal::replay_wal(&path).unwrap();
+    assert!(before.log.len() >= 2, "premise: several log records");
+    // Flip one payload byte of the first log record.
+    bytes[FIRST_RECORD + 7] ^= 0xff;
+    std::fs::write(&path, &bytes).unwrap();
+
+    let err = MemStore::new_persistent(dir)
+        .expect_err("damaged WAL")
+        .to_string();
+    assert!(
+        err.contains("raft_log.wal") && err.contains("damaged"),
+        "unclear error: {err}"
+    );
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        bytes,
+        "WAL must be left untouched"
+    );
+}
+
+#[tokio::test]
+async fn unopenable_wal_fails_startup_instead_of_running_without_it() {
+    let dir = fresh_dir("unopenable-wal");
+    std::fs::create_dir(dir.join("raft_log.wal")).unwrap();
+    let err = MemStore::new_persistent(dir)
+        .expect_err("unopenable WAL")
+        .to_string();
+    assert!(err.contains("Logs"), "{err}");
+}
+
+#[tokio::test]
+async fn data_dir_that_cannot_be_created_fails_startup() {
+    let dir = fresh_dir("not-a-dir");
+    let file = dir.join("file");
+    std::fs::write(&file, b"x").unwrap();
+    let err = MemStore::new_persistent(file.join("raft"))
+        .expect_err("data dir under a regular file")
+        .to_string();
+    assert!(err.contains("cannot create raft data dir"), "{err}");
 }

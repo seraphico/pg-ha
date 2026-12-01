@@ -25,10 +25,7 @@ use tokio::sync::RwLock;
 use tracing::{error, info, warn};
 
 use crate::state_machine::{KvStateMachine, Request, Response};
-use crate::wal::{
-    COMPACTION_THRESHOLD, PurgePayload, RecordType, TruncatePayload, WalWriter,
-    is_unsupported_version,
-};
+use crate::wal::{COMPACTION_THRESHOLD, PurgePayload, RecordType, TruncatePayload, WalWriter};
 
 // ─────────────────── Display impls required by openraft AppData ───────────────────
 
@@ -125,9 +122,24 @@ fn to_versioned_json<T: Serialize>(value: &T, pretty: bool) -> std::io::Result<S
     .map_err(invalid)
 }
 
-/// Load `<dir>/<file>`. A missing or unparsable file yields `None` (the
-/// caller starts fresh, as before versions existed). A file that declares a
-/// newer format version than this build understands is an error.
+/// Error for a persisted file that exists but cannot be used at startup.
+///
+/// Starting with that file treated as absent would forget a vote, the
+/// applied state or the snapshot, so startup fails and names the file.
+fn unreadable(file: &str, e: impl fmt::Display) -> StorageError<NodeId> {
+    StorageError::from_io_error(
+        ErrorSubject::Store,
+        ErrorVerb::Read,
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{file} exists but cannot be read: {e}; refusing to start without it"),
+        ),
+    )
+}
+
+/// Load `<dir>/<file>`. A missing file yields `None` (first start, or a file
+/// not written yet). A file that cannot be read or parsed, or that declares a
+/// newer format version than this build understands, is an error.
 #[allow(clippy::result_large_err)] // openraft's StorageError is the error type of every storage method
 fn load_versioned_json<T: DeserializeOwned>(
     dir: &std::path::Path,
@@ -137,18 +149,9 @@ fn load_versioned_json<T: DeserializeOwned>(
     let text = match std::fs::read_to_string(&path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => {
-            warn!("Failed to read {file}: {e} — starting fresh");
-            return Ok(None);
-        }
+        Err(e) => return Err(unreadable(file, e)),
     };
-    let value: serde_json::Value = match serde_json::from_str(&text) {
-        Ok(v) => v,
-        Err(e) => {
-            warn!("Failed to parse {file}: {e} — starting fresh");
-            return Ok(None);
-        }
-    };
+    let value: serde_json::Value = serde_json::from_str(&text).map_err(|e| unreadable(file, e))?;
     if let Some(found) = value.get(FORMAT_VERSION_KEY) {
         // A version we cannot read as a number is as unknown as a larger one.
         let unsupported = match found.as_u64() {
@@ -168,13 +171,9 @@ fn load_versioned_json<T: DeserializeOwned>(
             ));
         }
     }
-    match serde_json::from_value::<T>(value) {
-        Ok(v) => Ok(Some(v)),
-        Err(e) => {
-            warn!("Failed to parse {file}: {e} — starting fresh");
-            Ok(None)
-        }
-    }
+    serde_json::from_value::<T>(value)
+        .map(Some)
+        .map_err(|e| unreadable(file, e))
 }
 
 // ─────────────────── Persisted hard state (vote + committed) ───────────────────
@@ -257,15 +256,23 @@ impl MemStore {
 
     /// Create a store with disk persistence. Loads existing state from `data_dir` if available.
     ///
-    /// Fails with a `StorageError` only when a persisted file declares a format
-    /// version newer than this build supports. Other unreadable files are
-    /// logged and treated as absent, as before format versions existed.
+    /// Fails with a `StorageError` when the directory cannot be created, when a
+    /// persisted file exists but cannot be read or parsed, when the WAL is
+    /// damaged anywhere but a torn tail, or when a file declares a format
+    /// version newer than this build supports. Missing files are normal.
     #[allow(clippy::result_large_err)] // openraft's StorageError, as in the storage trait methods
     pub fn new_persistent(data_dir: PathBuf) -> Result<Self, StorageError<NodeId>> {
         // Ensure directory exists
-        if let Err(e) = std::fs::create_dir_all(&data_dir) {
-            warn!("Failed to create raft data dir {}: {e}", data_dir.display());
-        }
+        std::fs::create_dir_all(&data_dir).map_err(|e| {
+            StorageError::from_io_error(
+                ErrorSubject::Store,
+                ErrorVerb::Write,
+                std::io::Error::new(
+                    e.kind(),
+                    format!("cannot create raft data dir {}: {e}", data_dir.display()),
+                ),
+            )
+        })?;
 
         let mut inner = MemStoreInner::default();
 
@@ -296,16 +303,14 @@ impl MemStore {
                 inner.last_purged = replayed.last_purged;
                 Some(Arc::new(Mutex::new(writer)))
             }
-            Err(e) if is_unsupported_version(&e) => {
+            // Running without the WAL would acknowledge log entries that are
+            // only in memory, so an unopenable WAL fails startup.
+            Err(e) => {
                 return Err(StorageError::from_io_error(
                     ErrorSubject::Logs,
                     ErrorVerb::Read,
                     e,
                 ));
-            }
-            Err(e) => {
-                warn!("Failed to open raft_log.wal — log persistence disabled: {e}");
-                None
             }
         };
 
@@ -320,8 +325,8 @@ impl MemStore {
             inner.last_membership = pm.last_membership;
         }
 
-        // Load snapshot. A missing snapshot is normal (none built yet), so it
-        // must not fail startup; a corrupt one is logged and treated as none.
+        // Load snapshot. A missing snapshot is normal (none built yet); an
+        // unreadable one fails startup like the other files.
         if let Some(snap) = load_versioned_json::<StoredSnapshot>(&data_dir, "snapshot.json")? {
             info!(
                 "Loaded snapshot from disk: last_log_id={:?}",
@@ -582,10 +587,11 @@ impl MemStore {
         #[cfg(test)]
         fault("post_rename")?;
 
-        // 3) Sync directory so the rename itself is durable
-        if let Ok(dir_file) = std::fs::File::open(dir) {
-            let _ = dir_file.sync_all();
-        }
+        // 3) Sync directory so the rename itself is durable. A failure is
+        //    returned: the caller must not report the write as durable.
+        std::fs::File::open(dir)?.sync_all()?;
+        #[cfg(test)]
+        fault("post_dir_fsync")?;
 
         Ok(())
     }

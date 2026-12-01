@@ -1431,6 +1431,7 @@ colima ssh -- sudo dmesg | grep -c 'softdog: Triggered'   # 触发次数
 正常 switchover / failover 后旧主上应为 `inactive` 且没有新增触发；租约丢失而停库失败时应保持 `active` 并触发一次。测完 `colima ssh -- sudo rmmod softdog`。
 
 ### 场景 5：DCS (Raft) 数据损坏
+pg-ha 启动时发现 Raft 数据文件损坏或读不出，会拒绝启动，日志里写明文件名，例如 `state_machine.json exists but cannot be read: ...; refusing to start without it`，或 `raft_log.wal is damaged at byte offset N: ...`（崩溃留在 WAL 末尾的残缺记录会自动丢弃，不会报这个错）。先排查磁盘（`dmesg`、`df -h`），能从备份恢复该文件就恢复后重启；否则按下面步骤重建所有节点的 Raft 数据。不要只删除这一个节点的文件来让它启动：它会丢掉已投出的选票。
 
 ```bash
 # 1. 停止所有节点
