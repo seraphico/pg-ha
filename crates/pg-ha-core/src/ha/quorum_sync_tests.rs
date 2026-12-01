@@ -1306,8 +1306,8 @@ fn pre_promote_writes_the_post_promotion_value_then_confirms_with_show() {
     let mut io = FakeIo::new("", &ALL);
     io.set_pg_applies = true;
     pre(&mut io, Q, "n1", Some(&old_sync())).unwrap();
-    // idempotency probe, the write, the confirmation: in this order.
-    assert_eq!(io.calls, vec!["show", &format!("set:{PRE_VALUE}"), "show"]);
+    // the write, then the confirmation: in this order, no probe before the write.
+    assert_eq!(io.calls, vec![&format!("set:{PRE_VALUE}"), "show"]);
     assert!(io.dcs_writes.is_empty(), "/sync is the executor's job");
 }
 
@@ -1371,9 +1371,12 @@ fn pre_promote_is_also_used_while_the_mode_is_priority_but_the_sync_is_quorum() 
     }
 }
 
+/// SHOW is the value in force, not what `postgresql.auto.conf` holds: an earlier
+/// pre-promote write whose reload never landed leaves a different value in the
+/// file, and the new leader's first reload would apply it. So the value is written
+/// even when SHOW already shows the shape (whatever its spelling).
 #[test]
-fn pre_promote_is_idempotent_and_compares_the_shape_not_the_text() {
-    // Same shape, different spelling: nothing is written (m19, m21).
+fn pre_promote_writes_even_when_show_already_shows_the_shape() {
     for shown in [
         PRE_VALUE,
         "any 2 ( \"n3\" , \"n0\",\"N2\" )",
@@ -1381,11 +1384,16 @@ fn pre_promote_is_idempotent_and_compares_the_shape_not_the_text() {
         "  ANY 2 (\"n0\",\"n2\",\"n3\")  ",
     ] {
         let mut io = FakeIo::new(shown, &ALL);
+        io.set_pg_applies = true;
         pre(&mut io, Q, "n1", Some(&old_sync())).unwrap();
-        assert_eq!(io.calls, vec!["show"], "{shown:?}");
+        assert_eq!(io.pg_sets, vec![PRE_VALUE.to_string()], "{shown:?}");
+        assert_eq!(
+            io.calls,
+            vec![&format!("set:{PRE_VALUE}"), "show"],
+            "{shown:?}"
+        );
     }
 }
-
 #[test]
 fn pre_promote_rewrites_every_other_shape() {
     for shown in [
@@ -1405,11 +1413,11 @@ fn pre_promote_rewrites_every_other_shape() {
 }
 
 #[test]
-fn pre_promote_writes_even_when_the_idempotency_probe_cannot_read() {
+fn pre_promote_writes_even_when_show_cannot_read() {
     let mut io = FakeIo::new("", &ALL);
     io.show_err = true;
     io.set_pg_applies = true;
-    // The first SHOW fails, the write goes ahead, the confirmation fails too.
+    // The write goes ahead, the confirmation SHOW fails.
     assert!(pre(&mut io, Q, "n1", Some(&old_sync())).is_err());
     assert_eq!(io.pg_sets, vec![PRE_VALUE.to_string()]);
 }

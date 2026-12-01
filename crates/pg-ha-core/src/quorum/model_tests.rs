@@ -1033,7 +1033,7 @@ fn model_actually_exercises_elections_and_relaxation() {
     let total = Mutex::new(Stats::default());
     // Fixed seed: this test asserts coverage MINIMUMS, which are a property of
     // the generator, not of the system. With a random seed a run can land just
-    // below a minimum (CI on 2026-11-15 hit pre_idempotent = 5 with a minimum of > 5). The
+    // below a minimum (CI on 2026-11-15 hit pre_rewrite = 5 with a minimum of > 5). The
     // invariant-checking property tests keep their random seeds.
     let config = Config {
         cases: CASES,
@@ -1232,7 +1232,7 @@ fn stale_sync_leader_scenario_is_exercised() {
     let total = Mutex::new(Stats::default());
     // Fixed seed: this test asserts coverage MINIMUMS, which are a property of
     // the generator, not of the system. With a random seed a run can land just
-    // below a minimum (CI on 2026-11-15 hit pre_idempotent = 5 with a minimum of > 5). The
+    // below a minimum (CI on 2026-11-15 hit pre_rewrite = 5 with a minimum of > 5). The
     // invariant-checking property tests keep their random seeds.
     let config = Config {
         cases: CASES,

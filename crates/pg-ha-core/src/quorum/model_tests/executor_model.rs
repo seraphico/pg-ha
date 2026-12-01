@@ -197,8 +197,8 @@ struct XStats {
     pre_ok: usize,
     pre_err: usize,
     pre_crash: usize,
-    /// It found the value already in force (no `set_pg` call in that run).
-    pre_idempotent: usize,
+    /// It wrote a value SHOW already showed (the file may have held another one).
+    pre_rewrite: usize,
     /// SHOW did not confirm (value stayed old or the reload was lost).
     pre_unconfirmed: usize,
     /// The write succeeded and the node still did not promote.
@@ -234,7 +234,7 @@ impl XStats {
         self.pre_ok += o.pre_ok;
         self.pre_err += o.pre_err;
         self.pre_crash += o.pre_crash;
-        self.pre_idempotent += o.pre_idempotent;
+        self.pre_rewrite += o.pre_rewrite;
         self.pre_unconfirmed += o.pre_unconfirmed;
         self.wrote_not_promoted += o.wrote_not_promoted;
         self.promote_fail_after_write += o.promote_fail_after_write;
@@ -952,7 +952,7 @@ impl XWorld {
             let mode = c.mode;
             let me = name(cn);
             let crash = std::sync::Arc::new(Notify::new());
-            let sets_before = c.x.set_pg_calls;
+            let in_force_before = c.pg.effective.clone();
             let outcome = self.rt.block_on(async {
                 let mut io = ModelIo {
                     c: &mut *c,
@@ -981,8 +981,10 @@ impl XWorld {
                 }
                 Some(Ok(())) => {
                     c.x.pre_ok += 1;
-                    if c.x.set_pg_calls == sets_before {
-                        c.x.pre_idempotent += 1;
+                    // Rewrote a value that SHOW already showed: the file may have held
+                    // something else (a cut earlier write), so it is written anyway.
+                    if c.pg.effective == in_force_before {
+                        c.x.pre_rewrite += 1;
                     }
                 }
             }
@@ -1167,7 +1169,7 @@ fn model_executor_actually_exercises_the_paths() {
     let total = Mutex::new(XStats::default());
     // Fixed seed: this test asserts coverage MINIMUMS, which are a property of
     // the generator, not of the system. With a random seed a run can land just
-    // below a minimum (CI on 2026-11-15 hit pre_idempotent = 5 with a minimum of > 5). The
+    // below a minimum (CI on 2026-11-15 hit pre_rewrite = 5 with a minimum of > 5). The
     // invariant-checking property tests keep their random seeds.
     let config = Config {
         cases: XCASES,
@@ -1226,7 +1228,10 @@ fn model_executor_actually_exercises_the_paths() {
     assert!(t.pre_ok > 150, "pre_promote_sync rarely succeeded: {t:?}");
     assert!(t.pre_err > 40, "pre_promote_sync rarely failed: {t:?}");
     assert!(t.pre_crash > 15, "no crash inside pre_promote_sync: {t:?}");
-    assert!(t.pre_idempotent > 5, "no idempotent retry: {t:?}");
+    assert!(
+        t.pre_rewrite > 5,
+        "no pre-promote rewrite of a value already in force: {t:?}"
+    );
     assert!(t.pre_unconfirmed > 20, "SHOW never stayed old: {t:?}");
     assert!(
         t.wrote_not_promoted > 30,
@@ -1240,4 +1245,48 @@ fn model_executor_actually_exercises_the_paths() {
         t.window_commits > 50,
         "the new leader never committed in the promotion window: {t:?}"
     );
+}
+/// The election's pre-promote write must not trust SHOW alone. Five standbys, steady
+/// `ANY 4 (n1..n5)`, q = 1. n5 once left `postgresql.auto.conf` at `ANY 1 (n1)`
+/// (a pre-promote write whose reload never landed) while its effective value is
+/// exactly what the election wants, `ANY 4 (n0,n1,n2,n3,n4)`. Without the write the
+/// first executor cycle's reload makes the weak file effective while `/sync` still
+/// holds the old record, an acknowledged commit sits on n5 alone, and a later
+/// election grants a candidate that lacks it.
+#[test]
+fn election_rewrites_a_value_that_show_already_shows_when_the_file_differs() {
+    let el = |c: usize, reach: u8, leftover: u8| XAction::Elect {
+        c,
+        reach,
+        late: 0,
+        fail: 0,
+        blind: false,
+        leftover,
+        fault: Fault::default(),
+        after: 0,
+    };
+    let mut x = XWorld::new(5, 4, true);
+    let target: Names = ["n0", "n1", "n2", "n3", "n4"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    x.core.standby_pg[5] = PgVals {
+        file: any_text(&Names::from(["n1".to_string()]), 1),
+        effective: any_text(&target, 4),
+        land_after: None,
+    };
+    let acts = [
+        XAction::Base(Action::KillLeader),
+        // leftover bit 7: the candidate keeps the value it holds.
+        el(5, 0xFF, 128),
+        XAction::Exec(Fault::default()),
+        XAction::Base(Action::Commit(1)),
+        XAction::Base(Action::Advance(1, 4)),
+        XAction::Base(Action::KillLeader),
+        el(2, !(1 << 1), 0),
+    ];
+    for (k, a) in acts.iter().enumerate() {
+        x.step(a).unwrap_or_else(|e| panic!("step {k}: {e}"));
+    }
+    assert_eq!(x.core.pg.file, x.core.pg.effective);
 }
