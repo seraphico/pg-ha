@@ -710,6 +710,46 @@ fn a_pending_set_is_not_replayed_after_the_mode_changed() {
     assert!(io.pg_sets.iter().all(|v| !v.is_empty()), "{:?}", io.pg_sets);
     assert!(!exec.has_pending());
 }
+
+#[test]
+fn a_failed_write_back_is_not_confirmed_by_a_later_show_of_the_old_text() {
+    // 1. A quorum cycle issues X; its reload has not landed (SHOW still A).
+    // 2. The mode changes: the retry becomes a write-back of A, whose
+    //    `ALTER SYSTEM` may land before the call fails (file = A).
+    // 3. The reload of X lands, so SHOW now shows X. The pending entry must
+    //    not count that as confirmation: the file may hold A. The executor
+    //    writes the value in force (X) back until a write succeeds.
+    let a = "ANY 2 (\"n1\",\"n2\")";
+    let x = "ANY 2 (\"n1\",\"n2\",\"n3\")";
+    let s = || Some(sync("n0", "n1,n2", 0, SyncKind::Quorum));
+    let mut exec = ready_with_mark(a, 500);
+    let mut io = FakeIo::new(a, &ALL);
+    cycle(&mut exec, &mut io, &input(Q, 2, &three(), s()));
+    assert_eq!(io.pg_sets, vec![x.to_string()]);
+    io.set_pg_err = true;
+    let leave = input(SynchronousMode::Async, 0, &[], s());
+    assert!(matches!(
+        cycle(&mut exec, &mut io, &leave),
+        ExecOutcome::Failed(_)
+    ));
+    assert_eq!(io.calls.last().unwrap(), &format!("set:{a}"));
+    io.set_pg_err = false;
+    io.show = x.to_string();
+    io.calls.clear();
+    cycle(&mut exec, &mut io, &leave);
+    let writes = io.writes();
+    assert_eq!(
+        writes.first(),
+        Some(&format!("set:{x}")),
+        "the value in force is written back first: {writes:?}"
+    );
+    assert!(
+        !writes.iter().any(|c| c.starts_with("dcs:")),
+        "q is not relaxed meanwhile: {writes:?}"
+    );
+    assert!(!exec.has_pending());
+}
+
 // ───────────────────────────── unreadable values ─────────────────────────────
 
 fn assert_never_lowers_q(io: &FakeIo, from: u32) {

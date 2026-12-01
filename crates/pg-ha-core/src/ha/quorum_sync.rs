@@ -214,6 +214,11 @@ struct PendingSet {
     mode: SynchronousMode,
     /// Cycles in which SHOW showed neither.
     cycles: u32,
+    /// A write-back of the value in force failed. `ALTER SYSTEM` may have
+    /// replaced the file before the call failed, so the file can differ from
+    /// what SHOW reports even when SHOW later matches `key`. Until a write-back
+    /// succeeds, the entry is never confirmed by SHOW and never replayed.
+    rewrite: bool,
 }
 
 /// The only in-memory state of the executor.
@@ -743,7 +748,7 @@ impl QuorumExec {
 
         // 4. An unconfirmed SetPg is retried alone.
         if let Some(p) = self.pending.as_mut() {
-            if obs.key == p.key {
+            if obs.key == p.key && !p.rewrite {
                 self.pending = None;
             } else {
                 p.cycles += 1;
@@ -754,7 +759,7 @@ impl QuorumExec {
                         p.text, p.cycles, obs.raw
                     );
                 }
-                let retry = obs.key == p.pre_key && input.mode == p.mode;
+                let retry = !p.rewrite && obs.key == p.pre_key && input.mode == p.mode;
                 // Retry the same text, or (when the value changed to something
                 // else) write back what is in force, so the file cannot hold
                 // a different value than the one we observe.
@@ -774,6 +779,11 @@ impl QuorumExec {
                         ExecOutcome::Progressed
                     }
                     Err(e) => {
+                        if !retry {
+                            // The file may now hold the written-back value
+                            // while the effective one is still the old text.
+                            p.rewrite = true;
+                        }
                         warn!("Failed to set synchronous_standby_names: {e}");
                         ExecOutcome::Failed(format!("set_pg: {e}"))
                     }
@@ -893,6 +903,7 @@ impl QuorumExec {
                         pre_key: obs.key.clone(),
                         mode: input.mode,
                         cycles: 0,
+                        rewrite: false,
                     });
                     return match io.set_pg(&text).await {
                         Ok(()) => ExecOutcome::Progressed,
