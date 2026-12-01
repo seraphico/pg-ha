@@ -1155,8 +1155,11 @@ pub(crate) const PRE_PROMOTE_CONFIRM_STEP: Duration = Duration::from_millis(100)
 ///
 /// `Err` means "do not promote": the lease is gone, the value cannot be
 /// rendered, a call failed or timed out ([`IO_TIMEOUT`]), or SHOW did not show
-/// the new shape within [`PRE_PROMOTE_CONFIRM_TIMEOUT`]. When SHOW already
-/// shows the shape (a retry after a failed `pg_ctl promote`) nothing is written.
+/// the new shape within [`PRE_PROMOTE_CONFIRM_TIMEOUT`]. The value is always
+/// written, even when SHOW already shows the shape: SHOW is the value in force,
+/// while `postgresql.auto.conf` may hold something else, and the next reload
+/// would apply it. SHOW then confirms the write. A retry after a failed
+/// `pg_ctl promote` rewrites the same value.
 ///
 /// `recovery_lost` is set when this node won the lock under a quorum
 /// recovery grant. The inherited value would name voters that are gone, and a
