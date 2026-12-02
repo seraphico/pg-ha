@@ -213,6 +213,8 @@ Basic Auth 现在用常量时间比较用户名和密码。没有文档说明的
 }
 ```
 
+**把 GET 的响应体原样 `PUT` 回去时**，值为 `null` 的 `synchronous_mode` 要先删掉（或写成明确的 `"async"`、`"sync"`、`"quorum"`），否则返回 `400 invalid_config`。`PUT` 和 `PATCH` 都拒绝显式的 `synchronous_mode: null`：`null` 会被悄悄当成 async，等于不报错地关掉同步复制。其他键的 `null` 可以原样 `PUT`；`PATCH` 里 `null` 表示删除该键，其他键的用法不变，`synchronous_mode` 在 `PATCH` 里要删除时同样不能写 `null`。
+
 只改了 API 的输出：DCS 里存的文档格式不变（没有设置的键不出现），`PATCH` 的语义不变。存储的文档是 JSON 但不是合法配置时，`GET` 不再原样返回，而是 `500 stored_config_invalid`（用 `PUT /config` 修复）。
 
 ### Primary 检查

@@ -213,6 +213,8 @@ A refused command is `409 command_rejected`, an invalid request `400`, and a com
 }
 ```
 
+**To `PUT` a `GET` body back unchanged**, first remove `synchronous_mode` when it is `null` (or set it to an explicit `"async"`, `"sync"` or `"quorum"`); otherwise the request fails with `400 invalid_config`. `PUT` and `PATCH` both reject an explicit `synchronous_mode: null`, because `null` would silently be read as async and switch synchronous replication off without an error. `null` for every other key can be `PUT` back as is; in `PATCH`, `null` removes a key as before, except that `synchronous_mode` cannot be removed with `null`.
+
 Only the API rendering changed: the document stored in the DCS keeps its format (unset keys are absent), and `PATCH` semantics are unchanged. A stored document that is JSON but not a valid configuration is no longer passed through by `GET`; it answers `500 stored_config_invalid` (repair it with `PUT /config`).
 
 ### Primary check
