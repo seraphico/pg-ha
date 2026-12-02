@@ -45,7 +45,7 @@ make up PG_VERSION=19rc1
 curl -s http://localhost:8008/cluster | jq .
 
 # View this node's details (role, state, timeline, lag)
-curl -s http://localhost:8008/patroni | jq .
+curl -s http://localhost:8008/node | jq .
 
 # REST_TLS=tls: use HTTPS and trust the development CA; REST_TLS=mtls also sends a client certificate
 curl -s --cacert docker/tls/ca.crt https://localhost:8008/cluster | jq .
@@ -382,7 +382,7 @@ bootstrap:
   post_bootstrap_sql: [<string>]   # SQL statements to run after bootstrap
 ```
 
-Tags related to synchronous replication: `tags.nosync` (exclude the node from synchronous standbys), `tags.sync_priority` (synchronous priority). Every node publishes its own `tags` in its DCS member record on each heartbeat, and `GET /patroni` reports them; peers use the published values for election, candidate validation, synchronous standby selection and the cascade topology. Synchronous replication can also be switched on or off at runtime with `PATCH /config`. See the [Operations Guide](operations-guide.md#synchronous-replication). For `synchronous_mode: "quorum"` (requirements, enabling, known limitation) see [Quorum synchronous replication](operations-guide.md#quorum-synchronous-replication).
+Tags related to synchronous replication: `tags.nosync` (exclude the node from synchronous standbys), `tags.sync_priority` (synchronous priority). Every node publishes its own `tags` in its DCS member record on each heartbeat, and `GET /node` reports them; peers use the published values for election, candidate validation, synchronous standby selection and the cascade topology. Synchronous replication can also be switched on or off at runtime with `PATCH /config`. See the [Operations Guide](operations-guide.md#synchronous-replication). For `synchronous_mode: "quorum"` (requirements, enabling, known limitation) see [Quorum synchronous replication](operations-guide.md#quorum-synchronous-replication).
 
 ### Environment Variables
 

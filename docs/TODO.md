@@ -101,7 +101,7 @@ docker-compose.yml + docker/entrypoint.sh 新增 `PG_HA_RESTAPI_TLS_*` 变量，
 - 仍开放：3 节点集群丢失主库和一个投票节点后 Raft 多数派也丢了，无法写入授权。
 - 仍开放：幸存的备库重放过新 timeline 的 WAL 后在没有接收进程的情况下重启，发布的 timeline 偏低；知道新 timeline 的节点永远不回来时，集群仍没有主库，需要运维介入（见运维指南）。
 - ~~`maximum_lag_on_failover`~~ ✅ 已完成（#71）：已接入 `is_healthiest_node`——参照是当轮已通过资格/running/sync 闸门的候选集合（含自身）里最大的 `wal_position`，落后超阈值的候选（含自身）不参选，`wal_position` 未知者保守排除；阈值 `None`（默认）功能关闭、与接入前逐字节等价（与同步侧的 `maximum_lag_on_syncnode` 一致）
-- ~~`replication_lag`~~ ✅ 已完成（#69）：`/patroni`、`/primary`、`/replica` 和 `/metrics` 的 `timeline`、`wal_position`、`replication_lag` 由 HA 循环经 `ApiSnapshot` 填充（复用 `touch_member` 的 `wal_status`，不多一次查询）。lag = leader 最后发布的位置减本节点位置（字节，最小 0，近似：写入重时最多少约一个 `loop_wait`，衡量已收到而非已应用）；主库为 0，未知为 `null` / 指标省略；`/replica?lag=` 对未知 fail-open
+- ~~`replication_lag`~~ ✅ 已完成（#69）：`/node`（原 `/patroni`）、`/primary`、`/replica` 和 `/metrics` 的 `timeline`、`wal_position`、`replication_lag` 由 HA 循环经 `ApiSnapshot` 填充（复用 `touch_member` 的 `wal_status`，不多一次查询）。lag = leader 最后发布的位置减本节点位置（字节，最小 0，近似：写入重时最多少约一个 `loop_wait`，衡量已收到而非已应用）；主库为 0，未知为 `null` / 指标省略；`/replica?lag=` 对未知 fail-open
 
 **相关文件**：
 
@@ -224,7 +224,7 @@ pg-ha 明确不支持外部 DCS，保留 failsafe 只会误导，故移除。
 | ~~`crates/pg-ha-dcs/src/store.rs`（`build_snapshot` / `new_persistent`）~~ | ~~快照只在内存，重启不加载~~ → 落盘到 `snapshot.json`、重启读回（#14，#61） | #14 ✅ |
 | ~~`crates/pg-ha-core/src/ha/helpers.rs`（组装 `conn_url`）~~ | ~~`password=` 进入 Raft 日志~~ → 已移除（#15，#57） | #15 ✅ |
 | ~~`crates/pg-ha-core/src/ha/election.rs`~~ | ~~`maximum_lag_on_failover` 未参与候选过滤~~ → 已接入 `is_healthiest_node`（#71） | #2 ✅ |
-| ~~REST `/patroni` `replication_lag`~~ | ~~字段始终为 0，未计算填充~~ → 已由 HA 循环填充（#69） | #2 ✅ |
+| ~~REST `/node`（原 `/patroni`）`replication_lag`~~ | ~~字段始终为 0，未计算填充~~ → 已由 HA 循环填充（#69） | #2 ✅ |
 
 ---
 

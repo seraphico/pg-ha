@@ -101,7 +101,7 @@ Items 13 and 14 in the old numbering are closed. Item 15 (password in `conn_url`
 - Still open: a 3-node cluster that loses the primary and a voter also loses the Raft majority, so no grant can be written.
 - Still open: a surviving standby that already replayed WAL of the new timeline and then restarts without a receiver publishes a timeline that is too low; if the nodes that know the new timeline never return, the cluster still has no primary and needs an operator (see the Operations Guide).
 - ~~`maximum_lag_on_failover`~~ ✅ done (#71): wired into `is_healthiest_node`. The reference is the largest `wal_position` among candidates (including self) that already passed the eligibility, running, and sync gates; a candidate farther behind than the threshold, including self, does not campaign; an unknown `wal_position` is excluded; `None` (default) turns the check off and is byte-for-byte equivalent to before (same as `maximum_lag_on_syncnode` on the sync side)
-- ~~`replication_lag`~~ ✅ done (#69): `timeline`, `wal_position`, and `replication_lag` on `/patroni`, `/primary`, `/replica`, and `/metrics` come from the cycle's `wal_status` via `ApiSnapshot` (no extra query). Lag is the leader's last published position minus this node's, in bytes, minimum 0, approximate (it can under-count by about one `loop_wait` of WAL under heavy write, and it measures received WAL, not applied WAL); the primary reports 0; unknown is `null` and the metric line is omitted; `/replica?lag=` fails open when lag is unknown
+- ~~`replication_lag`~~ ✅ done (#69): `timeline`, `wal_position`, and `replication_lag` on `/node` (formerly `/patroni`), `/primary`, `/replica`, and `/metrics` come from the cycle's `wal_status` via `ApiSnapshot` (no extra query). Lag is the leader's last published position minus this node's, in bytes, minimum 0, approximate (it can under-count by about one `loop_wait` of WAL under heavy write, and it measures received WAL, not applied WAL); the primary reports 0; unknown is `null` and the metric line is omitted; `/replica?lag=` fails open when lag is unknown
 
 **Related files**:
 
@@ -224,7 +224,7 @@ A UI for the cluster. Not started.
 | ~~`crates/pg-ha-dcs/src/store.rs` (`build_snapshot` / `new_persistent`)~~ | ~~snapshot only in memory, not loaded on restart~~ → persisted to `snapshot.json` and reloaded (#14, #61) | #14 ✅ |
 | ~~`crates/pg-ha-core/src/ha/helpers.rs` (builds `conn_url`)~~ | ~~`password=` went into the Raft log~~ → removed (#15, #57) | #15 ✅ |
 | ~~`crates/pg-ha-core/src/ha/election.rs`~~ | ~~`maximum_lag_on_failover` did not filter candidates~~ → wired into `is_healthiest_node` (#71) | #2 ✅ |
-| ~~REST `/patroni` `replication_lag`~~ | ~~field was always 0, never computed~~ → filled by the HA cycle (#69) | #2 ✅ |
+| ~~REST `/node` (formerly `/patroni`) `replication_lag`~~ | ~~field was always 0, never computed~~ → filled by the HA cycle (#69) | #2 ✅ |
 
 ---
 

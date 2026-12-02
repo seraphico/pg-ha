@@ -45,7 +45,7 @@ make up PG_VERSION=19rc1
 curl -s http://localhost:8008/cluster | jq .
 
 # 查看本节点详情（角色、状态、timeline、lag）
-curl -s http://localhost:8008/patroni | jq .
+curl -s http://localhost:8008/node | jq .
 
 # REST_TLS=tls：改用 HTTPS 并信任开发 CA；REST_TLS=mtls 再带客户端证书
 curl -s --cacert docker/tls/ca.crt https://localhost:8008/cluster | jq .
@@ -381,7 +381,7 @@ bootstrap:
   post_bootstrap_sql: [<string>]   # bootstrap 后执行的 SQL 语句
 ```
 
-同步复制相关标签：`tags.nosync`（排除同步备库）、`tags.sync_priority`（同步优先级）。每个节点在每次心跳时把自己的 `tags` 写进 DCS 成员记录，`GET /patroni` 也会返回它们；其他节点用发布出来的值做选举、候选校验、同步备库选择和级联拓扑。运行时也可通过 `PATCH /config` 开关同步复制，详见 [运维指南](operations-guide.md#同步复制)。`synchronous_mode: "quorum"` 的要求、启用方法和已知限制见[法定人数同步复制](operations-guide.md#法定人数同步复制quorum)。
+同步复制相关标签：`tags.nosync`（排除同步备库）、`tags.sync_priority`（同步优先级）。每个节点在每次心跳时把自己的 `tags` 写进 DCS 成员记录，`GET /node` 也会返回它们；其他节点用发布出来的值做选举、候选校验、同步备库选择和级联拓扑。运行时也可通过 `PATCH /config` 开关同步复制，详见 [运维指南](operations-guide.md#同步复制)。`synchronous_mode: "quorum"` 的要求、启用方法和已知限制见[法定人数同步复制](operations-guide.md#法定人数同步复制quorum)。
 
 ### 环境变量
 

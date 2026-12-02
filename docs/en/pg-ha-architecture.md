@@ -414,7 +414,7 @@ flowchart LR
         GET_LIVENESS["GET /liveness"]
         GET_CLUSTER["GET /cluster"]
         GET_METRICS["GET /metrics"]
-        GET_PATRONI["GET /patroni"]
+        GET_NODE["GET /node"]
         GET_HISTORY["GET /history"]
         GET_WAL["GET /wal (quorum live position, read-only)"]
         GET_STANDBY["GET /standby-leader"]
