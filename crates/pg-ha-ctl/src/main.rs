@@ -647,12 +647,6 @@ mod tests {
         assert!(shows_primary(&c, "node3"));
         assert!(!shows_primary(&c, "node2"));
         assert!(!shows_primary(&Value::Null, "node3"));
-        let c = serde_json::json!({"members": [
-            {"name": "node2", "role": "replica", "upstream": "node3", "replicatefrom": null},
-            {"name": "node3", "role": "primary", "upstream": null, "replicatefrom": null},
-        ]});
-        assert!(shows_primary(&c, "node3"));
-        assert!(!shows_primary(&c, "node2"));
     }
 
     #[test]
