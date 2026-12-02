@@ -484,6 +484,7 @@ test_destroyed_voter_recovery() {
     pause_code=$(qrc_patch_config "$s" '{"pause":true}')
     log_info "POST /recovery: HTTP $post_code $(cat "$TMPD/post.out" | cut -c1-200)"
     assert_eq "200" "$post_code" "the apply with the printed digest is accepted (HTTP 200)"
+    assert_eq "$cand" "$(jq -r '.candidate' "$TMPD/post.out" 2>/dev/null)" "POST /recovery answers with the candidate"
     assert_eq "200" "$pause_code" "paused right after the grant so that it stays unused"
     assert_eq "" "$(qrc_wait_primary 1 "$p" "$L")" "the grant is not used yet (paused): no primary"
     qrc_ctl "$s" recover --lost "$L" --digest "$digest" --no-wait

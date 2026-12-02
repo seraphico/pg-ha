@@ -6,8 +6,10 @@ use serde_json::json;
 use tokio::sync::mpsc;
 
 use super::error::{ApiError, ApiJson};
+use super::fmt::lsn_opt;
 use super::router_state::RouterState;
-use pg_ha_core::commands::{CommandStatus, ManagementCommand};
+use pg_ha_core::commands::{CommandResponse, CommandStatus, ManagementCommand};
+use pg_ha_core::quorum::recovery::{Assessment, Outcome};
 
 // ─────────────────── Management Endpoints ───────────────────
 
@@ -23,54 +25,57 @@ pub(crate) struct FailoverRequest {
     candidate: Option<String>,
 }
 
-/// Helper to send a command to the HA loop and await response
-async fn send_command(state: RouterState, cmd: ManagementCommand) -> impl IntoResponse {
-    let cmd_tx = match &state.cmd_tx {
-        Some(tx) => tx.clone(),
-        None => {
-            return ApiError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "ha_loop_unavailable",
-                "Command channel not available",
-            )
-            .into_response();
-        }
+/// Send a command to the HA loop and await the reply. An accepted command
+/// is `Ok`; every other outcome is the error to answer with.
+async fn run_command(
+    state: RouterState,
+    cmd: ManagementCommand,
+) -> Result<CommandResponse, ApiError> {
+    let Some(cmd_tx) = state.cmd_tx.clone() else {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "ha_loop_unavailable",
+            "Command channel not available",
+        ));
     };
-
     let (reply_tx, mut reply_rx) = mpsc::channel(1);
     if cmd_tx.send((cmd, reply_tx)).await.is_err() {
-        return ApiError::new(
+        return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "ha_loop_unavailable",
             "Failed to send command to HA loop",
-        )
-        .into_response();
+        ));
     }
-
     match reply_rx.recv().await {
         Some(resp) => match resp.status {
-            CommandStatus::Accepted => {
-                let mut body = json!({"status": resp.status, "message": resp.message});
-                if let Some(data) = resp.data {
-                    body["assessment"] = data;
-                }
-                (StatusCode::OK, Json(body)).into_response()
-            }
+            CommandStatus::Accepted => Ok(resp),
             CommandStatus::Rejected => {
                 let (status, code) = (StatusCode::CONFLICT, "command_rejected");
-                command_error(status, code, resp.message, resp.data)
+                Err(command_error(status, code, resp.message, resp.data))
             }
             CommandStatus::Error => {
                 let (status, code) = (StatusCode::INTERNAL_SERVER_ERROR, "command_failed");
-                command_error(status, code, resp.message, resp.data)
+                Err(command_error(status, code, resp.message, resp.data))
             }
         },
-        None => ApiError::new(
+        None => Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "ha_loop_unavailable",
             "No response from HA loop",
-        )
-        .into_response(),
+        )),
+    }
+}
+
+/// Send a command; the success reply is `{"message": ...}` with status `ok`
+/// (RFC 9110: 202 when the work finishes after the reply, 200 when it is done).
+async fn send_command(
+    state: RouterState,
+    cmd: ManagementCommand,
+    ok: StatusCode,
+) -> axum::response::Response {
+    match run_command(state, cmd).await {
+        Ok(resp) => (ok, Json(json!({"message": resp.message}))).into_response(),
+        Err(err) => err.into_response(),
     }
 }
 
@@ -81,12 +86,64 @@ fn command_error(
     code: &'static str,
     message: String,
     data: Option<serde_json::Value>,
-) -> axum::response::Response {
+) -> ApiError {
     let mut err = ApiError::new(status, code, message);
     if let Some(data) = data {
-        err = err.with_details(data);
+        err = err.with_details(assessment_body(&data).unwrap_or(data));
     }
-    err.into_response()
+    err
+}
+
+/// The recovery assessment with every key present (`null` where the outcome
+/// does not have it). `None` when `data` is not an assessment.
+fn assessment_body(data: &serde_json::Value) -> Option<serde_json::Value> {
+    let a: Assessment = serde_json::from_value(data.clone()).ok()?;
+    let (candidate, lost, risk, digest, reason) = match &a.outcome {
+        Outcome::NothingToDo { reason } | Outcome::Blocked { reason } => {
+            (None, None, None, None, Some(reason))
+        }
+        Outcome::WillHeal { candidate, reason } => {
+            (Some(candidate), None, None, None, Some(reason))
+        }
+        Outcome::NeedsAcceptance {
+            candidate,
+            lost,
+            risk,
+            digest,
+        } => (Some(candidate), Some(lost), Some(risk), Some(digest), None),
+    };
+    let outcome = serde_json::to_value(&a.outcome).ok()?["outcome"].clone();
+    let voters: Vec<_> = a
+        .voters
+        .iter()
+        .map(|v| {
+            json!({
+                "name": v.name,
+                "timeline": v.timeline,
+                "lsn": lsn_opt(v.lsn),
+                "status": v.status,
+            })
+        })
+        .collect();
+    let grant = a.grant.as_ref().map(|g| {
+        json!({
+            "candidate": g.candidate,
+            "lost": g.lost,
+            "expires_in_ms": g.expires_in_ms,
+            "current": g.current,
+        })
+    });
+    Some(json!({
+        "outcome": outcome,
+        "candidate": candidate,
+        "lost": lost,
+        "risk": risk,
+        "digest": digest,
+        "reason": reason,
+        "voters": voters,
+        "quorum": a.quorum,
+        "grant": grant,
+    }))
 }
 
 /// POST /switchover
@@ -99,12 +156,12 @@ pub(crate) async fn post_switchover(
         candidate: body.candidate,
         scheduled_at: body.scheduled_at,
     };
-    send_command(state, cmd).await
+    send_command(state, cmd, StatusCode::ACCEPTED).await
 }
 
 /// DELETE /switchover — cancel scheduled switchover
 pub(crate) async fn delete_switchover(State(state): State<RouterState>) -> impl IntoResponse {
-    send_command(state, ManagementCommand::CancelSwitchover).await
+    send_command(state, ManagementCommand::CancelSwitchover, StatusCode::OK).await
 }
 
 /// POST /failover
@@ -115,17 +172,17 @@ pub(crate) async fn post_failover(
     let cmd = ManagementCommand::Failover {
         candidate: body.candidate,
     };
-    send_command(state, cmd).await
+    send_command(state, cmd, StatusCode::ACCEPTED).await
 }
 
 /// POST /restart
 pub(crate) async fn post_restart(State(state): State<RouterState>) -> impl IntoResponse {
-    send_command(state, ManagementCommand::Restart).await
+    send_command(state, ManagementCommand::Restart, StatusCode::OK).await
 }
 
 /// POST /reinitialize
 pub(crate) async fn post_reinitialize(State(state): State<RouterState>) -> impl IntoResponse {
-    send_command(state, ManagementCommand::Reinitialize).await
+    send_command(state, ManagementCommand::Reinitialize, StatusCode::ACCEPTED).await
 }
 
 /// `POST /recovery` body. Unknown fields are refused.
@@ -165,8 +222,20 @@ fn validate_recovery(body: RecoveryRequest) -> Result<(Vec<String>, String), Str
 
 /// GET /recovery — read-only quorum recovery assessment. It reads every
 /// member's `GET /wal`, so it is behind the management authentication.
-pub(crate) async fn get_recovery(State(state): State<RouterState>) -> impl IntoResponse {
-    send_command(state, ManagementCommand::RecoveryExplain).await
+pub(crate) async fn get_recovery(State(state): State<RouterState>) -> axum::response::Response {
+    let resp = match run_command(state, ManagementCommand::RecoveryExplain).await {
+        Ok(resp) => resp,
+        Err(err) => return err.into_response(),
+    };
+    match resp.data.as_ref().and_then(assessment_body) {
+        Some(body) => (StatusCode::OK, Json(body)).into_response(),
+        None => ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "the HA loop returned no recovery assessment",
+        )
+        .into_response(),
+    }
 }
 
 /// POST /recovery — authorize the recovery the explain proposed.
@@ -180,9 +249,21 @@ pub(crate) async fn post_recovery(
     };
     match validate_recovery(body) {
         Ok((lost, digest)) => {
-            send_command(state, ManagementCommand::RecoveryGrant { lost, digest })
-                .await
-                .into_response()
+            match run_command(state, ManagementCommand::RecoveryGrant { lost, digest }).await {
+                Ok(resp) => {
+                    let candidate = resp
+                        .data
+                        .as_ref()
+                        .and_then(assessment_body)
+                        .map_or(serde_json::Value::Null, |a| a["candidate"].clone());
+                    (
+                        StatusCode::OK,
+                        Json(json!({"message": resp.message, "candidate": candidate})),
+                    )
+                        .into_response()
+                }
+                Err(err) => err.into_response(),
+            }
         }
         Err(e) => bad_request(e),
     }
@@ -190,5 +271,5 @@ pub(crate) async fn post_recovery(
 
 /// DELETE /recovery — delete an unused grant.
 pub(crate) async fn delete_recovery(State(state): State<RouterState>) -> impl IntoResponse {
-    send_command(state, ManagementCommand::RecoveryCancel).await
+    send_command(state, ManagementCommand::RecoveryCancel, StatusCode::OK).await
 }

@@ -146,6 +146,16 @@ impl Ha {
             ));
         }
 
+        // The leader is the node being demoted: it cannot be its own
+        // successor. Accepting it would release the lock with nobody named
+        // to take over.
+        if candidate.as_deref() == Some(self.config.name.as_str()) {
+            return CommandResponse::rejected(format!(
+                "Candidate '{}' is the current leader; name another member as the candidate",
+                self.config.name
+            ));
+        }
+
         if let Some(ref cand) = candidate
             && let Some(resp) = self.reject_if_ineligible_candidate(cand)
         {

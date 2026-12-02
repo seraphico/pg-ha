@@ -45,8 +45,9 @@ echo ""
 echo "── Dynamic Config ──"
 curl "${CURL_OPTS[@]}" "${REST_AUTH[@]}" -X PUT $SCHEME://localhost:$PRIMARY_PORT/config -H "Content-Type: application/json" -d '{}' > /dev/null
 sleep 1
-R=$(curl "${CURL_OPTS[@]}" "${REST_AUTH[@]}" $SCHEME://localhost:$PRIMARY_PORT/config)
-check "$R" "{}" "config reset to empty"
+# Every key is always present; an empty document shows them all as null.
+R=$(curl "${CURL_OPTS[@]}" "${REST_AUTH[@]}" $SCHEME://localhost:$PRIMARY_PORT/config | python3 -c "import sys,json; print(all(v is None for v in json.load(sys.stdin).values()))")
+check "$R" "True" "config reset to empty (every key null)"
 
 curl "${CURL_OPTS[@]}" "${REST_AUTH[@]}" -X PUT $SCHEME://localhost:$PRIMARY_PORT/config -H "Content-Type: application/json" \
   -d '{"loop_wait":10,"ttl":30}' > /dev/null
@@ -59,8 +60,8 @@ curl "${CURL_OPTS[@]}" "${REST_AUTH[@]}" -X PATCH $SCHEME://localhost:$PRIMARY_P
 sleep 1
 # Remove loop_wait (not ttl): dropping ttl back to 15 with loop_wait=10 is rightly
 # rejected by the ttl >= loop_wait + retry_timeout + safety_margin check.
-HAS_TTL=$(curl "${CURL_OPTS[@]}" "${REST_AUTH[@]}" $SCHEME://localhost:$PRIMARY_PORT/config | python3 -c "import sys,json; print('loop_wait' in json.load(sys.stdin))")
-check "$HAS_TTL" "False" "PATCH null removes key"
+HAS_TTL=$(curl "${CURL_OPTS[@]}" "${REST_AUTH[@]}" $SCHEME://localhost:$PRIMARY_PORT/config | python3 -c "import sys,json; print(json.load(sys.stdin).get('loop_wait', 'missing'))")
+check "$HAS_TTL" "None" "PATCH null removes key (shown as null)"
 echo ""
 
 echo "── Switchover ──"

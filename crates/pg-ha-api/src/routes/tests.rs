@@ -1534,7 +1534,10 @@ mod recovery {
 
     #[tokio::test]
     async fn every_method_requires_auth_when_configured() {
-        let (app, seen) = app_with(true, CommandResponse::accepted("ok"));
+        let (app, seen) = app_with(
+            true,
+            CommandResponse::accepted("ok").with_data(assessment(will_heal(), None)),
+        );
         let body = grant_body();
         for (method, b) in [
             ("GET", None),
@@ -1568,11 +1571,11 @@ mod recovery {
         let (app, seen) = app_with(
             false,
             CommandResponse::accepted("will heal by itself")
-                .with_data(serde_json::json!({"outcome": "will_heal"})),
+                .with_data(assessment(will_heal(), None)),
         );
         let (status, body) = call(app, "GET", None, None).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(body["assessment"]["outcome"], "will_heal");
+        assert_eq!(body["outcome"], "will_heal");
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 1);
         assert!(matches!(seen[0], ManagementCommand::RecoveryExplain));
@@ -1682,7 +1685,11 @@ mod recovery {
     #[tokio::test]
     async fn status_values_are_pinned_lowercase() {
         for (reply, text, code) in [
-            (CommandResponse::accepted("m"), "accepted", StatusCode::OK),
+            (
+                CommandResponse::accepted("m").with_data(assessment(will_heal(), None)),
+                "will_heal",
+                StatusCode::OK,
+            ),
             (
                 CommandResponse::rejected("m"),
                 "command_rejected",
@@ -1696,8 +1703,9 @@ mod recovery {
         ] {
             let (app, seen) = app_with(false, reply);
             let (status, body) = call(app, "GET", None, None).await;
-            // Accepted keeps its `status` field, errors carry the error object.
-            assert_eq!(body.get("status").or(body.get("code")).unwrap(), text);
+            // Accepted is the assessment, errors carry the error object.
+            assert!(body.get("status").is_none(), "{body}");
+            assert_eq!(body.get("outcome").or(body.get("code")).unwrap(), text);
             assert_eq!(status, code, "{text}");
             assert_eq!(
                 seen.lock().unwrap().len(),
@@ -1705,6 +1713,221 @@ mod recovery {
                 "the command reached the loop"
             );
         }
+    }
+
+    use pg_ha_core::quorum::recovery::{Assessment, GrantView, Outcome, Risk, VoterReport};
+
+    const ASSESSMENT_KEYS: [&str; 9] = [
+        "outcome",
+        "candidate",
+        "lost",
+        "risk",
+        "digest",
+        "reason",
+        "voters",
+        "quorum",
+        "grant",
+    ];
+
+    fn will_heal() -> Outcome {
+        Outcome::WillHeal {
+            candidate: "node2".into(),
+            reason: "node2 can win the vote".into(),
+        }
+    }
+
+    fn needs_acceptance() -> Outcome {
+        Outcome::NeedsAcceptance {
+            candidate: "node2".into(),
+            lost: vec!["node1".into()],
+            risk: Risk {
+                possible: true,
+                pre_timeline_safe: true,
+                timeline_loss: false,
+                named_online: false,
+            },
+            digest: DIGEST.into(),
+        }
+    }
+
+    /// An assessment as the HA loop sends it (`CommandResponse::data`).
+    fn assessment(outcome: Outcome, grant: Option<GrantView>) -> serde_json::Value {
+        serde_json::to_value(Assessment {
+            outcome,
+            voters: vec![
+                VoterReport {
+                    name: "node1".into(),
+                    timeline: None,
+                    lsn: None,
+                    status: "unreachable".into(),
+                },
+                VoterReport {
+                    name: "node2".into(),
+                    timeline: Some(3),
+                    lsn: Some(0x3000060),
+                    status: "candidate".into(),
+                },
+            ],
+            quorum: Some(2),
+            grant,
+        })
+        .unwrap()
+    }
+
+    fn sorted_keys(v: &serde_json::Value) -> Vec<String> {
+        let mut k: Vec<String> = v
+            .as_object()
+            .unwrap_or_else(|| panic!("not an object: {v}"))
+            .keys()
+            .cloned()
+            .collect();
+        k.sort();
+        k
+    }
+
+    fn assert_assessment_shape(body: &serde_json::Value) {
+        let mut expected: Vec<String> = ASSESSMENT_KEYS.iter().map(|k| k.to_string()).collect();
+        expected.sort();
+        assert_eq!(sorted_keys(body), expected, "{body}");
+        assert!(body["outcome"].is_string(), "{body}");
+        assert!(body["voters"].is_array(), "{body}");
+        for v in body["voters"].as_array().unwrap() {
+            assert_eq!(sorted_keys(v), ["lsn", "name", "status", "timeline"], "{v}");
+            assert!(v["lsn"].is_null() || v["lsn"].is_string(), "{v}");
+            assert!(v["timeline"].is_null() || v["timeline"].is_u64(), "{v}");
+        }
+        assert!(
+            body["quorum"].is_null() || body["quorum"].is_u64(),
+            "{body}"
+        );
+    }
+
+    /// `GET /recovery` is the assessment itself; every key is present for
+    /// every outcome, `null` where the outcome does not have it.
+    #[tokio::test]
+    async fn get_has_every_key_for_every_outcome() {
+        let grant = GrantView {
+            candidate: "node2".into(),
+            lost: vec!["node1".into()],
+            expires_in_ms: Some(12_345),
+            current: true,
+        };
+        let cases = [
+            (
+                Outcome::NothingToDo {
+                    reason: "a leader holds the lock".into(),
+                },
+                "nothing_to_do",
+            ),
+            (
+                Outcome::Blocked {
+                    reason: "no /sync".into(),
+                },
+                "blocked",
+            ),
+            (will_heal(), "will_heal"),
+            (needs_acceptance(), "needs_acceptance"),
+        ];
+        for (outcome, name) in cases {
+            for g in [None, Some(grant.clone())] {
+                let (app, _) = app_with(
+                    false,
+                    CommandResponse::accepted("m")
+                        .with_data(assessment(outcome.clone(), g.clone())),
+                );
+                let (status, body) = call(app, "GET", None, None).await;
+                assert_eq!(status, StatusCode::OK, "{name}");
+                assert_assessment_shape(&body);
+                assert_eq!(body["outcome"], name);
+                assert_eq!(body["voters"][0]["lsn"], serde_json::Value::Null);
+                assert_eq!(body["voters"][1]["lsn"], "0/3000060");
+                assert_eq!(body["quorum"], 2);
+                match name {
+                    "nothing_to_do" | "blocked" => {
+                        for k in ["candidate", "lost", "risk", "digest"] {
+                            assert!(body[k].is_null(), "{name} {k}: {body}");
+                        }
+                        assert!(body["reason"].is_string(), "{body}");
+                    }
+                    "will_heal" => {
+                        assert_eq!(body["candidate"], "node2");
+                        for k in ["lost", "risk", "digest"] {
+                            assert!(body[k].is_null(), "{name} {k}: {body}");
+                        }
+                        assert!(body["reason"].is_string(), "{body}");
+                    }
+                    _ => {
+                        assert_eq!(body["candidate"], "node2");
+                        assert_eq!(body["lost"], serde_json::json!(["node1"]));
+                        assert_eq!(body["digest"], DIGEST);
+                        assert!(body["reason"].is_null(), "{body}");
+                        assert_eq!(
+                            sorted_keys(&body["risk"]),
+                            [
+                                "named_online",
+                                "possible",
+                                "pre_timeline_safe",
+                                "timeline_loss"
+                            ]
+                        );
+                        assert!(body["risk"]["possible"].is_boolean());
+                    }
+                }
+                if g.is_some() {
+                    assert_eq!(
+                        sorted_keys(&body["grant"]),
+                        ["candidate", "current", "expires_in_ms", "lost"]
+                    );
+                    assert_eq!(body["grant"]["expires_in_ms"], 12_345);
+                    assert_eq!(body["grant"]["current"], true);
+                } else {
+                    assert!(body["grant"].is_null(), "{body}");
+                }
+            }
+        }
+    }
+
+    /// `POST /recovery` 200 is `{"message", "candidate"}`; `DELETE` 200 is
+    /// `{"message"}`.
+    #[tokio::test]
+    async fn post_and_delete_success_bodies_are_fixed() {
+        let (app, _) = app_with(
+            false,
+            CommandResponse::accepted("quorum recovery authorized")
+                .with_data(assessment(needs_acceptance(), None)),
+        );
+        let (status, body) = call(app, "POST", Some(&grant_body()), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body,
+            serde_json::json!({"message": "quorum recovery authorized", "candidate": "node2"})
+        );
+        let (app, _) = app_with(
+            false,
+            CommandResponse::accepted("quorum recovery grant deleted"),
+        );
+        let (status, body) = call(app, "DELETE", None, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body,
+            serde_json::json!({"message": "quorum recovery grant deleted"})
+        );
+    }
+
+    /// A refused `POST /recovery` carries the fixed-shape assessment in
+    /// `details`.
+    #[tokio::test]
+    async fn refused_post_has_the_assessment_in_details() {
+        let (app, _) = app_with(
+            false,
+            CommandResponse::rejected("digest differs")
+                .with_data(assessment(needs_acceptance(), None)),
+        );
+        let (status, body) = call(app, "POST", Some(&grant_body()), None).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_error_object(&body, "command_rejected");
+        assert_assessment_shape(&body["details"]);
+        assert_eq!(body["details"]["voters"][1]["lsn"], "0/3000060");
     }
 }
 
@@ -2364,7 +2587,7 @@ mod error_object {
         assert_eq!(body["message"], "Stop failed");
     }
     #[tokio::test]
-    async fn accepted_command_keeps_its_shape() {
+    async fn accepted_command_is_a_message_object() {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<(
             pg_ha_core::commands::ManagementCommand,
             tokio::sync::mpsc::Sender<CommandResponse>,
@@ -2384,10 +2607,7 @@ mod error_object {
         );
         let (status, _, body) = send(app, "POST", "/restart", None, "", None).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(
-            body,
-            serde_json::json!({"status": "accepted", "message": "done"})
-        );
+        assert_eq!(body, serde_json::json!({"message": "done"}));
     }
     #[tokio::test]
     async fn health_503_is_not_an_error_object() {
@@ -2403,6 +2623,46 @@ mod error_object {
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert!(body.get("code").is_none(), "{body}");
         assert!(body.get("role").is_some(), "{body}");
+    }
+
+    /// RFC 9110: 202 when the work finishes after the reply, 200 when it is
+    /// done. Every success body is exactly `{"message": ...}`.
+    #[tokio::test]
+    async fn command_status_codes_follow_rfc_9110() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<(
+            pg_ha_core::commands::ManagementCommand,
+            tokio::sync::mpsc::Sender<CommandResponse>,
+        )>(1);
+        tokio::spawn(async move {
+            while let Some((_, reply)) = rx.recv().await {
+                let _ = reply.send(CommandResponse::accepted("done")).await;
+            }
+        });
+        let app = build_router_with_commands(
+            test_state(),
+            Some(tx),
+            AuthConfig {
+                username: None,
+                password: None,
+            },
+        );
+        for (method, uri, body, expected) in [
+            ("POST", "/switchover", "{}", StatusCode::ACCEPTED),
+            ("POST", "/failover", "{}", StatusCode::ACCEPTED),
+            ("POST", "/reinitialize", "", StatusCode::ACCEPTED),
+            ("POST", "/restart", "", StatusCode::OK),
+            ("DELETE", "/switchover", "", StatusCode::OK),
+            ("DELETE", "/recovery", "", StatusCode::OK),
+        ] {
+            let ct = if body.is_empty() { None } else { JSON };
+            let (status, _, json) = send(app.clone(), method, uri, ct, body, None).await;
+            assert_eq!(status, expected, "{method} {uri}");
+            assert_eq!(
+                json,
+                serde_json::json!({"message": "done"}),
+                "{method} {uri}"
+            );
+        }
     }
 }
 
@@ -3030,4 +3290,167 @@ async fn history_entries_have_the_fixed_keys_and_formats() {
     assert!(entries[1]["lsn"].is_null());
     assert!(entries[1]["old_leader"].is_null());
     assert!(entries[1]["new_leader"].is_null());
+}
+
+// ───────────────────── /config fixed shape ─────────────────────
+
+const CONFIG_KEYS: [&str; 12] = [
+    "failsafe_mode",
+    "loop_wait",
+    "maximum_lag_on_failover",
+    "maximum_lag_on_syncnode",
+    "pause",
+    "postgresql",
+    "retry_timeout",
+    "standby_cluster",
+    "synchronous_mode",
+    "synchronous_mode_strict",
+    "synchronous_node_count",
+    "ttl",
+];
+
+fn assert_config_shape(json: &serde_json::Value) {
+    let mut keys: Vec<&str> = json
+        .as_object()
+        .unwrap_or_else(|| panic!("not an object: {json}"))
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort();
+    assert_eq!(keys, CONFIG_KEYS, "{json}");
+    for k in [
+        "loop_wait",
+        "ttl",
+        "retry_timeout",
+        "maximum_lag_on_failover",
+        "maximum_lag_on_syncnode",
+        "synchronous_node_count",
+    ] {
+        assert!(json[k].is_null() || json[k].is_u64(), "{k}: {json}");
+    }
+    for k in ["synchronous_mode_strict", "failsafe_mode", "pause"] {
+        assert!(json[k].is_null() || json[k].is_boolean(), "{k}: {json}");
+    }
+    assert!(
+        json["synchronous_mode"].is_null() || json["synchronous_mode"].is_string(),
+        "{json}"
+    );
+    let pg = &json["postgresql"];
+    if !pg.is_null() {
+        let keys: Vec<&String> = pg.as_object().unwrap().keys().collect();
+        assert_eq!(keys, ["parameters"], "{json}");
+        assert!(pg["parameters"].is_object(), "{json}");
+    }
+    let sc = &json["standby_cluster"];
+    if !sc.is_null() {
+        let mut keys: Vec<&str> = sc.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            [
+                "create_replica_methods",
+                "host",
+                "port",
+                "primary_slot_name",
+                "restore_command"
+            ],
+            "{json}"
+        );
+        assert!(sc["host"].is_string() && sc["port"].is_u64(), "{json}");
+        assert!(sc["create_replica_methods"].is_array(), "{json}");
+    }
+}
+
+/// `GET /config` has every known key; unset keys are `null`.
+#[tokio::test]
+async fn test_config_get_has_every_key() {
+    for stored in [
+        "{}",
+        r#"{"ttl":15}"#,
+        r#"{"loop_wait":5,"ttl":15,"retry_timeout":5,"maximum_lag_on_failover":1048576,
+            "maximum_lag_on_syncnode":1024,"synchronous_mode":"quorum","synchronous_mode_strict":true,
+            "synchronous_node_count":2,"failsafe_mode":false,"pause":true,
+            "postgresql":{"parameters":{"work_mem":"8MB"}},
+            "standby_cluster":{"host":"remote","port":5433,"create_replica_methods":["basebackup"]}}"#,
+    ] {
+        let (state, _) = config_state(stored);
+        let (status, json) = json_of(&state, "/config").await;
+        assert_eq!(status, StatusCode::OK, "{stored}");
+        assert_config_shape(&json);
+    }
+    let (state, _) = config_state("{}");
+    let (_, json) = json_of(&state, "/config").await;
+    for k in CONFIG_KEYS {
+        assert!(json[k].is_null(), "{k}: {json}");
+    }
+    let (state, _) = config_state(r#"{"postgresql":{},"standby_cluster":{"host":"remote"}}"#);
+    let (_, json) = json_of(&state, "/config").await;
+    assert_config_shape(&json);
+    assert_eq!(json["postgresql"]["parameters"], serde_json::json!({}));
+    assert_eq!(json["standby_cluster"]["port"], 5432);
+    assert!(json["standby_cluster"]["primary_slot_name"].is_null());
+    assert!(json["standby_cluster"]["restore_command"].is_null());
+    assert_eq!(
+        json["standby_cluster"]["create_replica_methods"],
+        serde_json::json!([])
+    );
+    // No /config key in the DCS at all.
+    let (state, dcs) = config_state("{}");
+    *dcs.config.lock().unwrap() = None;
+    let (status, json) = json_of(&state, "/config").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_config_shape(&json);
+}
+
+/// PUT and PATCH answer with the `GET /config` shape; the stored document
+/// keeps its own format (unset keys are absent, not `null`).
+#[tokio::test]
+async fn test_config_put_and_patch_return_the_get_shape() {
+    let (state, dcs) = config_state(r#"{"loop_wait":5,"ttl":15,"pause":false}"#);
+    let (status, body) = send_config(
+        state.clone(),
+        "PATCH",
+        r#"{"pause":null,"synchronous_mode":"sync"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_config_shape(&json);
+    assert!(json["pause"].is_null(), "null removes the key: {json}");
+    assert_eq!(json["synchronous_mode"], "sync");
+    assert_eq!(json["ttl"], 15);
+    assert_eq!(
+        stored_config(&dcs),
+        serde_json::json!({"loop_wait":5,"ttl":15,"synchronous_mode":"sync"})
+    );
+    let (_, get) = json_of(&state, "/config").await;
+    assert_eq!(get, json, "PATCH answers what GET shows");
+
+    let (status, body) = send_config(
+        state.clone(),
+        "PUT",
+        r#"{"ttl":15,"loop_wait":5,"postgresql":{"parameters":{"work_mem":"8MB"}}}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_config_shape(&json);
+    assert_eq!(json["postgresql"]["parameters"]["work_mem"], "8MB");
+    assert!(json["synchronous_mode"].is_null());
+    assert_eq!(
+        stored_config(&dcs),
+        serde_json::json!({"ttl":15,"loop_wait":5,"postgresql":{"parameters":{"work_mem":"8MB"}}})
+    );
+    let (_, get) = json_of(&state, "/config").await;
+    assert_eq!(get, json, "PUT answers what GET shows");
+}
+
+/// A stored document that is JSON but not a valid configuration is no longer
+/// passed through: 500 `stored_config_invalid`.
+#[tokio::test]
+async fn test_config_get_of_invalid_stored_document_is_an_error() {
+    let (state, _) = config_state(r#"{"synchronous_mode":true}"#);
+    let (status, json) = json_of(&state, "/config").await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{json}");
+    assert_eq!(json["code"], "stored_config_invalid");
 }

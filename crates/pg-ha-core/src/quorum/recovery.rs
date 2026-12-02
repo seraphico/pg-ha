@@ -145,7 +145,7 @@ pub struct VoterReport {
 pub struct GrantView {
     pub candidate: String,
     pub lost: Vec<String>,
-    pub expires_in_s: Option<u64>,
+    pub expires_in_ms: Option<u64>,
     /// The live `/sync` and `/timeline` still equal the grant's snapshot
     /// (false: the grant is ignored and only waits for its TTL).
     pub current: bool,

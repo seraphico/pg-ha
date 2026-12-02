@@ -907,6 +907,49 @@ async fn test_switchover_rejects_marked_candidate() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// leader = candidate = the current primary used to be accepted: the leader
+/// lock was released and nobody was named to take over.
+#[tokio::test]
+async fn test_switchover_rejects_the_leader_as_its_own_candidate() {
+    let dcs = Arc::new(MockDcs::with_leader("node1"));
+    let (mut ha, dir, tx) = identity_test_ha_with_cmd(
+        "node1",
+        "switchover-self-candidate",
+        dcs.clone(),
+        Some(false),
+        false,
+        None,
+    );
+    ha.is_leader = true;
+    ha.cluster = Cluster {
+        timeline: rec(1),
+        members: vec![running_member("node1", 100), running_member("node2", 100)],
+        ..leader_cluster("node1", "node2")
+    };
+    dcs.mirror_cluster(&ha.cluster);
+    for leader in [Some("node1".to_string()), None] {
+        let resp = send_cmd(
+            &mut ha,
+            &tx,
+            ManagementCommand::Switchover {
+                leader,
+                candidate: Some("node1".into()),
+                scheduled_at: None,
+            },
+        )
+        .await;
+        assert_eq!(resp.status, CommandStatus::Rejected, "{}", resp.message);
+        assert!(
+            resp.message.contains("is the current leader"),
+            "{}",
+            resp.message
+        );
+        assert!(dcs.last_failover_value.lock().unwrap().is_none());
+        assert!(ha.is_leader());
+        assert!(!dir.join("standby.signal").exists());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
 #[tokio::test]
 async fn test_failover_rejects_marked_candidate() {
     let dcs = Arc::new(MockDcs::new());

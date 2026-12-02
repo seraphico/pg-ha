@@ -19,30 +19,48 @@ pub(crate) async fn get_config(State(state): State<RouterState>) -> impl IntoRes
     };
 
     match dcs.get_config_value().await {
-        Ok(Some(value)) => {
-            match serde_json::from_str::<GlobalConfig>(&value) {
-                Ok(config) => {
-                    let json_val = serde_json::to_value(&config).unwrap_or(json!({}));
-                    (StatusCode::OK, Json(json_val)).into_response()
-                }
-                Err(_) => {
-                    // Return raw value if it doesn't parse as GlobalConfig
-                    match serde_json::from_str::<serde_json::Value>(&value) {
-                        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
-                        Err(e) => ApiError::new(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            "stored_config_invalid",
-                            format!("Invalid config in DCS: {e}"),
-                        )
-                        .into_response(),
-                    }
-                }
-            }
-        }
-        Ok(None) => (StatusCode::OK, Json(json!({}))).into_response(),
+        Ok(Some(value)) => match serde_json::from_str::<GlobalConfig>(&value) {
+            Ok(config) => (StatusCode::OK, Json(config_body(&config))).into_response(),
+            Err(e) => ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "stored_config_invalid",
+                format!("stored /config is invalid ({e}); fix it with PUT /config"),
+            )
+            .into_response(),
+        },
+        Ok(None) => (StatusCode::OK, Json(config_body(&GlobalConfig::default()))).into_response(),
         Err(e) => ApiError::dcs_unavailable(format!("Failed to read config from DCS: {e}"))
             .into_response(),
     }
+}
+
+/// The `/config` body: every known key is present, `null` when not set (the
+/// same meaning as `null` in a PATCH, which removes the key). The keys are
+/// the YAML configuration keys, so `ttl`, `loop_wait` and `retry_timeout`
+/// stay in seconds. `postgresql.parameters` is user data and stays a map.
+/// This is only the API rendering; the document stored in the DCS keeps its
+/// own format.
+fn config_body(c: &GlobalConfig) -> serde_json::Value {
+    json!({
+        "loop_wait": c.loop_wait,
+        "ttl": c.ttl,
+        "retry_timeout": c.retry_timeout,
+        "maximum_lag_on_failover": c.maximum_lag_on_failover,
+        "maximum_lag_on_syncnode": c.maximum_lag_on_syncnode,
+        "synchronous_mode": c.synchronous_mode,
+        "synchronous_mode_strict": c.synchronous_mode_strict,
+        "synchronous_node_count": c.synchronous_node_count,
+        "failsafe_mode": c.failsafe_mode,
+        "pause": c.pause,
+        "postgresql": c.postgresql.as_ref().map(|p| json!({"parameters": p.parameters})),
+        "standby_cluster": c.standby_cluster.as_ref().map(|s| json!({
+            "host": s.host,
+            "port": s.port,
+            "primary_slot_name": s.primary_slot_name,
+            "restore_command": s.restore_command,
+            "create_replica_methods": s.create_replica_methods,
+        })),
+    })
 }
 
 /// PUT /config — Full replacement of dynamic configuration
@@ -88,11 +106,7 @@ pub(crate) async fn put_config(
     // Serialize and write to DCS
     let value = serde_json::to_string(&config).unwrap_or_default();
     match dcs.set_config_value(&value).await {
-        Ok(true) => (
-            StatusCode::OK,
-            Json(serde_json::to_value(&config).unwrap_or(json!({}))),
-        )
-            .into_response(),
+        Ok(true) => (StatusCode::OK, Json(config_body(&config))).into_response(),
         Ok(false) => ApiError::new(
             StatusCode::CONFLICT,
             "write_conflict",
@@ -158,11 +172,7 @@ pub(crate) async fn patch_config_endpoint(
     // Write back to DCS
     let value = serde_json::to_string(&patched).unwrap_or_default();
     match dcs.set_config_value(&value).await {
-        Ok(true) => (
-            StatusCode::OK,
-            Json(serde_json::to_value(&patched).unwrap_or(json!({}))),
-        )
-            .into_response(),
+        Ok(true) => (StatusCode::OK, Json(config_body(&patched))).into_response(),
         Ok(false) => ApiError::new(
             StatusCode::CONFLICT,
             "write_conflict",
