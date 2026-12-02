@@ -973,11 +973,41 @@ mod wal_endpoint {
             }
         }
         async fn timeline_history(&self, timeline: u64) -> Option<Vec<(u64, u64)>> {
-            (timeline == 2).then(|| vec![(1, 117_670_848)])
+            (timeline == 2).then(|| vec![(1, 0x700_0040)])
         }
     }
     fn state_with(script: Script) -> AppState {
         test_state().with_wal_probe(Arc::new(FakeProbe(script)))
+    }
+    /// The `GET /wal` / `POST /vote` body: exact keys and JSON types.
+    pub(super) fn assert_wal_shape(body: &serde_json::Value) {
+        let obj = body.as_object().unwrap();
+        let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "fenced",
+                "name",
+                "pg_ha_version",
+                "pg_in_recovery",
+                "scope",
+                "timeline",
+                "timeline_history",
+                "wal_position"
+            ]
+        );
+        assert!(body["name"].is_string() && body["scope"].is_string());
+        assert!(body["timeline"].is_u64());
+        let lsn = |v: &serde_json::Value| pg_ha_core::parse_lsn(v.as_str().unwrap()).is_some();
+        assert!(lsn(&body["wal_position"]), "{body}");
+        assert!(body["pg_in_recovery"].is_boolean() && body["fenced"].is_boolean());
+        assert!(body["pg_ha_version"].is_string());
+        for e in body["timeline_history"].as_array().unwrap() {
+            assert_eq!(e.as_object().unwrap().len(), 2);
+            assert!(e["timeline"].is_u64());
+            assert!(lsn(&e["switchpoint"]), "{e}");
+        }
     }
     async fn get_wal(app: axum::Router) -> (StatusCode, serde_json::Value) {
         let resp = app
@@ -1004,20 +1034,30 @@ mod wal_endpoint {
         assert_eq!(body["scope"], "test-cluster");
         assert_eq!(body["timeline"], 7);
         assert_eq!(body["pg_ha_version"], pg_ha_core::VERSION);
-        assert_eq!(body["wal_position"], 4242);
+        assert_eq!(body["wal_position"], "0/1092");
         assert_eq!(body["pg_in_recovery"], true);
+        assert_eq!(body["fenced"], false);
     }
-    /// The node's own history file for its timeline is published,
-    /// absent when there is none.
+    /// Every key is always present with a fixed type, with and without a
+    /// history file; `/vote` has the same key set.
+    #[tokio::test]
+    async fn body_has_the_fixed_key_set() {
+        for tl in [7u64, 2] {
+            let (_, body) = get_wal(build_router(state_with(Script::Ok(Some(tl))))).await;
+            assert_wal_shape(&body);
+        }
+    }
+    /// The node's own history file for its timeline is published; `[]`
+    /// (never absent or null) when there is none.
     #[tokio::test]
     async fn timeline_history_is_published() {
         let (_, body) = get_wal(build_router(state_with(Script::Ok(Some(2))))).await;
         assert_eq!(
             body["timeline_history"],
-            serde_json::json!([{"timeline": 1, "switchpoint": 117_670_848u64}])
+            serde_json::json!([{"timeline": 1, "switchpoint": "0/7000040"}])
         );
         let (_, body) = get_wal(build_router(state_with(Script::Ok(Some(7))))).await;
-        assert!(body.get("timeline_history").is_none(), "{body}");
+        assert_eq!(body["timeline_history"], serde_json::json!([]));
     }
     #[tokio::test]
     async fn probe_error_is_503() {
@@ -1277,6 +1317,7 @@ async fn cluster_sync_for_priority_hides_the_legacy_quorum_field() {
 
 // ───────────────────────── POST /vote ─────────────────────────
 mod vote_endpoint {
+    use super::wal_endpoint::assert_wal_shape;
     use super::*;
     use async_trait::async_trait;
     use pg_ha_core::error::{Error, Result as CoreResult};
@@ -1396,8 +1437,10 @@ mod vote_endpoint {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["name"], "node1");
         assert_eq!(body["timeline"], 3);
-        assert_eq!(body["wal_position"], 777);
+        assert_eq!(body["wal_position"], "0/309");
         assert_eq!(body["fenced"], true);
+        assert_wal_shape(&body);
+        assert_eq!(body["timeline_history"], serde_json::json!([]));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         // A GET (the plain read) never fences.
         let resp = app
@@ -1408,6 +1451,34 @@ mod vote_endpoint {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
+    /// The vote answer carries the same history as `GET /wal`.
+    #[tokio::test]
+    async fn answer_carries_the_timeline_history() {
+        struct History;
+        #[async_trait]
+        impl pg_ha_core::LiveWalProbe for History {
+            async fn probe(&self) -> CoreResult<WalStatus> {
+                Err(Error::Postgres("unused".into()))
+            }
+            async fn timeline_history(&self, _timeline: u64) -> Option<Vec<(u64, u64)>> {
+                Some(vec![(1, 0x1_0000_0028), (2, 0xFF)])
+            }
+        }
+        let (f, _) = fencer(Script::Ok);
+        let state = test_state()
+            .with_vote_fencer(f)
+            .with_wal_probe(Arc::new(History));
+        let (status, body) = post_vote(build_router(state)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_wal_shape(&body);
+        assert_eq!(
+            body["timeline_history"],
+            serde_json::json!([
+                {"timeline": 1, "switchpoint": "1/28"},
+                {"timeline": 2, "switchpoint": "0/FF"}
+            ])
+        );
+    }
     #[tokio::test]
     async fn unconfirmed_fence_is_503_and_gives_no_position() {
         let (f, _) = fencer(Script::Fail);

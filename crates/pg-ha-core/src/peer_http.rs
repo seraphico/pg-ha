@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use serde::Deserialize;
 
 use crate::config::RestApiTlsConfig;
+use crate::postgresql::parse_lsn;
 use crate::quorum::WalPosition;
 use crate::quorum::round::{
     PEER_REQUEST_TIMEOUT, PeerMeta, PeerProbeError, PeerTarget, PeerWalProbe,
@@ -69,25 +70,29 @@ pub fn align_api_scheme(url: &str, https: bool) -> String {
     format!("{scheme}://{rest}")
 }
 
-/// Body of a peer's `POST /vote` answer (same fields as `GET /wal`).
+/// Body of a peer's `GET /wal` or `POST /vote` answer (one shape for both).
+/// LSNs are PostgreSQL strings (`"0/3000060"`); a JSON number there (a peer
+/// on an older version) fails deserialization, so the answer is a bad body.
 #[derive(Debug, Deserialize)]
 struct WalBody {
     name: String,
     timeline: Option<u64>,
-    wal_position: Option<u64>,
+    wal_position: Option<String>,
     pg_in_recovery: bool,
-    /// The peer's pg-ha version (`GET /wal`; absent before 0.1.26).
-    #[serde(default)]
-    pg_ha_version: Option<String>,
-    /// The peer's own history file for its timeline (`GET /wal`).
-    #[serde(default)]
-    timeline_history: Option<Vec<HistoryEntryBody>>,
+    /// The peer's pg-ha version.
+    pg_ha_version: String,
+    /// The peer's own history file for its timeline; `[]` when it has none.
+    timeline_history: Vec<HistoryEntryBody>,
 }
 
 #[derive(Debug, Deserialize)]
 struct HistoryEntryBody {
     timeline: u64,
-    switchpoint: u64,
+    switchpoint: String,
+}
+
+fn bad_lsn(what: &str, text: &str) -> PeerProbeError {
+    PeerProbeError::BadBody(format!("{what} is not an LSN: {text:?}"))
 }
 
 /// Asks a peer for its vote at `POST /vote`: the peer stops streaming
@@ -169,9 +174,22 @@ async fn wal_answer_with_meta(
     let timeline = body
         .timeline
         .ok_or_else(|| PeerProbeError::BadBody("timeline missing".into()))?;
-    let lsn = body
+    let lsn_text = body
         .wal_position
         .ok_or_else(|| PeerProbeError::BadBody("wal_position missing".into()))?;
+    let lsn = parse_lsn(&lsn_text).ok_or_else(|| bad_lsn("wal_position", &lsn_text))?;
+    let history = body
+        .timeline_history
+        .into_iter()
+        .map(|l| {
+            parse_lsn(&l.switchpoint)
+                .map(|switchpoint| crate::quorum::AncestorEnd {
+                    timeline: l.timeline,
+                    switchpoint,
+                })
+                .ok_or_else(|| bad_lsn("switchpoint", &l.switchpoint))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     if !body.name.eq_ignore_ascii_case(&target.name) {
         return Err(PeerProbeError::Mismatch);
     }
@@ -183,16 +201,8 @@ async fn wal_answer_with_meta(
             lsn,
         },
         PeerMeta {
-            version: body.pg_ha_version,
-            timeline_history: body.timeline_history.map(|lines| {
-                lines
-                    .into_iter()
-                    .map(|l| crate::quorum::AncestorEnd {
-                        timeline: l.timeline,
-                        switchpoint: l.switchpoint,
-                    })
-                    .collect()
-            }),
+            version: Some(body.pg_ha_version),
+            timeline_history: Some(history),
         },
     ))
 }
@@ -281,7 +291,7 @@ mod tests {
 
     #[tokio::test]
     async fn probe_parses_ok_answer() {
-        let body = r#"{"name":"Node2","scope":"c","timeline":3,"wal_position":4096,"pg_in_recovery":true}"#;
+        let body = r#"{"name":"Node2","scope":"c","timeline":3,"wal_position":"0/1000","pg_in_recovery":true,"pg_ha_version":"9.9.9","fenced":true,"timeline_history":[]}"#;
         let got = read_from(http("200 OK", body), "node2").await.unwrap();
         assert_eq!(got.timeline, 3);
         assert_eq!(got.lsn, 4096);
@@ -298,7 +308,7 @@ mod tests {
             let (mut sock, _) = listener.accept().await.unwrap();
             let mut buf = [0u8; 1024];
             let n = sock.read(&mut buf).await.unwrap();
-            let body = r#"{"name":"node3","timeline":4,"wal_position":7,"pg_in_recovery":false}"#;
+            let body = r#"{"name":"node3","timeline":4,"wal_position":"0/7","pg_in_recovery":false,"pg_ha_version":"9.9.9","timeline_history":[]}"#;
             let _ = sock.write_all(http("200 OK", body).as_bytes()).await;
             let _ = sock.shutdown().await;
             String::from_utf8_lossy(&buf[..n]).to_string()
@@ -316,30 +326,29 @@ mod tests {
         let request = seen.await.unwrap();
         assert!(request.starts_with("GET /wal "), "{request}");
     }
-    /// The reader returns the version a peer reports, None when an
-    /// older peer reports none.
+    /// The reader returns the version and history a peer reports; an empty
+    /// history is `Some([])`.
     #[tokio::test]
-    async fn reader_returns_the_reported_version() {
+    async fn reader_returns_the_reported_version_and_history() {
         let reader = ReqwestPeerWalReader::new(None).unwrap();
-        let tl2 = vec![crate::quorum::AncestorEnd {
-            timeline: 1,
-            switchpoint: 117_670_848,
-        }];
-        for (body, want, history) in [
+        let tl2 = vec![
+            crate::quorum::AncestorEnd {
+                timeline: 1,
+                switchpoint: 0x700_0040,
+            },
+            crate::quorum::AncestorEnd {
+                timeline: 2,
+                switchpoint: 0x1_0000_0028,
+            },
+        ];
+        for (body, history) in [
             (
-                r#"{"name":"node3","timeline":4,"wal_position":7,"pg_in_recovery":true,"pg_ha_version":"9.9.9"}"#,
-                Some("9.9.9".to_string()),
-                None,
+                r#"{"name":"node3","timeline":4,"wal_position":"0/7","pg_in_recovery":true,"pg_ha_version":"9.9.9","timeline_history":[]}"#,
+                vec![],
             ),
             (
-                r#"{"name":"node3","timeline":4,"wal_position":7,"pg_in_recovery":true}"#,
-                None,
-                None,
-            ),
-            (
-                r#"{"name":"node3","timeline":2,"wal_position":7,"pg_in_recovery":true,"pg_ha_version":"9.9.9","timeline_history":[{"timeline":1,"switchpoint":117670848}]}"#,
-                Some("9.9.9".to_string()),
-                Some(tl2.clone()),
+                r#"{"name":"node3","timeline":3,"wal_position":"0/7","pg_in_recovery":true,"pg_ha_version":"9.9.9","timeline_history":[{"timeline":1,"switchpoint":"0/7000040"},{"timeline":2,"switchpoint":"1/28"}]}"#,
+                tl2.clone(),
             ),
         ] {
             let api_url = serve_once(http("200 OK", body)).await;
@@ -351,8 +360,49 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(p.lsn, 7);
-            assert_eq!(meta.version, want);
-            assert_eq!(meta.timeline_history, history);
+            assert_eq!(meta.version.as_deref(), Some("9.9.9"));
+            assert_eq!(meta.timeline_history, Some(history));
+        }
+    }
+    /// The old numeric shape, malformed LSNs and a missing key are bad
+    /// bodies (no vote), on `/vote` and `/wal` alike.
+    #[tokio::test]
+    async fn old_or_malformed_bodies_are_bad_bodies() {
+        let ok_tail = r#""pg_in_recovery":true,"pg_ha_version":"9.9.9","timeline_history":[]"#;
+        let bodies = [
+            // numeric wal_position (a peer on the old version)
+            format!(r#"{{"name":"node2","timeline":3,"wal_position":4096,{ok_tail}}}"#),
+            format!(r#"{{"name":"node2","timeline":3,"wal_position":null,{ok_tail}}}"#),
+            format!(r#"{{"name":"node2","timeline":3,{ok_tail}}}"#),
+            format!(r#"{{"name":"node2","timeline":3,"wal_position":"4096",{ok_tail}}}"#),
+            format!(r#"{{"name":"node2","timeline":3,"wal_position":"0/G",{ok_tail}}}"#),
+            format!(r#"{{"name":"node2","timeline":3,"wal_position":"100000000/0",{ok_tail}}}"#),
+            format!(r#"{{"name":"node2","timeline":3,"wal_position":"+1/0",{ok_tail}}}"#),
+            // numeric or malformed switchpoint
+            r#"{"name":"node2","timeline":3,"wal_position":"0/1","pg_in_recovery":true,"pg_ha_version":"9.9.9","timeline_history":[{"timeline":1,"switchpoint":117670848}]}"#.to_string(),
+            r#"{"name":"node2","timeline":3,"wal_position":"0/1","pg_in_recovery":true,"pg_ha_version":"9.9.9","timeline_history":[{"timeline":1,"switchpoint":"x/1"}]}"#.to_string(),
+            // history missing or null: the shape is fixed
+            r#"{"name":"node2","timeline":3,"wal_position":"0/1","pg_in_recovery":true,"pg_ha_version":"9.9.9"}"#.to_string(),
+            r#"{"name":"node2","timeline":3,"wal_position":"0/1","pg_in_recovery":true,"pg_ha_version":"9.9.9","timeline_history":null}"#.to_string(),
+        ];
+        for body in bodies {
+            let got = read_from(http("200 OK", &body), "node2").await;
+            assert!(
+                matches!(got, Err(PeerProbeError::BadBody(_))),
+                "{body}: {got:?}"
+            );
+            let api_url = serve_once(http("200 OK", &body)).await;
+            let got = ReqwestPeerWalReader::new(None)
+                .unwrap()
+                .read_with_meta(&PeerTarget {
+                    name: "node2".into(),
+                    api_url,
+                })
+                .await;
+            assert!(
+                matches!(got, Err(PeerProbeError::BadBody(_))),
+                "{body}: {got:?}"
+            );
         }
     }
     #[tokio::test]
@@ -364,7 +414,7 @@ mod tests {
             let (mut sock, _) = listener.accept().await.unwrap();
             let mut buf = [0u8; 1024];
             let n = sock.read(&mut buf).await.unwrap();
-            let body = r#"{"name":"node2","timeline":3,"wal_position":1,"pg_in_recovery":true}"#;
+            let body = r#"{"name":"node2","timeline":3,"wal_position":"0/1","pg_in_recovery":true,"pg_ha_version":"9.9.9","timeline_history":[]}"#;
             let _ = sock.write_all(http("200 OK", body).as_bytes()).await;
             let _ = sock.shutdown().await;
             String::from_utf8_lossy(&buf[..n]).to_string()
@@ -442,7 +492,7 @@ mod tests {
 
     #[tokio::test]
     async fn probe_rejects_name_mismatch() {
-        let body = r#"{"name":"node9","timeline":3,"wal_position":1,"pg_in_recovery":true}"#;
+        let body = r#"{"name":"node9","timeline":3,"wal_position":"0/1","pg_in_recovery":true,"pg_ha_version":"9.9.9","timeline_history":[]}"#;
         let got = read_from(http("200 OK", body), "node2").await;
         assert_eq!(got.unwrap_err(), PeerProbeError::Mismatch);
     }
@@ -455,14 +505,14 @@ mod tests {
 
     #[tokio::test]
     async fn probe_rejects_missing_timeline() {
-        let body = r#"{"name":"node2","wal_position":1,"pg_in_recovery":true}"#;
+        let body = r#"{"name":"node2","wal_position":"0/1","pg_in_recovery":true,"pg_ha_version":"9.9.9","timeline_history":[]}"#;
         let got = read_from(http("200 OK", body), "node2").await;
         assert!(matches!(got.unwrap_err(), PeerProbeError::BadBody(_)));
     }
 
     #[tokio::test]
     async fn probe_rejects_null_timeline() {
-        let body = r#"{"name":"node2","timeline":null,"wal_position":1,"pg_in_recovery":true}"#;
+        let body = r#"{"name":"node2","timeline":null,"wal_position":"0/1","pg_in_recovery":true,"pg_ha_version":"9.9.9","timeline_history":[]}"#;
         let got = read_from(http("200 OK", body), "node2").await;
         assert!(matches!(got.unwrap_err(), PeerProbeError::BadBody(_)));
     }

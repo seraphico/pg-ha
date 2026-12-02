@@ -81,8 +81,10 @@ pub struct PeerMeta {
     pub version: Option<String>,
     /// The peer's own history file for the timeline it reports (its
     /// ancestors and where each ended), the input of the prefix rule when it
-    /// is the candidate. None: not reported (timeline 1, no or unreadable
-    /// file, older pg-ha).
+    /// is the candidate. Empty: the peer has no file to report (timeline 1,
+    /// missing or unreadable file); the prefix rule treats it as no
+    /// ancestors, so a voter on an older timeline is not counted (fail
+    /// closed). None: a probe that does not report it.
     pub timeline_history: Option<Vec<crate::quorum::AncestorEnd>>,
 }
 

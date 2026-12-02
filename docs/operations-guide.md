@@ -116,7 +116,8 @@ Basic Auth 现在用常量时间比较用户名和密码。没有文档说明的
 
 - `/patroni` 已删除，没有别名，请求它得到 `404` 错误对象。改用 `/node`。
 - 字段改名：`/node` 的 `replication_lag` 改为 `replication_lag_bytes`；健康检查里的 `lag` 改为 `replication_lag_bytes`；`/replica?lag=N` 的上限在 `lag_limit_bytes` 里回显（原来的 `max_lag`）。
-- LSN 是字符串，写法与 PostgreSQL 的 `pg_lsn` 一致（`%X/%X`，大写十六进制，如 `"0/3039"`），未知时为 `null`。适用于 `/node` 和健康检查的 `wal_position`，以及 `/history` 的 `lsn`。`/wal` 和 `/vote` 不变，`wal_position` 仍是数字。
+- LSN 是字符串，写法与 PostgreSQL 的 `pg_lsn` 一致（`%X/%X`，大写十六进制，如 `"0/3039"`），未知时为 `null`。适用于 `/node` 和健康检查的 `wal_position`，`/history` 的 `lsn`，以及 `/wal` 和 `/vote` 的 `wal_position` 与 `timeline_history[].switchpoint`。
+- **节点之间的协议（`GET /wal`、`POST /vote`）也变了**：两者的 200 响应是同一个固定形状（见下面「`GET /wal`」），`wal_position` 和 `switchpoint` 从数字变成 LSN 字符串，`/vote` 新增 `pg_ha_version` 和 `timeline_history`，`/wal` 新增 `fenced`（`false`）。读取方只接受新形状，不同时接受数字和字符串：拿到数字或不合法 LSN 的响应按坏响应处理，这一票不计（fail closed）。**所以混合版本的集群无法进行 quorum 选举**：v0.2.0 的候选节点读不懂旧版本节点的应答，旧版本候选节点也读不懂新版本的应答。所有节点必须运行相同版本，一起停、一起启动，不能滚动升级。
 - `/history` 的 `timestamp` 是 RFC 3339 UTC 字符串（如 `2026-11-26T06:20:29Z`），不再是 Unix 秒数。DCS 里存的历史记录格式不变。
 - `/cluster` 的 `recovery.expires_in_s` 改为 `expires_in_ms`，单位毫秒；`GET /recovery` 对同一个授权也用 `expires_in_ms`。`/cluster` 的每个成员总有 `replicatefrom`，`election` 总有 `hint`，DCS 读失败时也有 `recovery`（`null`）。
 - 11 条健康检查（`/primary`、`/`、`/read-write`、`/replica`、`/health`、`/liveness`、`/standby-leader`、`/sync`、`/synchronous`、`/async`、`/asynchronous`）用同一个响应体，200 和 503 形状相同：
@@ -742,7 +743,7 @@ switchover 和带 `candidate` 的 failover 会用同样的输入在动作之前�
 
 #### `POST /vote`：投票节点先停止从旧主复制
 
-候选节点向投票节点要的不是一次普通读取。投票节点收到 `POST /vote` 之后依次做：从 `postgresql.auto.conf` 去掉 `primary_conninfo`（重启后仍然有效）并 reload；等 `pg_stat_wal_receiver` 没有行、生效的 `primary_conninfo` 为空，确认它已不再从旧主复制；这时才读自己的 WAL 位置，读完再确认一次；最后返回和 `GET /wal` 相同的 JSON，另加 `"fenced": true`。
+候选节点向投票节点要的不是一次普通读取。投票节点收到 `POST /vote` 之后依次做：从 `postgresql.auto.conf` 去掉 `primary_conninfo`（重启后仍然有效）并 reload；等 `pg_stat_wal_receiver` 没有行、生效的 `primary_conninfo` 为空，确认它已不再从旧主复制；这时才读自己的 WAL 位置，读完再确认一次；最后返回和 `GET /wal` 同一形状的 JSON，其中 `"fenced": true`。
 
 - 任何一步不能确认（超时、PostgreSQL 低于 13 因而无法 reload `primary_conninfo`、DCS 不可用、并发已满）都返回 `503`，候选节点按没有这一票处理。没有被确认的投票节点不计票，所以确认不了的投票节点太多时不会 failover（没有主库，也不丢提交）。
 - 只有 DCS 里 leader 锁空闲时才处理；锁被持有时返回 `409`。因为它会改配置。并发上限与 `/wal` 共用。和 `/wal` 不同，它会改状态，所以与 `/switchover` 受同样的保护：配置了 `restapi.username` 和 `restapi.password` 时要求 HTTP Basic Auth（否则返回 `401`），启用 REST mTLS 时调用方必须出示客户端证书。候选节点会带上本节点自己的 `restapi` 凭据和客户端证书，所以所有节点必须使用相同的 REST 凭据和 CA。如果对端返回 `401` 或 `403`，候选节点会在日志里记录指明该节点的错误；请修正凭据，否则没有投票能成功，也就没有 failover。没有配置 REST 认证时，`/vote` 和其它修改类端点一样是开放的。
@@ -754,11 +755,12 @@ switchover 和带 `candidate` 的 failover 会用同样的输入在动作之前�
 `GET /wal` 返回本节点的实时 WAL 位置，请求时从 PostgreSQL 现读（不是成员记录里发布的那份）：
 
 ```json
-{"name": "node2", "scope": "prod-cluster", "timeline": 3, "wal_position": 83886080, "pg_in_recovery": true, "pg_ha_version": "0.1.26",
- "timeline_history": [{"timeline": 1, "switchpoint": 67108960}, {"timeline": 2, "switchpoint": 75497568}]}
+{"name": "node2", "scope": "prod-cluster", "timeline": 3, "wal_position": "0/5000000", "pg_in_recovery": true,
+ "pg_ha_version": "0.2.0", "fenced": false,
+ "timeline_history": [{"timeline": 1, "switchpoint": "0/4000060"}, {"timeline": 2, "switchpoint": "0/47000E0"}]}
 ```
-- `timeline_history` 是本节点自己的 `pg_wal/<timeline>.history`（对应它报告的 timeline）：每个祖先 timeline 及其结束的 LSN。timeline 1、文件不存在或读不了时没有这个字段。`pg-ha-ctl recover` 使用候选节点的这一项，所以无论由哪个节点给出解释，对旧 timeline 投票节点的计票都和候选自己投票时的前缀规则一致。
-
+- 八个键总是齐全，`GET /wal` 和 `POST /vote` 的 200 响应形状相同；`fenced` 在 `GET /wal` 是 `false`，在 `POST /vote` 是 `true`。`wal_position` 和 `switchpoint` 是 LSN 字符串（`%X/%X`，如 `"0/5000000"`），`timeline` 是数字。
+- `timeline_history` 总是数组，每项是 `{"timeline", "switchpoint"}`。它是本节点自己的 `pg_wal/<timeline>.history`（对应它报告的 timeline）：每个祖先 timeline 及其结束的 LSN。timeline 1、文件不存在或读不了时是 `[]`，而不是省略或 `null`。`[]` 的意思是「本节点没有可报告的历史」，读取方按「不知道任何祖先」处理：前缀规则不计这个节点上更旧 timeline 的投票节点，与历史文件缺失时的行为一致（fail closed），含义没有变化。`pg-ha-ctl recover` 使用候选节点的这一项，所以无论由哪个节点给出解释，对旧 timeline 投票节点的计票都和候选自己投票时的前缀规则一致。
 - 它的用途是让候选节点在投票时比较实时位置。成员记录里发布的 `wal_position` 每个 `loop_wait` 才刷新一次，可能过时：对优先级选举可以接受，对 quorum 不行。
 - **不需要认证**，和健康检查一样，这样节点之间不必共享 Basic Auth 凭据。它暴露节点名、集群 scope、timeline、WAL 位置和是否在恢复中。像其它开放端点一样，请用防火墙或网络策略把 REST 端口限制在集群节点和监控系统之内。
 - 每次调用都会打开一个 PostgreSQL 超级用户连接，所以同时最多处理 8 个。超过上限，或探测不可用、超时（1.8 秒）、失败、timeline 未知时，返回 `503`（错误对象，见「REST 错误响应」；`code` 为 `wal_unavailable`、`timeout` 或 `busy`，超限时是 `busy`）。503 只表示这个节点没有给出一票。
@@ -934,7 +936,7 @@ node1 is the primary (5 s after the grant)
 **要求与限制。** （1）所有节点必须运行相同版本的 pg-ha：应答的成员报告了另一个版本或没有报告版本时，执行会被拒绝（`GET /wal` 带 `pg_ha_version`），候选也会忽略其它版本写入的授权。从 0.1.25 升级的集群必须先升级完。（2）`GET` / `POST` / `DELETE /recovery` 与其它管理端点使用同一套 Basic Auth / mTLS。（3）DCS 必须可读：3 个节点时，丢了主库再丢一个投票节点也就丢了 Raft 多数派，没有幸存节点能写授权；丢失投票节点的容器测试用 5 个节点（3 个节点时只丢主库会自己恢复）。（4）所有投票节点都在线、投票仍然失败时（例如 3 个投票节点全部在线、`q=3`、没有 leader），只有已死的主库能放宽 `q`，所以 `recover` 会提议放弃一个在线的投票节点（位置最低的那个，位置相同时取名字较大的），并打印 `online voter given up: node4`。见上面「所有投票节点在线且 `q >= |V|`」。（5）在 PG 18.7 和 PG 16、5 个节点上的实测：执行后约 5 秒候选在 `/primary` 上应答 200，新主上第一次被确认的写入在开始执行命令后约 14 秒；多出来的几秒原因没有调查。
 #### 要求：所有节点使用相同版本的 pg-ha
 
-启用 `"quorum"` 要求所有节点运行相同版本的 pg-ha，不支持混合版本，也不能滚动切换。旧版本不认识 `/sync` 的 `kind` 字段（缺省的 `kind` 表示 priority）、投票和 `GET /wal`。请先升级所有节点，在每个节点上检查 `GET /wal`，最后再 PATCH `synchronous_mode`。
+启用 `"quorum"` 要求所有节点运行相同版本的 pg-ha，不支持混合版本，也不能滚动切换。旧版本不认识 `/sync` 的 `kind` 字段（缺省的 `kind` 表示 priority）、投票和 `GET /wal`；v0.2.0 之前的版本回答的 `wal_position` 是数字，v0.2.0 的节点读不懂，反过来也一样。请先升级所有节点，在每个节点上检查 `GET /wal`，最后再 PATCH `synchronous_mode`。
 
 ### 配置参数
 
