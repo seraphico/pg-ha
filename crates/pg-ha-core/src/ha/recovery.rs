@@ -300,11 +300,11 @@ impl Ha {
         assessment.grant = self.cluster.recovery.as_ref().map(|r| GrantView {
             candidate: r.candidate.clone(),
             lost: r.lost.clone(),
-            expires_in_s: r.expire_at_ms.map(|at| {
+            expires_in_ms: r.expire_at_ms.map(|at| {
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |d| d.as_millis() as u64);
-                at.saturating_sub(now) / 1000
+                at.saturating_sub(now)
             }),
             current: r
                 .snapshot
@@ -395,6 +395,8 @@ impl Ha {
                 return CommandResponse::error(e);
             }
         };
+        // A refusal carries the assessment it judged (the 409 `details`).
+        let assessed = serde_json::to_value(&view.assessment).unwrap_or_default();
         let (candidate, assessed_lost, risk, assessed_digest) = match &view.assessment.outcome {
             Outcome::NeedsAcceptance {
                 candidate,
@@ -403,15 +405,18 @@ impl Ha {
                 digest,
             } => (candidate, lost, risk, digest),
             Outcome::NothingToDo { reason } => {
-                return CommandResponse::rejected(format!("nothing to accept: {reason}"));
+                return CommandResponse::rejected(format!("nothing to accept: {reason}"))
+                    .with_data(assessed.clone());
             }
             Outcome::WillHeal { reason, .. } => {
                 return CommandResponse::rejected(format!(
                     "nothing to accept, the cluster heals by itself: {reason}"
-                ));
+                ))
+                .with_data(assessed.clone());
             }
             Outcome::Blocked { reason } => {
-                return CommandResponse::rejected(format!("refused: {reason}"));
+                return CommandResponse::rejected(format!("refused: {reason}"))
+                    .with_data(assessed.clone());
             }
         };
         if *assessed_lost != named {
@@ -419,12 +424,12 @@ impl Ha {
                 "the situation is not what was named: the voters that cannot be counted now are [{}], not [{}]; run pg-ha-ctl recover again",
                 assessed_lost.join(","),
                 named.join(",")
-            ));
+            )).with_data(assessed.clone());
         }
         if *assessed_digest != digest {
             return CommandResponse::rejected(
                 "the situation changed since the explain (digest differs); run pg-ha-ctl recover again",
-            );
+            ).with_data(assessed.clone());
         }
         // Every node must run the same pg-ha version: the candidate's vote
         // and the voters' fencing must follow the same rules.
@@ -437,18 +442,18 @@ impl Ha {
                     return CommandResponse::rejected(format!(
                         "node {name} runs pg-ha {v}, this node {}: every node must run the same version",
                         crate::VERSION
-                    ));
+                    )).with_data(assessed.clone());
                 }
                 None => {
                     return CommandResponse::rejected(format!(
                         "node {name} does not report its pg-ha version (older than {}): every node must run the same version",
                         crate::VERSION
-                    ));
+                    )).with_data(assessed.clone());
                 }
             }
         }
         let Some(sync) = self.cluster.sync_state.as_ref() else {
-            return CommandResponse::rejected("no /sync");
+            return CommandResponse::rejected("no /sync").with_data(assessed.clone());
         };
         let grant = Recovery {
             candidate: candidate.clone(),
@@ -481,7 +486,7 @@ impl Ha {
                     "quorum recovery authorized: {candidate} may be promoted, accepting the {text}; the grant expires in {} s",
                     self.dcs.ttl()
                 ))
-                .with_data(serde_json::to_value(&view.assessment).unwrap_or_default())
+                .with_data(assessed)
             }
             Ok(false) => CommandResponse::rejected(
                 "a quorum recovery was authorized at the same time; run pg-ha-ctl recover to see it",

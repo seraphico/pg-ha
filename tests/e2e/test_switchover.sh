@@ -64,7 +64,7 @@ test_switchover_to_candidate() {
     local response
     response=$(post_with_status "$primary_url/switchover" "{\"candidate\": \"$candidate_name\"}")
     log_info "Switchover response: $response"
-    assert_eq "200" "${response%% *}" "Switchover right after ready returns HTTP 200"
+    assert_eq "202" "${response%% *}" "Switchover right after ready returns HTTP 202"
 
     # Wait for the candidate to become primary
     if wait_for_role "$candidate_url" "primary" 60; then
@@ -203,8 +203,8 @@ test_switchover_after_failover() {
     response=$(post_with_status "$new_primary/switchover" "{\"candidate\": \"$candidate_name\"}")
     code="${response%% *}"
     log_info "Immediate switchover to $candidate_name via $new_container: $response"
-    if [ "$code" = "200" ]; then
-        log_pass "Immediate switchover right after the failover was accepted (HTTP 200)"
+    if [ "$code" = "202" ]; then
+        log_pass "Immediate switchover right after the failover was accepted (HTTP 202)"
     elif [ "$code" = "409" ] && [[ "$response" == *"is not running"* ]]; then
         log_pass "Immediate switchover right after the failover was rejected with a true 'not running' (HTTP 409), not a 500"
     elif [ "$code" = "409" ] && [ "$mode" != "async" ] && [[ "$response" == *"is not a synchronous standby"* ]]; then
@@ -217,9 +217,9 @@ test_switchover_after_failover() {
         # vote, so the switchover is refused before the lock is released.
         log_pass "Immediate switchover right after the failover was refused because the candidate could not win the quorum vote (HTTP 409), not a 500"
     else
-        log_fail "Immediate switchover right after the failover returned '$response' (expected 200, or a true 409 refusal; never 500)"
+        log_fail "Immediate switchover right after the failover returned '$response' (expected 202, or a true 409 refusal; never 500)"
     fi
-    if [ "$code" != "200" ]; then
+    if [ "$code" != "202" ]; then
         # The new primary must still be leading after the rejection.
         assert_eq "200" "$(http_get_status "$new_primary/primary")" "$new_container is still primary after the rejected switchover"
         # 2) What an operator does next: wait until the candidate can take a
@@ -236,7 +236,7 @@ test_switchover_after_failover() {
         wait_for_switchover_candidate "$candidate_url" 90 || true
         response=$(post_with_status "$new_primary/switchover" "{\"candidate\": \"$candidate_name\"}")
         log_info "Switchover to $candidate_name once it is a healthy replica: $response"
-        assert_eq "200" "${response%% *}" "Switchover after the failover returns HTTP 200 once the candidate is a healthy replica"
+        assert_eq "202" "${response%% *}" "Switchover after the failover returns HTTP 202 once the candidate is a healthy replica"
     fi
     local after
     after=$(wait_for_new_primary "$new_primary" 60) || true

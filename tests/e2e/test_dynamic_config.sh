@@ -123,10 +123,11 @@ test_patch_null_removes_key() {
     # Verify removal
     config=$(http_get "$primary_url/config")
     local lag_after
-    lag_after=$(echo "$config" | jq -r '.maximum_lag_on_failover // "removed"' 2>/dev/null)
+    # GET /config always has every key: a removed key is shown as null.
+    lag_after=$(echo "$config" | jq -r 'if has("maximum_lag_on_failover") then (.maximum_lag_on_failover | tostring) else "missing" end' 2>/dev/null)
 
     TESTS_RUN=$((TESTS_RUN + 1))
-    if [ "$lag_after" = "removed" ] || [ "$lag_after" = "null" ]; then
+    if [ "$lag_after" = "null" ]; then
         TESTS_PASSED=$((TESTS_PASSED + 1))
         log_pass "Key removed after PATCH with null"
     else

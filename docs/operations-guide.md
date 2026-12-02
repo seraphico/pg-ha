@@ -84,7 +84,7 @@ curl -s http://localhost:8008/node | jq .
 {"code": "dcs_unavailable", "message": "DCS not available", "details": null}
 ```
 - `code` 是下表里固定的 snake_case 字符串，脚本应该按它判断。以后可能新增 code，已有 code 的含义不变。`message` 给人看，版本之间可能变。`details` 是带结构化数据的对象，或 `null`。
-- 它取代了原来的 `{"error": "..."}`（`/config`、`/wal`、`/vote`、`/history`、`401`）和 `{"status": "rejected" | "error", "message": "..."}`（管理命令），以及未知路由（`404`）、方法不对（`405`）、请求体格式错误或 `/replica?lag=` 取值错误时的空响应体或纯文本。管理命令被接受时仍是 `200` 加 `{"status": "accepted", "message": "..."}`。
+- 它取代了原来的 `{"error": "..."}`（`/config`、`/wal`、`/vote`、`/history`、`401`）和 `{"status": "rejected" | "error", "message": "..."}`（管理命令），以及未知路由（`404`）、方法不对（`405`）、请求体格式错误或 `/replica?lag=` 取值错误时的空响应体或纯文本。管理命令的成功响应见下面「REST 响应形状」。
 - 健康检查（`/primary`、`/`、`/read-write`、`/replica`、`/health`、`/liveness`、`/standby-leader`、`/sync`、`/synchronous`、`/async`、`/asynchronous`）的 `503` 不是错误，响应体是下面「REST 响应形状」里的固定形状。`401` 仍带 `WWW-Authenticate: Basic realm="pg-ha"` 头。
 - HTTP 状态码遵守 RFC 9110。除下表注明的以外都与之前一致。
 
@@ -96,8 +96,8 @@ curl -s http://localhost:8008/node | jq .
 | `method_not_allowed` | 405 | 该路由不接受这个方法 |
 | `invalid_config` | 400 | `PUT` / `PATCH /config` 的内容不能作为配置使用 |
 | `lease_timing_rejected` | 400 | 对 `ttl` / `loop_wait` / `retry_timeout` 的修改违反租约时间约束 |
-| `stored_config_invalid` | `PATCH /config` 为 409，`GET /config` 为 500 | DCS 里存的 `/config` 文档解析不了；用 `PUT /config` 修复 |
-| `command_rejected` | 409 | HA 循环拒绝了命令（候选不合格、没有 leader、`POST /recovery` 时状态已变等）。恢复评估等结构化数据放在 `details` |
+| `stored_config_invalid` | `PATCH /config` 为 409，`GET /config` 为 500 | DCS 里存的 `/config` 文档不是合法配置（不是 JSON，或是 JSON 但解析不成配置，`GET` 以前会原样返回这种文档）；用 `PUT /config` 修复 |
+| `command_rejected` | 409 | HA 循环拒绝了命令（候选不合格、switchover 把当前 leader 指定为候选、没有 leader、`POST /recovery` 时状态已变等）。被拒绝的 `POST /recovery` 在 `details` 里带恢复评估（与 `GET /recovery` 同形状） |
 | `command_failed` | 500 | HA 循环执行了命令但失败（例如停库没有完成） |
 | `leader_lock_held` | 409 | leader 锁被持有时调用 `POST /vote` |
 | `write_conflict` | 409 | DCS 没有接受 `/config` 的写入 |
@@ -106,19 +106,19 @@ curl -s http://localhost:8008/node | jq .
 | `busy` | 503 | `GET /wal` 或 `POST /vote`：并发调用过多 |
 | `timeout` | 503 | `GET /wal` 读取或 `POST /vote` 围栏超时 |
 | `wal_unavailable` | 503 | `GET /wal` 或 `POST /vote`：探测或围栏不可用或失败，或 timeline 未知 |
-| `internal` | 500 | 预留给意外的服务端错误；目前没有处理函数返回它 |
+| `internal` | 500 | 意外的服务端错误，例如 `GET /recovery` 没有从 HA 循环拿到评估 |
 
 Basic Auth 现在用常量时间比较用户名和密码。没有文档说明的 `Authorization: Bearer <base64(user:password)>` 写法已删除，请用 `Authorization: Basic <base64(user:password)>`（`curl -u`、`pg-ha-ctl --username` 和节点之间的投票调用本来就是这种写法）。
 
 ### REST 响应形状
 
-**破坏性变更（v0.2.0）。** 健康检查、`/node`、`/cluster` 和 `/history` 的响应体现在是固定形状：键总是齐全，没有值时是 `null`，不会省略键。脚本可以直接按键取值。
+**破坏性变更（v0.2.0）。** 健康检查、`/node`、`/cluster`、`/history`、管理命令、`/recovery` 和 `/config` 的响应体现在是固定形状：键总是齐全，没有值时是 `null`，不会省略键。脚本可以直接按键取值。
 
 - `/patroni` 已删除，没有别名，请求它得到 `404` 错误对象。改用 `/node`。
 - 字段改名：`/node` 的 `replication_lag` 改为 `replication_lag_bytes`；健康检查里的 `lag` 改为 `replication_lag_bytes`；`/replica?lag=N` 的上限在 `lag_limit_bytes` 里回显（原来的 `max_lag`）。
 - LSN 是字符串，写法与 PostgreSQL 的 `pg_lsn` 一致（`%X/%X`，大写十六进制，如 `"0/3039"`），未知时为 `null`。适用于 `/node` 和健康检查的 `wal_position`，以及 `/history` 的 `lsn`。`/wal` 和 `/vote` 不变，`wal_position` 仍是数字。
 - `/history` 的 `timestamp` 是 RFC 3339 UTC 字符串（如 `2026-11-26T06:20:29Z`），不再是 Unix 秒数。DCS 里存的历史记录格式不变。
-- `/cluster` 的 `recovery.expires_in_s` 改为 `expires_in_ms`，单位毫秒；`GET /recovery` 对同一个授权仍用 `expires_in_s`（秒）。`/cluster` 的每个成员总有 `replicatefrom`，`election` 总有 `hint`，DCS 读失败时也有 `recovery`（`null`）。
+- `/cluster` 的 `recovery.expires_in_s` 改为 `expires_in_ms`，单位毫秒；`GET /recovery` 对同一个授权也用 `expires_in_ms`。`/cluster` 的每个成员总有 `replicatefrom`，`election` 总有 `hint`，DCS 读失败时也有 `recovery`（`null`）。
 - 11 条健康检查（`/primary`、`/`、`/read-write`、`/replica`、`/health`、`/liveness`、`/standby-leader`、`/sync`、`/synchronous`、`/async`、`/asynchronous`）用同一个响应体，200 和 503 形状相同：
 ```json
 {
@@ -147,6 +147,75 @@ Basic Auth 现在用常量时间比较用户名和密码。没有文档说明的
 
 `pg_not_running` 表示 PostgreSQL 进程没有运行；`pg_not_ready` 表示进程在运行，但 `state` 不是 `running`（正在启动，或 pg-ha 无法确认它的状态），这时 `/health` 仍是 200。
 没有 DCS 句柄或读 DCS 失败时，`/sync` 总是 503（`not_sync_standby`），`/async` 仍可能是 200（现有行为，对 `/sync` 保持 fail-closed）。
+
+#### 管理命令
+
+成功响应固定为 `{"message": "..."}`，不再有 `status` 和 `assessment` 键。错误是上面的错误对象。状态码遵守 RFC 9110：回复之后工作才完成的是 `202 Accepted`，回复时已经完成的是 `200 OK`。
+
+| 请求 | 成功 | 回复时的状态 |
+|---|---|---|
+| `POST /switchover` | 202 | 旧主库已停库并释放 leader 锁；候选还没有晋升 |
+| `POST /failover` | 202 | failover 请求已写入 DCS |
+| `POST /reinitialize` | 202 | 数据目录已删除；下一个 HA 循环再 clone |
+| `POST /restart` | 200 | PostgreSQL 已停止并重新启动 |
+| `DELETE /switchover` | 200 | 已完成 |
+| `POST /recovery`、`DELETE /recovery` | 200 | DCS 写入已完成 |
+
+被拒绝的命令是 `409 command_rejected`，请求不合法是 `400`，执行了但失败是 `500 command_failed`。`POST /switchover` 把当前 leader 指定为候选（`leader` = `candidate` = 本节点，或只有 `candidate` = 本节点）时返回 409；以前的版本会接受它，并在没有指定接任者的情况下释放 leader 锁。
+
+#### `/recovery`
+
+`GET /recovery`（200）直接返回评估对象。九个键总是出现，当前 outcome 没有的键为 `null`：
+
+```json
+{
+  "outcome": "needs_acceptance",
+  "candidate": "node1",
+  "lost": ["node5"],
+  "risk": {"possible": true, "pre_timeline_safe": true, "timeline_loss": false, "named_online": false},
+  "digest": "64e5784231dd9501e1b54f415268b2f06a41d5c3ec8b5cd0ad42e4e018e8ef6e",
+  "reason": null,
+  "voters": [
+    {"name": "node1", "timeline": 3, "lsn": "0/7083868", "status": "candidate"},
+    {"name": "node5", "timeline": null, "lsn": null, "status": "unreachable: transport error"}
+  ],
+  "quorum": 3,
+  "grant": null
+}
+```
+
+| `outcome` | `candidate` | `lost`、`risk`、`digest` | `reason` |
+|---|---|---|---|
+| `nothing_to_do`、`blocked` | `null` | `null` | 字符串 |
+| `will_heal` | 字符串 | `null` | 字符串 |
+| `needs_acceptance` | 字符串 | 有值 | `null` |
+
+`voters[].lsn` 是 LSN 字符串或 `null`，`quorum` 是数字或 `null`，`grant` 是 `null` 或 `{"candidate", "lost", "expires_in_ms", "current"}`（`expires_in_ms` 原来是 `expires_in_s`）。digest 的算法不变。`POST /recovery`（200）返回 `{"message": "...", "candidate": "node1"}`（原来把评估放在 `assessment` 里）；`DELETE /recovery`（200）返回 `{"message": "..."}`。被拒绝的 `POST /recovery`（409）在 `details` 里带评估。
+
+#### `/config`
+
+`GET /config` 和 `PUT`、`PATCH /config` 的 `200` 响应用同一个响应体：下面的键总是出现，没有设置的键为 `null`（与 `PATCH` 里 `null` 表示删除该键的含义一致）。键名与 YAML 配置键一一对应，所以 `ttl`、`loop_wait`、`retry_timeout` 仍以秒为单位，不加单位后缀。`postgresql` 是 `null` 或 `{"parameters": {...}}`（parameters 是你自己的参数表），`standby_cluster` 是 `null` 或带 `host`、`port`、`primary_slot_name`、`restore_command`、`create_replica_methods` 的对象。
+
+```json
+{
+  "loop_wait": 5,
+  "ttl": 15,
+  "retry_timeout": 5,
+  "maximum_lag_on_failover": null,
+  "maximum_lag_on_syncnode": null,
+  "synchronous_mode": "quorum",
+  "synchronous_mode_strict": null,
+  "synchronous_node_count": null,
+  "failsafe_mode": null,
+  "pause": null,
+  "postgresql": {"parameters": {"work_mem": "64MB"}},
+  "standby_cluster": null
+}
+```
+
+**把 GET 的响应体原样 `PUT` 回去时**，值为 `null` 的 `synchronous_mode` 要先删掉（或写成明确的 `"async"`、`"sync"`、`"quorum"`），否则返回 `400 invalid_config`。`PUT` 和 `PATCH` 都拒绝显式的 `synchronous_mode: null`：`null` 会被悄悄当成 async，等于不报错地关掉同步复制。其他键的 `null` 可以原样 `PUT`；`PATCH` 里 `null` 表示删除该键，其他键的用法不变，`synchronous_mode` 在 `PATCH` 里要删除时同样不能写 `null`。
+
+只改了 API 的输出：DCS 里存的文档格式不变（没有设置的键不出现），`PATCH` 的语义不变。存储的文档是 JSON 但不是合法配置时，`GET` 不再原样返回，而是 `500 stored_config_invalid`（用 `PUT /config` 修复）。
 
 ### Primary 检查
 
@@ -268,13 +337,19 @@ curl -u admin:secret -X POST http://localhost:8008/switchover \
   -d '{"leader": "node1", "candidate": "node2", "scheduled_at": "2026-10-17T01:00:00Z"}'
 ```
 
-立即 switchover 的响应：
+立即 switchover 的响应（HTTP 202：leader 锁已释放，候选随后晋升）：
 
 ```json
-{"status": "accepted", "message": "Switchover initiated, leader lock released"}
+{"message": "Switchover initiated, leader lock released"}
 ```
 
-带 `scheduled_at` 时 HTTP 409，`message` 含 `scheduled switchover is not implemented`。接受时返回 `{"status": "accepted", "message": ...}`；其余都是错误对象（见「REST 错误响应」）。不合格候选（sync 开启且不在 `/sync`）返回 HTTP 409：
+带 `scheduled_at` 时 HTTP 409，`message` 含 `scheduled switchover is not implemented`。接受时返回 `{"message": ...}`；其余都是错误对象（见「REST 错误响应」）。把当前 leader 指定为候选时返回 HTTP 409：
+
+```json
+{"code": "command_rejected", "message": "Candidate 'node1' is the current leader; name another member as the candidate", "details": null}
+```
+
+不合格候选（sync 开启且不在 `/sync`）返回 HTTP 409：
 
 ```json
 {"code": "command_rejected", "message": "Candidate 'node3' is not a synchronous standby (sync mode requires /sync membership)", "details": null}
@@ -320,7 +395,7 @@ sequenceDiagram
     HA->>DCS: 续锁一次
     HA->>HA: 写 standby.signal（+ primary_conninfo），然后 pg_ctl stop -m fast
     HA->>DCS: 停库成功后删除 leader lock
-    API-->>Admin: 200 accepted，leader lock released
+    API-->>Admin: 202 Accepted，leader lock released
     New->>DCS: 读到未持锁 + failover key
     Note over New: 再校验自身 sync 资格后才抢锁
     New->>DCS: attempt_to_acquire_leader()
@@ -370,10 +445,10 @@ curl -u admin:secret -X POST http://localhost:8008/failover \
   -d '{}'
 ```
 
-响应（HTTP 200）：
+响应（HTTP 202：请求已写入，随后进行选举）：
 
 ```json
-{"status": "accepted", "message": "Failover request submitted"}
+{"message": "Failover request submitted"}
 ```
 
 > ⚠️ **注意**：
@@ -495,7 +570,7 @@ curl -u admin:secret -X PUT http://localhost:8008/config \
 curl -u admin:secret -X POST http://localhost:8008/restart
 ```
 
-在持锁的节点上，PG 按原角色重启。在不持锁的节点上，pg-ha 先按启动规则做准备（写 `standby.signal`，`pg_controldata` 显示上次以主库运行时写 rewind 检查标记），再停库、以备库启动；准备失败时返回错误 `Not restarting PostgreSQL: standby configuration could not be written: ...`，PG 不动（见 [invariants.md](invariants.md) 1a「启动规则」）。
+PostgreSQL 停止并重新启动之后才回复（HTTP 200，`{"message": "PostgreSQL restarted"}`）。在持锁的节点上，PG 按原角色重启。在不持锁的节点上，pg-ha 先按启动规则做准备（写 `standby.signal`，`pg_controldata` 显示上次以主库运行时写 rewind 检查标记），再停库、以备库启动；准备失败时返回错误 `Not restarting PostgreSQL: standby configuration could not be written: ...`，PG 不动（见 [invariants.md](invariants.md) 1a「启动规则」）。
 
 ### HA 时间参数约束
 
@@ -836,9 +911,9 @@ $ pg-ha-ctl --endpoint http://node1:8008 --username admin --password secret reco
 Quorum recovery: needs acceptance: promoting node1 gives up the commits that only node5 may hold
   /sync q=3
   voter        timeline            lsn  status
-  node1               3      117979240  candidate
-  node3               3      117979240  counted
-  node4               3      117979240  counted
+  node1               3      0/7083868  candidate
+  node3               3      0/7083868  counted
+  node4               3      0/7083868  counted
   node5               -              -  unreachable: transport error: error sending request for url (http://node5:8008/wal)
   candidate: node1
   lost: node5
@@ -1682,7 +1757,7 @@ PG_HA_USERNAME=admin PG_HA_PASSWORD=secret pg-ha-ctl \
   pause
 ```
 
-`reinitialize` 对应 `POST /reinitialize`：拒绝在 leader 上执行；在副本上会 `pg_ctl stop -m immediate` 并删掉数据目录（包括 `pg-ha.rewind_check`、`pg-ha.rewind_failed`），下一个 HA cycle 再 clone。成功响应的 `message` 是 `Node reinitialized, will clone on next cycle`。它是 pg_rewind 失败后的标准处理（见「场景 3」）。节点上的 PostgreSQL 正以主库运行（不持锁）时，pg-ha 先写 `standby.signal` 和标记再停库；停库失败则返回错误 `Reinitialize: stopping PostgreSQL failed: <错误>; data directory not removed (pg-ha keeps fencing it)`，不删除数据目录。
+`reinitialize` 对应 `POST /reinitialize`：拒绝在 leader 上执行；在副本上会 `pg_ctl stop -m immediate` 并删掉数据目录（包括 `pg-ha.rewind_check`、`pg-ha.rewind_failed`），下一个 HA cycle 再 clone。成功响应是 HTTP 202 加 `{"message": "Node reinitialized, will clone on next cycle"}`（clone 在回复之后进行）。它是 pg_rewind 失败后的标准处理（见「场景 3」）。节点上的 PostgreSQL 正以主库运行（不持锁）时，pg-ha 先写 `standby.signal` 和标记再停库；停库失败则返回错误 `Reinitialize: stopping PostgreSQL failed: <错误>; data directory not removed (pg-ha keeps fencing it)`，不删除数据目录。
 
 `GET /history` 读 DCS 的 `/history` key，返回 JSON 数组，最旧的在前，所有节点返回同样的内容，节点重启后仍在。每条：`timestamp`（Unix 秒）、`event_type`（`failover`、`switchover` 或 `quorum_recovery`；枚举里还有 `promote`，当前不使用）、`old_leader`（switchover 取意图里的旧主，其他取 `/timeline` 记录的上一个主，不知道则为 null）、`new_leader`、`reason`、`timeline` 和 `lsn`（新主创建的 timeline 及其起点 LSN，即 promote LSN；旧条目或读不到时缺失为 null）。最多保留 100 条，超出时丢最旧的。
 

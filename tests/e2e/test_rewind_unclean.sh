@@ -195,7 +195,7 @@ setup_scenario() {
                 -H "Content-Type: application/json" -d "{\"leader\": \"$A\", \"candidate\": \"node1\"}" \
                 "$(name_to_url "$A")/switchover" 2>/dev/null || echo 000)
             log_info "switchover $A -> node1 (try $try): HTTP $code"
-            [ "$code" = "200" ] && break
+            [ "$code" = "202" ] && break
             sleep 15
         done
         wait_for_role "$(name_to_url node1)" primary 90 || return 1

@@ -96,7 +96,27 @@ enum Commands {
 /// How long `recover --lost` waits for the candidate to become primary.
 const RECOVER_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// Exit code of an explain answer (`assessment.outcome`).
+/// The first line of the explain, from the `GET /recovery` assessment.
+fn explain_headline(a: &Value) -> String {
+    let reason = a["reason"].as_str().unwrap_or("");
+    match a["outcome"].as_str() {
+        Some("nothing_to_do") => format!("nothing to do: {reason}"),
+        Some("blocked") => format!("refused: {reason}"),
+        Some("will_heal") => format!("will heal by itself: {reason}"),
+        Some("needs_acceptance") if a["risk"]["named_online"].as_bool() == Some(true) => format!(
+            "needs acceptance: every voter answers and the vote can never pass; promoting {} gives up no commit a voter holds",
+            a["candidate"].as_str().unwrap_or("?")
+        ),
+        Some("needs_acceptance") => format!(
+            "needs acceptance: promoting {} gives up the commits that only {} may hold",
+            a["candidate"].as_str().unwrap_or("?"),
+            join(&a["lost"])
+        ),
+        other => format!("unknown outcome {other:?}"),
+    }
+}
+
+/// Exit code of an explain answer (`outcome` of the `GET /recovery` body).
 fn explain_exit_code(assessment: &Value) -> i32 {
     match assessment["outcome"].as_str() {
         Some("nothing_to_do") => 0,
@@ -119,12 +139,14 @@ fn render_explain(endpoint: &str, message: &str, a: &Value) -> String {
             "voter", "timeline", "lsn", "status"
         ));
         for v in voters {
-            let num = |k: &str| v[k].as_u64().map_or("-".to_string(), |n| n.to_string());
+            let timeline = v["timeline"]
+                .as_u64()
+                .map_or("-".to_string(), |n| n.to_string());
             out.push_str(&format!(
                 "  {:<12} {:>8} {:>14}  {}\n",
                 v["name"].as_str().unwrap_or("?"),
-                num("timeline"),
-                num("lsn"),
+                timeline,
+                v["lsn"].as_str().unwrap_or("-"),
                 v["status"].as_str().unwrap_or("")
             ));
         }
@@ -134,7 +156,7 @@ fn render_explain(endpoint: &str, message: &str, a: &Value) -> String {
             "  grant: candidate {}, lost {}, expires in {} s{}\n",
             g["candidate"].as_str().unwrap_or("?"),
             join(&g["lost"]),
-            g["expires_in_s"].as_u64().unwrap_or(0),
+            g["expires_in_ms"].as_u64().unwrap_or(0) / 1000,
             if g["current"].as_bool() == Some(false) {
                 " (stale: the state changed, it is ignored)"
             } else {
@@ -379,12 +401,12 @@ async fn run() -> Result<(), i32> {
                     eprintln!("{line}");
                     return Err(1);
                 }
-                let a = &body["assessment"];
+                // The body is the assessment itself.
                 print!(
                     "{}",
-                    render_explain(&cli.endpoint, body["message"].as_str().unwrap_or(""), a)
+                    render_explain(&cli.endpoint, &explain_headline(&body), &body)
                 );
-                return match explain_exit_code(a) {
+                return match explain_exit_code(&body) {
                     0 => Ok(()),
                     code => Err(code),
                 };
@@ -406,10 +428,7 @@ async fn run() -> Result<(), i32> {
             if no_wait {
                 return Ok(());
             }
-            let candidate = body["assessment"]["candidate"]
-                .as_str()
-                .unwrap_or_default()
-                .to_string();
+            let candidate = body["candidate"].as_str().unwrap_or_default().to_string();
             let started = std::time::Instant::now();
             while started.elapsed() < RECOVER_WAIT {
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
@@ -579,7 +598,7 @@ mod tests {
             "quorum": 2,
             "voters": [
                 {"name": "node1", "timeline": null, "lsn": null, "status": "unreachable: timed out"},
-                {"name": "node2", "timeline": 2, "lsn": 100, "status": "candidate"},
+                {"name": "node2", "timeline": 2, "lsn": "0/64", "status": "candidate"},
             ],
         });
         let text = render_explain("http://n2:8008", "needs acceptance", &a);
@@ -592,9 +611,38 @@ mod tests {
         );
         assert!(text.contains("unreachable: timed out"), "{text}");
         assert!(text.contains("may be lost: yes"), "{text}");
+        assert!(text.contains("0/64"), "LSN string shown as sent: {text}");
         let healed = serde_json::json!({"outcome": "will_heal", "voters": []});
         assert!(!render_explain("e", "m", &healed).contains("--digest"));
     }
+    #[test]
+    fn explain_headline_and_grant_from_the_fixed_shape() {
+        let a = serde_json::json!({
+            "outcome": "will_heal", "candidate": "node2", "lost": null, "risk": null,
+            "digest": null, "reason": "node2 can win the vote", "voters": [], "quorum": 2,
+            "grant": {"candidate": "node2", "lost": ["node1"], "expires_in_ms": 12_900, "current": true},
+        });
+        assert_eq!(
+            explain_headline(&a),
+            "will heal by itself: node2 can win the vote"
+        );
+        let text = render_explain("e", &explain_headline(&a), &a);
+        assert!(
+            text.contains("grant: candidate node2, lost node1, expires in 12 s\n"),
+            "{text}"
+        );
+        let a = serde_json::json!({
+            "outcome": "needs_acceptance", "candidate": "node2", "lost": ["node1"],
+            "risk": {"possible": true, "pre_timeline_safe": true, "timeline_loss": false, "named_online": false},
+            "digest": "ab".repeat(32), "reason": null, "voters": [], "quorum": 2, "grant": null,
+        });
+        assert_eq!(
+            explain_headline(&a),
+            "needs acceptance: promoting node2 gives up the commits that only node1 may hold"
+        );
+        assert!(!render_explain("e", "m", &a).contains("grant:"));
+    }
+
     #[test]
     fn explain_names_the_online_voter_that_is_given_up() {
         let a = serde_json::json!({
@@ -605,8 +653,8 @@ mod tests {
             "digest": "cd".repeat(32),
             "quorum": 3,
             "voters": [
-                {"name": "node2", "timeline": 2, "lsn": 100, "status": "candidate"},
-                {"name": "node4", "timeline": 2, "lsn": 90, "status": "counted; named as given up while online"},
+                {"name": "node2", "timeline": 2, "lsn": "0/64", "status": "candidate"},
+                {"name": "node4", "timeline": 2, "lsn": "0/5A", "status": "counted; named as given up while online"},
             ],
         });
         let text = render_explain("http://n2:8008", "needs acceptance", &a);
