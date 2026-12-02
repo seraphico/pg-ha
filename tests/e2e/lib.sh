@@ -186,8 +186,8 @@ get_primary_name() {
     primary_url=$(get_primary)
     if [ -n "$primary_url" ]; then
         local resp
-        resp=$(http_get "$primary_url/patroni")
-        echo "$resp" | jq -r '.patroni.name // .name // empty' 2>/dev/null || echo ""
+        resp=$(http_get "$primary_url/node")
+        echo "$resp" | jq -r '.name // empty' 2>/dev/null || echo ""
     fi
 }
 
@@ -203,27 +203,27 @@ get_replicas() {
 }
 
 get_node_role() {
-    # /patroni returns the raw role (lowercase snake_case). Not re-cased
+    # /node returns the raw role (lowercase snake_case). Not re-cased
     # here, so a regression to "Primary" makes the callers' comparisons fail.
     local node_url="$1"
     local resp
-    resp=$(http_get "$node_url/patroni")
+    resp=$(http_get "$node_url/node")
     echo "$resp" | jq -r '.role // empty' 2>/dev/null || echo ""
 }
 
 get_node_state() {
-    # /patroni returns the raw state (lowercase). Not re-cased here.
+    # /node returns the raw state (lowercase). Not re-cased here.
     local node_url="$1"
     local resp
-    resp=$(http_get "$node_url/patroni")
+    resp=$(http_get "$node_url/node")
     echo "$resp" | jq -r '.state // empty' 2>/dev/null || echo ""
 }
 
 get_node_name() {
     local node_url="$1"
     local resp
-    resp=$(http_get "$node_url/patroni")
-    echo "$resp" | jq -r '.patroni.name // .name // empty' 2>/dev/null || echo ""
+    resp=$(http_get "$node_url/node")
+    echo "$resp" | jq -r '.name // empty' 2>/dev/null || echo ""
 }
 
 node_url_to_container() {
@@ -256,7 +256,7 @@ wait_for_cluster_ready() {
         local ready=0
         for node in "${ALL_NODES[@]}"; do
             local status
-            status=$(http_get_status "$node/patroni")
+            status=$(http_get_status "$node/node")
             if [ "$status" = "200" ]; then
                 ready=$((ready + 1))
             fi
@@ -413,7 +413,7 @@ wait_quorum_settled() {
     # GET /cluster, sync.settled == true (and kind quorum). Because "settled"
     # is also true briefly before a rejoining node is added to V, also wait
     # until V has at least `expected_voters` names (default: nodes answering
-    # /patroni, minus the primary). Usage: wait_quorum_settled [timeout] [expected_voters]
+    # /node, minus the primary). Usage: wait_quorum_settled [timeout] [expected_voters]
     local timeout="${1:-120}"
     local expected="${2:-}"
     local start=$SECONDS
@@ -426,7 +426,7 @@ wait_quorum_settled() {
             if [ -z "$want" ]; then
                 local up=0 node
                 for node in "${ALL_NODES[@]}"; do
-                    [ "$(http_get_status "$node/patroni")" = "200" ] && up=$((up + 1))
+                    [ "$(http_get_status "$node/node")" = "200" ] && up=$((up + 1))
                 done
                 want=$((up - 1))
             fi

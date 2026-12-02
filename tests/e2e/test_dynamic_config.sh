@@ -50,7 +50,7 @@ test_config_propagation() {
 
     for node in "${ALL_NODES[@]}"; do
         local status
-        status=$(http_get_status "$node/patroni")
+        status=$(http_get_status "$node/node")
         if [ "$status" != "200" ]; then
             continue
         fi
@@ -83,7 +83,7 @@ test_patch_restart_param() {
 
     # Check pending_restart flag on the node status
     local patroni_json
-    patroni_json=$(http_get "$primary_url/patroni")
+    patroni_json=$(http_get "$primary_url/node")
     local pending
     pending=$(echo "$patroni_json" | jq -r '.pending_restart // false' 2>/dev/null)
 

@@ -88,7 +88,7 @@ test_disable_pause_triggers_failover() {
     local running_node=""
     for node in "${ALL_NODES[@]}"; do
         local status
-        status=$(http_get_status "$node/patroni")
+        status=$(http_get_status "$node/node")
         if [ "$status" = "200" ]; then
             running_node="$node"
             break

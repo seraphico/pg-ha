@@ -93,7 +93,7 @@ find_primary() {
 is_running_replica() { # <node> : case-free probes only
     [ "$(http_get_status "$(name_to_url "$1")/replica")" = "200" ] && [ "$(get_node_state "$(name_to_url "$1")")" = "running" ]
 }
-# All three nodes answer /patroni as running and exactly one is primary.
+# All three nodes answer /node as running and exactly one is primary.
 wait_nodes_settled() {
     local timeout="${1:-180}" start=$SECONDS n primaries running
     while true; do
@@ -314,7 +314,7 @@ check_a_rejoined() { # <label>
     if is_running_replica "$A"; then
         TESTS_PASSED=$((TESTS_PASSED + 1)); log_pass "[$label] $A is a running replica without operator action"
     else
-        TESTS_FAILED=$((TESTS_FAILED + 1)); log_fail "[$label] $A is not a running replica after 180s (state='$state', /patroni: $(http_get "$url/patroni" | tr -d '\n' | cut -c1-200))"
+        TESTS_FAILED=$((TESTS_FAILED + 1)); log_fail "[$label] $A is not a running replica after 180s (state='$state', /node: $(http_get "$url/node" | tr -d '\n' | cut -c1-200))"
         dump_node_log "$A"
     fi
     TESTS_RUN=$((TESTS_RUN + 1))

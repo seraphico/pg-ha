@@ -58,7 +58,7 @@ case "$QSH_NODES" in
     5) CPFX=pg-ha5-node ;;
     *) echo "QSH_NODES must be 3 or 5"; exit 2 ;;
 esac
-STUCK_REASON="cluster has no leader and the election is stuck"
+STUCK_REASON='"reason":"leaderless_stuck"'
 NODES=()
 for i in $(seq 1 "$QSH_NODES"); do NODES+=("node$i"); done
 SUITE_START=$(date -u +%Y-%m-%dT%H:%M:%SZ)
@@ -139,7 +139,7 @@ qsh_prepare() { # leaves the cluster ready in quorum mode; echoes the primary
     # Not ready: show what each node says (stderr, so the caller's value stays empty).
     for n in "${NODES[@]}"; do
         {
-            echo "[DIAG] $n /patroni $(qsh_get "$n" patroni | jq -c '{role,state,timeline,pg_in_recovery}' 2>/dev/null) /replica $(qsh_code "$n" replica) /primary $(qsh_code "$n" primary)"
+            echo "[DIAG] $n /node $(qsh_get "$n" node | jq -c '{role,state,timeline,pg_in_recovery}' 2>/dev/null) /replica $(qsh_code "$n" replica) /primary $(qsh_code "$n" primary)"
             docker logs --tail 400 "$(qsh_c "$n")" 2>&1 | grep pg_ha | grep -v "no action\|openraft\|Health probe" | tail -n 12 | cut -c1-260 | sed "s/^/[DIAG] $n: /"
         } >&2
     done
@@ -174,7 +174,7 @@ qsh_wait_primary() { # <timeout> [exclude...]: first node answering /primary 200
     return 1
 }
 
-# Per-node state of a failed wait: /cluster, /patroni, pg_control_recovery(),
+# Per-node state of a failed wait: /cluster, /node, pg_control_recovery(),
 # the replay LSN and the last 40 pg-ha lines. Stdout, so it is in the run output.
 qsh_evidence() { # <label>
     local n
@@ -182,7 +182,7 @@ qsh_evidence() { # <label>
     for n in "${NODES[@]}"; do
         echo "[EVIDENCE] $n running=$(qsh_running "$n" && echo yes || echo no) /primary $(qsh_code "$n" primary) /replica $(qsh_code "$n" replica)"
         echo "[EVIDENCE] $n /cluster $(qsh_get "$n" cluster | jq -c . 2>/dev/null)"
-        echo "[EVIDENCE] $n /patroni $(qsh_get "$n" patroni | jq -c . 2>/dev/null)"
+        echo "[EVIDENCE] $n /node $(qsh_get "$n" node | jq -c . 2>/dev/null)"
         echo "[EVIDENCE] $n pg_control_recovery() $(qsh_psql "$n" 'select row_to_json(r) from pg_control_recovery() r')"
         echo "[EVIDENCE] $n replay_lsn $(qsh_psql "$n" 'select pg_last_wal_replay_lsn()')"
         docker logs --tail 1500 "$(qsh_c "$n")" 2>&1 | sed 's/\x1b\[[0-9;]*m//g' | grep pg_ha | tail -n 40 | cut -c1-300 | sed "s/^/[EVIDENCE] $n log: /"
@@ -409,7 +409,7 @@ test_scenario_8_heals_by_itself() {
     for n in "${NODES[@]}"; do
         [ "$n" = "$prim" ] && continue
         checked=$((checked + 1))
-        role=$(qsh_get "$n" patroni | jq -r '.role' 2>/dev/null)
+        role=$(qsh_get "$n" node | jq -r '.role' 2>/dev/null)
         [ "$role" = "replica" ] || { bad=$((bad + 1)); log_info "$n reports role '$role'"; }
     done
     assert_eq "0" "$bad" "every standby reports role replica"

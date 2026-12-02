@@ -132,7 +132,7 @@ qrc_diag() { # what each node says (stderr)
     local n
     for n in $(qrc_running_nodes); do
         {
-            echo "[DIAG] $n /patroni $(qrc_get "$n" patroni | jq -c '{role,state,timeline,pg_in_recovery}' 2>/dev/null) /replica $(qrc_code "$n" replica) /primary $(qrc_code "$n" primary)"
+            echo "[DIAG] $n /node $(qrc_get "$n" node | jq -c '{role,state,timeline,pg_in_recovery}' 2>/dev/null) /replica $(qrc_code "$n" replica) /primary $(qrc_code "$n" primary)"
             docker logs --tail 600 "$(qrc_c "$n")" 2>&1 | grep pg_ha | grep -v "no action\|openraft\|Health probe" | tail -n 8 | cut -c1-260 | sed "s/^/[DIAG] $n: /"
         } >&2
     done
@@ -498,7 +498,7 @@ test_destroyed_voter_recovery() {
     log_info "/cluster recovery: $key"
     assert_eq "$cand" "$(echo "$key" | jq -r '.candidate' 2>/dev/null)" "/cluster shows the grant's candidate"
     assert_eq "$L" "$(echo "$key" | jq -r '.lost[0]' 2>/dev/null)" "/cluster shows the grant's lost voter"
-    qrc_check "$([ "$(echo "$key" | jq -r '.expires_in_s' 2>/dev/null)" -gt 0 ] 2> /dev/null && echo true || echo false)" "/cluster shows a positive expires_in_s"
+    qrc_check "$([ "$(echo "$key" | jq -r '.expires_in_ms' 2>/dev/null)" -gt 0 ] 2> /dev/null && echo true || echo false)" "/cluster shows a positive expires_in_ms"
     qrc_ctl "$s" recover; qrc_show
     qrc_ctl "$s" recover --cancel; qrc_show
     assert_eq "0" "$QRC_RC" "recover --cancel removes the unused grant (exit 0)"

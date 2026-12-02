@@ -271,10 +271,7 @@ async fn run() -> Result<(), i32> {
     match cli.command {
         Commands::List => {
             let body = send_json(
-                apply_basic_auth(
-                    client.get(format!("{}/patroni", cli.endpoint)),
-                    creds.as_ref(),
-                ),
+                apply_basic_auth(client.get(format!("{}/node", cli.endpoint)), creds.as_ref()),
                 sent_auth,
             )
             .await?;
@@ -490,7 +487,7 @@ async fn send_json(builder: reqwest::RequestBuilder, sent_auth: bool) -> Result<
     Ok(body)
 }
 
-/// The `list` table, from a `GET /patroni` body. Values are printed as the API sends them.
+/// The `list` table, from a `GET /node` body. Values are printed as the API sends them.
 fn render_list(body: &Value) -> String {
     format!(
         "+ Cluster: {}\n  {:<10} {:<10} {:<10}\n  {:<10} {:<10} {:<10}",
@@ -621,7 +618,7 @@ mod tests {
         );
         assert!(text.contains("recover --lost node4 --digest"), "{text}");
     }
-    /// `list` shows the lowercase values of `/patroni` and does not re-case them.
+    /// `list` shows the lowercase values of `/node` and does not re-case them.
     #[test]
     fn list_prints_the_lowercase_api_values() {
         let body = serde_json::json!({
@@ -643,7 +640,19 @@ mod tests {
         ]});
         assert!(shows_primary(&c, "node3"));
         assert!(!shows_primary(&c, "node2"));
+        let c = serde_json::json!({"members": [
+            {"name": "node2", "role": "replica", "upstream": "node3", "replicatefrom": null},
+            {"name": "node3", "role": "primary", "upstream": null, "replicatefrom": null},
+        ]});
+        assert!(shows_primary(&c, "node3"));
+        assert!(!shows_primary(&c, "node2"));
         assert!(!shows_primary(&Value::Null, "node3"));
+        let c = serde_json::json!({"members": [
+            {"name": "node2", "role": "replica", "upstream": "node3", "replicatefrom": null},
+            {"name": "node3", "role": "primary", "upstream": null, "replicatefrom": null},
+        ]});
+        assert!(shows_primary(&c, "node3"));
+        assert!(!shows_primary(&c, "node2"));
     }
 
     #[test]

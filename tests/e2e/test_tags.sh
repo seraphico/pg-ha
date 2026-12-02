@@ -6,7 +6,7 @@
 #   Y: nosync
 # Tests:
 #   - the tags reach the DCS member records (read on another node's raft copy)
-#   - own tags show in /patroni; /replica is 503 on the noloadbalance node
+#   - own tags show in /node; /replica is 503 on the noloadbalance node
 #   - synchronous_standby_names excludes the nosync node (sync mode, count 2)
 #   - POST /switchover to the nofailover node is rejected with 409, nothing moves
 #   - primary killed: the nofailover node never becomes primary, the other
@@ -197,11 +197,11 @@ test_tags_in_dcs_and_api() {
         sleep 2
     done
     assert_eq "true" "$(printf '%s' "$rec" | jget .tags.nosync)" "DCS record of $Y carries tags.nosync (read on $X)"
-    # Own tags in /patroni
-    own=$(http_get "$(name_to_url "$X")/patroni")
-    assert_eq "true" "$(printf '%s' "$own" | jget .tags.nofailover)" "/patroni of $X reports its nofailover tag"
-    own=$(http_get "$(name_to_url "$Y")/patroni")
-    assert_eq "true" "$(printf '%s' "$own" | jget .tags.nosync)" "/patroni of $Y reports its nosync tag"
+    # Own tags in /node
+    own=$(http_get "$(name_to_url "$X")/node")
+    assert_eq "true" "$(printf '%s' "$own" | jget .tags.nofailover)" "/node of $X reports its nofailover tag"
+    own=$(http_get "$(name_to_url "$Y")/node")
+    assert_eq "true" "$(printf '%s' "$own" | jget .tags.nosync)" "/node of $Y reports its nosync tag"
     # noloadbalance
     assert_eq "503" "$(http_get_status "$(name_to_url "$X")/replica")" "/replica on $X (noloadbalance) is 503"
     assert_eq "200" "$(http_get_status "$(name_to_url "$Y")/replica")" "/replica on $Y (no noloadbalance) is 200"
@@ -263,7 +263,7 @@ test_failover_never_picks_nofailover() {
     fi
     dpsql "$P" "create table if not exists tags_e2e(i int); insert into tags_e2e select generate_series(1,1000); select pg_switch_wal()" > /dev/null
     sleep 3
-    log_info "WAL before kill: $X=$(http_get "$(name_to_url "$X")/patroni" | jq -r .wal_position) $Y=$(http_get "$(name_to_url "$Y")/patroni" | jq -r .wal_position)"
+    log_info "WAL before kill: $X=$(http_get "$(name_to_url "$X")/node" | jq -r .wal_position) $Y=$(http_get "$(name_to_url "$Y")/node" | jq -r .wal_position)"
     c=$(name_to_container "$P")
     KILLED+=("$c")
     docker kill "$c" > /dev/null
