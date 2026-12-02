@@ -84,7 +84,7 @@ Health checks (`/primary`, `/replica`, `/health`, `/liveness`, `/standby-leader`
 {"code": "dcs_unavailable", "message": "DCS not available", "details": null}
 ```
 - `code` is a fixed snake_case string from the table below. It is the part scripts should match on. New codes may be added; existing codes do not change meaning. `message` is for people and may change between versions. `details` is an object with structured data, or `null`.
-- This replaces the earlier shapes `{"error": "..."}` (`/config`, `/wal`, `/vote`, `/history`, `401`) and `{"status": "rejected" | "error", "message": "..."}` (management commands), and the empty or plain-text bodies of unknown routes (`404`), wrong methods (`405`) and malformed request bodies or `/replica?lag=` values. An accepted management command keeps `{"status": "accepted", "message": "..."}` with `200`.
+- This replaces the earlier shapes `{"error": "..."}` (`/config`, `/wal`, `/vote`, `/history`, `401`) and `{"status": "rejected" | "error", "message": "..."}` (management commands), and the empty or plain-text bodies of unknown routes (`404`), wrong methods (`405`) and malformed request bodies or `/replica?lag=` values. The success replies of the management commands are described under "REST response shapes" below.
 - The `503` answers of the health checks (`/primary`, `/`, `/read-write`, `/replica`, `/health`, `/liveness`, `/standby-leader`, `/sync`, `/synchronous`, `/async`, `/asynchronous`) are not errors; their bodies have the fixed shape described under "REST response shapes" below. The `401` response keeps the `WWW-Authenticate: Basic realm="pg-ha"` header.
 - HTTP statuses follow RFC 9110. They are unchanged except where the table says otherwise.
 
@@ -96,8 +96,8 @@ Health checks (`/primary`, `/replica`, `/health`, `/liveness`, `/standby-leader`
 | `method_not_allowed` | 405 | The route does not accept this method |
 | `invalid_config` | 400 | `PUT` / `PATCH /config` body cannot be applied as a configuration |
 | `lease_timing_rejected` | 400 | The `ttl` / `loop_wait` / `retry_timeout` change breaks the lease-timing constraint |
-| `stored_config_invalid` | 409 on `PATCH /config`, 500 on `GET /config` | The `/config` document stored in the DCS does not parse; repair it with `PUT /config` |
-| `command_rejected` | 409 | The HA loop refused the command (ineligible candidate, no leader, `POST /recovery` state changed, and so on). Structured data such as the recovery assessment is in `details` |
+| `stored_config_invalid` | 409 on `PATCH /config`, 500 on `GET /config` | The `/config` document stored in the DCS is not a valid configuration (not JSON, or JSON that does not parse as a configuration, which `GET` used to pass through unchanged); repair it with `PUT /config` |
+| `command_rejected` | 409 | The HA loop refused the command (ineligible candidate, a switchover that names the current leader as the candidate, no leader, `POST /recovery` state changed, and so on). A refused `POST /recovery` has the recovery assessment (the `GET /recovery` shape) in `details` |
 | `command_failed` | 500 | The HA loop ran the command and it failed (for example a stop that did not complete) |
 | `leader_lock_held` | 409 | `POST /vote` while the leader lock is held |
 | `write_conflict` | 409 | The DCS did not take the `/config` write |
@@ -106,19 +106,19 @@ Health checks (`/primary`, `/replica`, `/health`, `/liveness`, `/standby-leader`
 | `busy` | 503 | `GET /wal` or `POST /vote`: too many concurrent calls |
 | `timeout` | 503 | `GET /wal` read or `POST /vote` fence timed out |
 | `wal_unavailable` | 503 | `GET /wal` or `POST /vote`: probe or fence unavailable or failed, or the timeline is unknown |
-| `internal` | 500 | Reserved for unexpected server errors; not emitted by any handler today |
+| `internal` | 500 | Unexpected server error, for example `GET /recovery` getting no assessment from the HA loop |
 
 Basic Auth now compares the user name and password in constant time. The undocumented `Authorization: Bearer <base64(user:password)>` form is removed; send `Authorization: Basic <base64(user:password)>` (`curl -u`, `pg-ha-ctl --username` and the peer vote call already do).
 
 ### REST response shapes
 
-**BREAKING (v0.2.0).** The bodies of the health checks, `/node`, `/cluster` and `/history` now have a fixed shape: every key is always present, and a missing value is `null`, never an omitted key. Scripts can read the keys directly.
+**BREAKING (v0.2.0).** The bodies of the health checks, `/node`, `/cluster`, `/history`, the management commands, `/recovery` and `/config` now have a fixed shape: every key is always present, and a missing value is `null`, never an omitted key. Scripts can read the keys directly.
 
 - `/patroni` is removed. There is no alias, and a request to it gets a `404` error object. Use `/node`.
 - Renamed fields: `replication_lag` on `/node` is now `replication_lag_bytes`; `lag` in the health checks is now `replication_lag_bytes`; the limit of `/replica?lag=N` is echoed as `lag_limit_bytes` (it was `max_lag`).
 - LSNs are strings in the PostgreSQL `pg_lsn` form (`%X/%X`, upper-case hexadecimal, for example `"0/3039"`), and `null` when unknown. This applies to `wal_position` on `/node` and in the health checks, and to `lsn` on `/history`. `/wal` and `/vote` are unchanged, and their `wal_position` is still a number.
 - `timestamp` on `/history` is an RFC 3339 UTC string (for example `2026-11-26T06:20:29Z`), no longer Unix seconds. The history format stored in the DCS is unchanged.
-- `recovery.expires_in_s` on `/cluster` is now `expires_in_ms`, in milliseconds; `GET /recovery` still reports the same grant as `expires_in_s` (seconds). Every `/cluster` member always has `replicatefrom`, `election` always has `hint`, and `recovery` is present (`null`) when the DCS read fails.
+- `recovery.expires_in_s` on `/cluster` is now `expires_in_ms`, in milliseconds; `GET /recovery` reports the same grant as `expires_in_ms` too. Every `/cluster` member always has `replicatefrom`, `election` always has `hint`, and `recovery` is present (`null`) when the DCS read fails.
 - The 11 health checks (`/primary`, `/`, `/read-write`, `/replica`, `/health`, `/liveness`, `/standby-leader`, `/sync`, `/synchronous`, `/async`, `/asynchronous`) return the same body, with the same shape for 200 and 503:
 ```json
 {
@@ -147,6 +147,73 @@ Basic Auth now compares the user name and password in constant time. The undocum
 
 `pg_not_running` means the PostgreSQL process is not running; `pg_not_ready` means the process is running but `state` is not `running` (it is starting, or pg-ha cannot vouch for it), and `/health` is still 200 then.
 Without a DCS handle, or when the DCS read fails, `/sync` is always 503 (`not_sync_standby`) and `/async` can still be 200 (existing behavior; `/sync` stays fail-closed).
+
+#### Management commands
+
+Success replies are exactly `{"message": "..."}`; the `status` and `assessment` keys are gone. Errors are the error object above. The status code follows RFC 9110: `202 Accepted` when the work finishes after the reply, `200 OK` when it is done when the reply is sent.
+
+| Request | Success | When the reply is sent |
+|---|---|---|
+| `POST /switchover` | 202 | The old primary has stopped and released the leader lock; the candidate is not promoted yet |
+| `POST /failover` | 202 | The failover request is written to the DCS |
+| `POST /reinitialize` | 202 | The data directory is removed; the clone runs on the next HA cycle |
+| `POST /restart` | 200 | PostgreSQL has been stopped and started again |
+| `DELETE /switchover` | 200 | Done |
+| `POST /recovery`, `DELETE /recovery` | 200 | The DCS write is done |
+
+A refused command is `409 command_rejected`, an invalid request `400`, and a command that ran and failed `500 command_failed`. `POST /switchover` that names the current leader as the candidate (`leader` = `candidate` = this node, or only `candidate` = this node) is refused with 409; earlier versions accepted it and released the leader lock with nobody named to take over.
+
+#### `/recovery`
+
+`GET /recovery` (200) is the assessment itself. All nine keys are always present, and a key the outcome does not have is `null`:
+
+```json
+{
+  "outcome": "needs_acceptance",
+  "candidate": "node1",
+  "lost": ["node5"],
+  "risk": {"possible": true, "pre_timeline_safe": true, "timeline_loss": false, "named_online": false},
+  "digest": "64e5784231dd9501e1b54f415268b2f06a41d5c3ec8b5cd0ad42e4e018e8ef6e",
+  "reason": null,
+  "voters": [
+    {"name": "node1", "timeline": 3, "lsn": "0/7083868", "status": "candidate"},
+    {"name": "node5", "timeline": null, "lsn": null, "status": "unreachable: transport error"}
+  ],
+  "quorum": 3,
+  "grant": null
+}
+```
+
+| `outcome` | `candidate` | `lost`, `risk`, `digest` | `reason` |
+|---|---|---|---|
+| `nothing_to_do`, `blocked` | `null` | `null` | string |
+| `will_heal` | string | `null` | string |
+| `needs_acceptance` | string | set | `null` |
+
+`voters[].lsn` is an LSN string or `null`, `quorum` is a number or `null`, and `grant` is `null` or `{"candidate", "lost", "expires_in_ms", "current"}` (`expires_in_ms` was `expires_in_s`). The digest is computed as before. `POST /recovery` (200) answers `{"message": "...", "candidate": "node1"}` (it used to carry the assessment under `assessment`); `DELETE /recovery` (200) answers `{"message": "..."}`. A refused `POST /recovery` (409) carries the assessment in `details`.
+
+#### `/config`
+
+`GET /config` and the `200` answers of `PUT` and `PATCH /config` have the same body: every key below is always present, and a key that is not set is `null` (the same meaning as `null` in a `PATCH`, which removes the key). The keys are the YAML configuration keys, so `ttl`, `loop_wait` and `retry_timeout` stay in seconds without a unit suffix. `postgresql` is `null` or `{"parameters": {...}}` (the parameters are a map of your settings), and `standby_cluster` is `null` or an object with `host`, `port`, `primary_slot_name`, `restore_command` and `create_replica_methods`.
+
+```json
+{
+  "loop_wait": 5,
+  "ttl": 15,
+  "retry_timeout": 5,
+  "maximum_lag_on_failover": null,
+  "maximum_lag_on_syncnode": null,
+  "synchronous_mode": "quorum",
+  "synchronous_mode_strict": null,
+  "synchronous_node_count": null,
+  "failsafe_mode": null,
+  "pause": null,
+  "postgresql": {"parameters": {"work_mem": "64MB"}},
+  "standby_cluster": null
+}
+```
+
+Only the API rendering changed: the document stored in the DCS keeps its format (unset keys are absent), and `PATCH` semantics are unchanged. A stored document that is JSON but not a valid configuration is no longer passed through by `GET`; it answers `500 stored_config_invalid` (repair it with `PUT /config`).
 
 ### Primary check
 
@@ -269,13 +336,19 @@ curl -u admin:secret -X POST http://localhost:8008/switchover \
   -d '{"leader": "node1", "candidate": "node2", "scheduled_at": "2026-10-17T01:00:00Z"}'
 ```
 
-Response of an immediate switchover:
+Response of an immediate switchover (HTTP 202: the leader lock is released, the candidate is promoted afterwards):
 
 ```json
-{"status": "accepted", "message": "Switchover initiated, leader lock released"}
+{"message": "Switchover initiated, leader lock released"}
 ```
 
-With `scheduled_at`, the response is HTTP 409 and `message` contains `scheduled switchover is not implemented`. An accepted command answers `{"status": "accepted", "message": ...}`; every other outcome is the error object (see "REST error responses"). An ineligible candidate (sync is on and the candidate is not in `/sync`) returns HTTP 409:
+With `scheduled_at`, the response is HTTP 409 and `message` contains `scheduled switchover is not implemented`. An accepted command answers `{"message": ...}`; every other outcome is the error object (see "REST error responses"). Naming the current leader as the candidate is refused with HTTP 409:
+
+```json
+{"code": "command_rejected", "message": "Candidate 'node1' is the current leader; name another member as the candidate", "details": null}
+```
+
+An ineligible candidate An ineligible candidate (sync is on and the candidate is not in `/sync`) returns HTTP 409:
 
 ```json
 {"code": "command_rejected", "message": "Candidate 'node3' is not a synchronous standby (sync mode requires /sync membership)", "details": null}
@@ -321,7 +394,7 @@ sequenceDiagram
     HA->>DCS: Renew the lock once
     HA->>HA: Write standby.signal and primary_conninfo, then pg_ctl stop -m fast
     HA->>DCS: After PostgreSQL stops successfully, delete the leader lock
-    API-->>Admin: 200 accepted, leader lock released
+    API-->>Admin: 202 Accepted, leader lock released
     New->>DCS: Sees the lock is not held, plus the failover key
     Note over New: Acquire the lock only after re-checking its own sync eligibility
     New->>DCS: attempt_to_acquire_leader
@@ -371,10 +444,10 @@ curl -u admin:secret -X POST http://localhost:8008/failover \
   -d '{}'
 ```
 
-Response (HTTP 200):
+Response (HTTP 202: the request is written, the election follows):
 
 ```json
-{"status": "accepted", "message": "Failover request submitted"}
+{"message": "Failover request submitted"}
 ```
 
 > ⚠️ **Note**:
@@ -496,7 +569,7 @@ For a parameter that requires a restart, run this by hand:
 curl -u admin:secret -X POST http://localhost:8008/restart
 ```
 
-On the node that holds the lock, PostgreSQL restarts in its original role. On a node that does not hold the lock, pg-ha first prepares according to the startup rules (writes `standby.signal`, and writes a rewind-check marker when `pg_controldata` shows that it last ran as a primary), then stops PostgreSQL and starts it as a standby. If preparation fails, it returns the error `Not restarting PostgreSQL: standby configuration could not be written: ...` and PostgreSQL is left untouched (see [invariants.md](invariants.md) 1a "Startup rules").
+The reply (HTTP 200, `{"message": "PostgreSQL restarted"}`) is sent after PostgreSQL has stopped and started again. On the node that holds the lock, PostgreSQL restarts in its original role. On a node that does not hold the lock, pg-ha first prepares according to the startup rules (writes `standby.signal`, and writes a rewind-check marker when `pg_controldata` shows that it last ran as a primary), then stops PostgreSQL and starts it as a standby. If preparation fails, it returns the error `Not restarting PostgreSQL: standby configuration could not be written: ...` and PostgreSQL is left untouched (see [invariants.md](invariants.md) 1a "Startup rules").
 
 ### HA timing-parameter constraints
 
@@ -839,9 +912,9 @@ $ pg-ha-ctl --endpoint http://node1:8008 --username admin --password secret reco
 Quorum recovery: needs acceptance: promoting node1 gives up the commits that only node5 may hold
   /sync q=3
   voter        timeline            lsn  status
-  node1               3      117979240  candidate
-  node3               3      117979240  counted
-  node4               3      117979240  counted
+  node1               3      0/7083868  candidate
+  node3               3      0/7083868  counted
+  node4               3      0/7083868  counted
   node5               -              -  unreachable: transport error: error sending request for url (http://node5:8008/wal)
   candidate: node1
   lost: node5
@@ -1692,7 +1765,7 @@ PG_HA_USERNAME=admin PG_HA_PASSWORD=secret pg-ha-ctl \
   pause
 ```
 
-`reinitialize` is `POST /reinitialize`. It refuses to run on the leader. On a replica it runs `pg_ctl stop -m immediate` and deletes the data directory (including `pg-ha.rewind_check` and `pg-ha.rewind_failed`); the next HA cycle clones again. The success response's `message` is `Node reinitialized, will clone on next cycle`. This is the standard handling after pg_rewind fails (see "Scenario 3"). When PostgreSQL on the node is running as a primary (and the node does not hold the lock), pg-ha writes `standby.signal` and the marker before it stops PostgreSQL. If the stop fails, it returns the error `Reinitialize: stopping PostgreSQL failed: <error>; data directory not removed (pg-ha keeps fencing it)` and does not delete the data directory.
+`reinitialize` is `POST /reinitialize`. It refuses to run on the leader. On a replica it runs `pg_ctl stop -m immediate` and deletes the data directory (including `pg-ha.rewind_check` and `pg-ha.rewind_failed`); the next HA cycle clones again. The success response is HTTP 202 with `{"message": "Node reinitialized, will clone on next cycle"}` (the clone runs after the reply). This is the standard handling after pg_rewind fails (see "Scenario 3"). When PostgreSQL on the node is running as a primary (and the node does not hold the lock), pg-ha writes `standby.signal` and the marker before it stops PostgreSQL. If the stop fails, it returns the error `Reinitialize: stopping PostgreSQL failed: <error>; data directory not removed (pg-ha keeps fencing it)` and does not delete the data directory.
 
 `GET /history` reads the DCS `/history` key and returns a JSON array, oldest first. Every node returns the same content, and it is still there after a node restart. Each entry has `timestamp` (Unix seconds), `event_type` (`failover`, `switchover` or `quorum_recovery`; the enum also has `promote`, which is not used currently), `old_leader` (for a switchover, the old primary from the intent; otherwise the previous primary recorded in `/timeline`; null when it is unknown), `new_leader`, `reason`, `timeline`, and `lsn` (the timeline the new primary created and its starting LSN, that is the promote LSN; missing, and null, for an old entry or when it cannot be read). At most 100 entries are kept. Past that, the oldest are dropped.
 
