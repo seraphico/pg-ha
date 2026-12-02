@@ -1351,8 +1351,9 @@ mod vote_endpoint {
 
     #[tokio::test]
     async fn without_fencer_is_503() {
-        let (status, _) = post_vote(build_router(test_state())).await;
+        let (status, body) = post_vote(build_router(test_state())).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_error_object(&body, "wal_unavailable");
     }
 
     #[tokio::test]
@@ -1405,8 +1406,9 @@ mod vote_endpoint {
             version: 1,
         });
         let (f, calls) = fencer(Script::Ok);
-        let (status, _) = post_vote(build_router(state.with_vote_fencer(f))).await;
+        let (status, body) = post_vote(build_router(state.with_vote_fencer(f))).await;
         assert_eq!(status, StatusCode::CONFLICT);
+        assert_error_object(&body, "leader_lock_held");
         assert_eq!(
             calls.load(Ordering::SeqCst),
             0,
