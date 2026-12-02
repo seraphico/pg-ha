@@ -85,7 +85,7 @@ curl -s http://localhost:8008/node | jq .
 ```
 - `code` 是下表里固定的 snake_case 字符串，脚本应该按它判断。以后可能新增 code，已有 code 的含义不变。`message` 给人看，版本之间可能变。`details` 是带结构化数据的对象，或 `null`。
 - 它取代了原来的 `{"error": "..."}`（`/config`、`/wal`、`/vote`、`/history`、`401`）和 `{"status": "rejected" | "error", "message": "..."}`（管理命令），以及未知路由（`404`）、方法不对（`405`）、请求体格式错误或 `/replica?lag=` 取值错误时的空响应体或纯文本。管理命令被接受时仍是 `200` 加 `{"status": "accepted", "message": "..."}`。
-- 健康检查（`/primary`、`/`、`/read-write`、`/replica`、`/health`、`/liveness`、`/standby-leader`、`/sync`、`/synchronous`、`/async`、`/asynchronous`）的 `503` 不是错误，响应体是上面「REST 响应形状」里的固定形状。`401` 仍带 `WWW-Authenticate: Basic realm="pg-ha"` 头。
+- 健康检查（`/primary`、`/`、`/read-write`、`/replica`、`/health`、`/liveness`、`/standby-leader`、`/sync`、`/synchronous`、`/async`、`/asynchronous`）的 `503` 不是错误，响应体是下面「REST 响应形状」里的固定形状。`401` 仍带 `WWW-Authenticate: Basic realm="pg-ha"` 头。
 - HTTP 状态码遵守 RFC 9110。除下表注明的以外都与之前一致。
 
 | `code` | HTTP | 含义 |
@@ -109,6 +109,7 @@ curl -s http://localhost:8008/node | jq .
 | `internal` | 500 | 预留给意外的服务端错误；目前没有处理函数返回它 |
 
 Basic Auth 现在用常量时间比较用户名和密码。没有文档说明的 `Authorization: Bearer <base64(user:password)>` 写法已删除，请用 `Authorization: Basic <base64(user:password)>`（`curl -u`、`pg-ha-ctl --username` 和节点之间的投票调用本来就是这种写法）。
+
 ### REST 响应形状
 
 **破坏性变更（v0.2.0）。** 健康检查、`/node`、`/cluster` 和 `/history` 的响应体现在是固定形状：键总是齐全，没有值时是 `null`，不会省略键。脚本可以直接按键取值。
@@ -117,7 +118,7 @@ Basic Auth 现在用常量时间比较用户名和密码。没有文档说明的
 - 字段改名：`/node` 的 `replication_lag` 改为 `replication_lag_bytes`；健康检查里的 `lag` 改为 `replication_lag_bytes`；`/replica?lag=N` 的上限在 `lag_limit_bytes` 里回显（原来的 `max_lag`）。
 - LSN 是字符串，写法与 PostgreSQL 的 `pg_lsn` 一致（`%X/%X`，大写十六进制，如 `"0/3039"`），未知时为 `null`。适用于 `/node` 和健康检查的 `wal_position`，以及 `/history` 的 `lsn`。`/wal` 和 `/vote` 不变，`wal_position` 仍是数字。
 - `/history` 的 `timestamp` 是 RFC 3339 UTC 字符串（如 `2026-11-26T06:20:29Z`），不再是 Unix 秒数。DCS 里存的历史记录格式不变。
-- `/cluster` 的 `recovery.expires_in_s` 改为 `expires_in_ms`，单位毫秒。`/cluster` 的每个成员总有 `replicatefrom`，`election` 总有 `hint`，DCS 读失败时也有 `recovery`（`null`）。
+- `/cluster` 的 `recovery.expires_in_s` 改为 `expires_in_ms`，单位毫秒；`GET /recovery` 对同一个授权仍用 `expires_in_s`（秒）。`/cluster` 的每个成员总有 `replicatefrom`，`election` 总有 `hint`，DCS 读失败时也有 `recovery`（`null`）。
 - 11 条健康检查（`/primary`、`/`、`/read-write`、`/replica`、`/health`、`/liveness`、`/standby-leader`、`/sync`、`/synchronous`、`/async`、`/asynchronous`）用同一个响应体，200 和 503 形状相同：
 ```json
 {
@@ -136,14 +137,15 @@ Basic Auth 现在用常量时间比较用户名和密码。没有文档说明的
 
 | 路由 | 503 的 `reason`（按检查顺序） |
 |---|---|
-| `/primary`、`/`、`/read-write` | `pg_not_running`、`shutting_down`（关停期间）、`not_primary`（没有 leader 锁、角色不是 primary，或观测到在恢复中或未知） |
-| `/replica` | `pg_not_running`、`not_replica`、`rewind_check_pending`、`leaderless_stuck`、`noloadbalance`（标签）、`lag_exceeds_threshold`（`?lag=N` 且已知 lag 大于 N） |
+| `/primary`、`/`、`/read-write` | `pg_not_running`、`pg_not_ready`、`shutting_down`（关停期间）、`not_primary`（没有 leader 锁、角色不是 primary，或观测到在恢复中或未知） |
+| `/replica` | `pg_not_running`、`pg_not_ready`、`not_replica`、`rewind_check_pending`、`leaderless_stuck`、`noloadbalance`（标签）、`lag_exceeds_threshold`（`?lag=N` 且已知 lag 大于 N） |
 | `/health` | `pg_not_running` |
 | `/liveness` | `ha_loop_stalled`（HA 循环在 `ttl` 内没有运行） |
 | `/standby-leader` | `not_standby_leader` |
-| `/sync`、`/synchronous` | `pg_not_running`、`not_replica`、`rewind_check_pending`、`leaderless_stuck`、`not_sync_standby` |
-| `/async`、`/asynchronous` | `pg_not_running`、`not_replica`、`rewind_check_pending`、`leaderless_stuck`、`is_sync_standby` |
+| `/sync`、`/synchronous` | `pg_not_running`、`pg_not_ready`、`not_replica`、`rewind_check_pending`、`leaderless_stuck`、`not_sync_standby` |
+| `/async`、`/asynchronous` | `pg_not_running`、`pg_not_ready`、`not_replica`、`rewind_check_pending`、`leaderless_stuck`、`is_sync_standby` |
 
+`pg_not_running` 表示 PostgreSQL 进程没有运行；`pg_not_ready` 表示进程在运行，但 `state` 不是 `running`（正在启动，或 pg-ha 无法确认它的状态），这时 `/health` 仍是 200。
 没有 DCS 句柄或读 DCS 失败时，`/sync` 总是 503（`not_sync_standby`），`/async` 仍可能是 200（现有行为，对 `/sync` 保持 fail-closed）。
 
 ### Primary 检查

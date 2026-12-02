@@ -274,6 +274,29 @@ async fn test_health_reports_process_even_when_role_not_vouched() {
 }
 
 #[tokio::test]
+async fn health_reports_pg_not_ready_for_a_live_unvouched_server() {
+    for member_state in [MemberState::Unknown, MemberState::Starting] {
+        for path in ["/primary", "/replica", "/sync", "/async"] {
+            let state = test_state();
+            set_replica(&state).await;
+            state
+                .update(|s| {
+                    s.state = member_state.clone();
+                    s.pg_running = true;
+                })
+                .await;
+            assert_health_route(
+                &state,
+                path,
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some("pg_not_ready"),
+            )
+            .await;
+        }
+    }
+}
+
+#[tokio::test]
 async fn test_liveness_returns_200_when_recent() {
     let state = test_state();
     state
@@ -2465,7 +2488,12 @@ async fn health_primary_routes_have_the_fixed_body() {
         assert!(json["lag_limit_bytes"].is_null());
 
         // Not running wins over everything else.
-        state.update(|s| s.state = MemberState::Stopped).await;
+        state
+            .update(|s| {
+                s.pg_running = false;
+                s.state = MemberState::Stopped;
+            })
+            .await;
         assert_health_route(
             &state,
             uri,
@@ -2614,7 +2642,12 @@ async fn health_replica_has_the_fixed_body_and_every_reason() {
     .await;
 
     // Not running wins.
-    state.update(|s| s.state = MemberState::Crashed).await;
+    state
+        .update(|s| {
+            s.pg_running = false;
+            s.state = MemberState::Crashed;
+        })
+        .await;
     assert_health_route(
         &state,
         "/replica",
@@ -2761,6 +2794,7 @@ async fn health_sync_and_async_have_the_fixed_body_and_every_reason() {
     state
         .update(|s| {
             s.role = MemberRole::Replica;
+            s.pg_running = false;
             s.state = MemberState::Stopped;
         })
         .await;

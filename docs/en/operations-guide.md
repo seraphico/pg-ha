@@ -85,7 +85,7 @@ Health checks (`/primary`, `/replica`, `/health`, `/liveness`, `/standby-leader`
 ```
 - `code` is a fixed snake_case string from the table below. It is the part scripts should match on. New codes may be added; existing codes do not change meaning. `message` is for people and may change between versions. `details` is an object with structured data, or `null`.
 - This replaces the earlier shapes `{"error": "..."}` (`/config`, `/wal`, `/vote`, `/history`, `401`) and `{"status": "rejected" | "error", "message": "..."}` (management commands), and the empty or plain-text bodies of unknown routes (`404`), wrong methods (`405`) and malformed request bodies or `/replica?lag=` values. An accepted management command keeps `{"status": "accepted", "message": "..."}` with `200`.
-- The `503` answers of the health checks (`/primary`, `/`, `/read-write`, `/replica`, `/health`, `/liveness`, `/standby-leader`, `/sync`, `/synchronous`, `/async`, `/asynchronous`) are not errors; their bodies have the fixed shape described under "REST response shapes" above. The `401` response keeps the `WWW-Authenticate: Basic realm="pg-ha"` header.
+- The `503` answers of the health checks (`/primary`, `/`, `/read-write`, `/replica`, `/health`, `/liveness`, `/standby-leader`, `/sync`, `/synchronous`, `/async`, `/asynchronous`) are not errors; their bodies have the fixed shape described under "REST response shapes" below. The `401` response keeps the `WWW-Authenticate: Basic realm="pg-ha"` header.
 - HTTP statuses follow RFC 9110. They are unchanged except where the table says otherwise.
 
 | `code` | HTTP | Meaning |
@@ -109,6 +109,7 @@ Health checks (`/primary`, `/replica`, `/health`, `/liveness`, `/standby-leader`
 | `internal` | 500 | Reserved for unexpected server errors; not emitted by any handler today |
 
 Basic Auth now compares the user name and password in constant time. The undocumented `Authorization: Bearer <base64(user:password)>` form is removed; send `Authorization: Basic <base64(user:password)>` (`curl -u`, `pg-ha-ctl --username` and the peer vote call already do).
+
 ### REST response shapes
 
 **BREAKING (v0.2.0).** The bodies of the health checks, `/node`, `/cluster` and `/history` now have a fixed shape: every key is always present, and a missing value is `null`, never an omitted key. Scripts can read the keys directly.
@@ -117,7 +118,7 @@ Basic Auth now compares the user name and password in constant time. The undocum
 - Renamed fields: `replication_lag` on `/node` is now `replication_lag_bytes`; `lag` in the health checks is now `replication_lag_bytes`; the limit of `/replica?lag=N` is echoed as `lag_limit_bytes` (it was `max_lag`).
 - LSNs are strings in the PostgreSQL `pg_lsn` form (`%X/%X`, upper-case hexadecimal, for example `"0/3039"`), and `null` when unknown. This applies to `wal_position` on `/node` and in the health checks, and to `lsn` on `/history`. `/wal` and `/vote` are unchanged, and their `wal_position` is still a number.
 - `timestamp` on `/history` is an RFC 3339 UTC string (for example `2026-11-26T06:20:29Z`), no longer Unix seconds. The history format stored in the DCS is unchanged.
-- `recovery.expires_in_s` on `/cluster` is now `expires_in_ms`, in milliseconds. Every `/cluster` member always has `replicatefrom`, `election` always has `hint`, and `recovery` is present (`null`) when the DCS read fails.
+- `recovery.expires_in_s` on `/cluster` is now `expires_in_ms`, in milliseconds; `GET /recovery` still reports the same grant as `expires_in_s` (seconds). Every `/cluster` member always has `replicatefrom`, `election` always has `hint`, and `recovery` is present (`null`) when the DCS read fails.
 - The 11 health checks (`/primary`, `/`, `/read-write`, `/replica`, `/health`, `/liveness`, `/standby-leader`, `/sync`, `/synchronous`, `/async`, `/asynchronous`) return the same body, with the same shape for 200 and 503:
 ```json
 {
@@ -136,14 +137,15 @@ Basic Auth now compares the user name and password in constant time. The undocum
 
 | Route | `reason` on 503 (in check order) |
 |---|---|
-| `/primary`, `/`, `/read-write` | `pg_not_running`, `shutting_down` (during shutdown), `not_primary` (no leader lock, role is not primary, or recovery is observed or unknown) |
-| `/replica` | `pg_not_running`, `not_replica`, `rewind_check_pending`, `leaderless_stuck`, `noloadbalance` (tag), `lag_exceeds_threshold` (`?lag=N` and a known lag above N) |
+| `/primary`, `/`, `/read-write` | `pg_not_running`, `pg_not_ready`, `shutting_down` (during shutdown), `not_primary` (no leader lock, role is not primary, or recovery is observed or unknown) |
+| `/replica` | `pg_not_running`, `pg_not_ready`, `not_replica`, `rewind_check_pending`, `leaderless_stuck`, `noloadbalance` (tag), `lag_exceeds_threshold` (`?lag=N` and a known lag above N) |
 | `/health` | `pg_not_running` |
 | `/liveness` | `ha_loop_stalled` (the HA loop has not run within `ttl`) |
 | `/standby-leader` | `not_standby_leader` |
-| `/sync`, `/synchronous` | `pg_not_running`, `not_replica`, `rewind_check_pending`, `leaderless_stuck`, `not_sync_standby` |
-| `/async`, `/asynchronous` | `pg_not_running`, `not_replica`, `rewind_check_pending`, `leaderless_stuck`, `is_sync_standby` |
+| `/sync`, `/synchronous` | `pg_not_running`, `pg_not_ready`, `not_replica`, `rewind_check_pending`, `leaderless_stuck`, `not_sync_standby` |
+| `/async`, `/asynchronous` | `pg_not_running`, `pg_not_ready`, `not_replica`, `rewind_check_pending`, `leaderless_stuck`, `is_sync_standby` |
 
+`pg_not_running` means the PostgreSQL process is not running; `pg_not_ready` means the process is running but `state` is not `running` (it is starting, or pg-ha cannot vouch for it), and `/health` is still 200 then.
 Without a DCS handle, or when the DCS read fails, `/sync` is always 503 (`not_sync_standby`) and `/async` can still be 200 (existing behavior; `/sync` stays fail-closed).
 
 ### Primary check

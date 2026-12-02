@@ -45,8 +45,8 @@ pub(crate) async fn health_primary(State(state): State<RouterState>) -> impl Int
     let s = state.app.read().await;
     let reason = if s.is_primary_with_lock() {
         None
-    } else if s.state != MemberState::Running {
-        Some("pg_not_running")
+    } else if let Some(reason) = process_block(&s) {
+        Some(reason)
     } else if s.shutting_down
         && s.is_leader
         && s.role == MemberRole::Primary
@@ -70,11 +70,23 @@ fn election_json(s: &crate::state::NodeState) -> serde_json::Value {
         "hint": s.leaderless_stuck.then_some(ELECTION_STUCK_HINT),
     })
 }
+/// `pg_not_running` when the PostgreSQL process is down; `pg_not_ready` when
+/// it is alive but its advertised state is not `running` (starting, or a
+/// server pg-ha cannot vouch for).
+fn process_block(s: &crate::state::NodeState) -> Option<&'static str> {
+    if s.state == MemberState::Running {
+        None
+    } else if s.pg_running {
+        Some("pg_not_ready")
+    } else {
+        Some("pg_not_running")
+    }
+}
 /// Why this node is not a healthy replica, in the order the checks apply.
 /// Shared by `/replica`, `/sync` and `/async`.
 fn replica_block(s: &crate::state::NodeState) -> Option<&'static str> {
-    if s.state != MemberState::Running {
-        Some("pg_not_running")
+    if let Some(reason) = process_block(s) {
+        Some(reason)
     } else if s.role != MemberRole::Replica || s.pg_in_recovery != Some(true) {
         Some("not_replica")
     } else if s.rewind_check {
