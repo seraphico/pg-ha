@@ -991,12 +991,14 @@ mod wal_endpoint {
     async fn probe_error_is_503() {
         let (status, body) = get_wal(build_router(state_with(Script::Fail))).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-        assert!(body["error"].as_str().unwrap().contains("down"));
+        assert_error_object(&body, "wal_unavailable");
+        assert!(body["message"].as_str().unwrap().contains("down"));
     }
     #[tokio::test]
     async fn unknown_timeline_is_503() {
-        let (status, _) = get_wal(build_router(state_with(Script::Ok(None)))).await;
+        let (status, body) = get_wal(build_router(state_with(Script::Ok(None)))).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_error_object(&body, "wal_unavailable");
     }
     #[tokio::test]
     async fn ninth_concurrent_request_is_busy_then_recovers() {
@@ -1013,7 +1015,7 @@ mod wal_endpoint {
         }
         let (status, body) = get_wal(app.clone()).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(body["error"], "busy");
+        assert_error_object(&body, "busy");
         gate.notify_waiters();
         for h in parked {
             assert_eq!(h.await.unwrap().0, StatusCode::OK);
@@ -1032,7 +1034,8 @@ mod wal_endpoint {
         let state = state_with(Script::Hang).with_wal_timeout(std::time::Duration::from_millis(20));
         let (status, body) = get_wal(build_router(state)).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-        assert!(body["error"].as_str().unwrap().contains("timed out"));
+        assert_error_object(&body, "timeout");
+        assert!(body["message"].as_str().unwrap().contains("timed out"));
     }
     #[tokio::test]
     async fn open_when_basic_auth_configured() {
@@ -1348,8 +1351,9 @@ mod vote_endpoint {
 
     #[tokio::test]
     async fn without_fencer_is_503() {
-        let (status, _) = post_vote(build_router(test_state())).await;
+        let (status, body) = post_vote(build_router(test_state())).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_error_object(&body, "wal_unavailable");
     }
 
     #[tokio::test]
@@ -1377,7 +1381,8 @@ mod vote_endpoint {
         let (f, _) = fencer(Script::Fail);
         let (status, body) = post_vote(build_router(test_state().with_vote_fencer(f))).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-        assert!(body["error"].as_str().unwrap().contains("fence"));
+        assert_error_object(&body, "wal_unavailable");
+        assert!(body["message"].as_str().unwrap().contains("fence"));
         assert!(body.get("wal_position").is_none());
     }
 
@@ -1389,7 +1394,8 @@ mod vote_endpoint {
             .with_wal_timeout(std::time::Duration::from_millis(20));
         let (status, body) = post_vote(build_router(state)).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-        assert!(body["error"].as_str().unwrap().contains("timed out"));
+        assert_error_object(&body, "timeout");
+        assert!(body["message"].as_str().unwrap().contains("timed out"));
     }
 
     #[tokio::test]
@@ -1400,8 +1406,9 @@ mod vote_endpoint {
             version: 1,
         });
         let (f, calls) = fencer(Script::Ok);
-        let (status, _) = post_vote(build_router(state.with_vote_fencer(f))).await;
+        let (status, body) = post_vote(build_router(state.with_vote_fencer(f))).await;
         assert_eq!(status, StatusCode::CONFLICT);
+        assert_error_object(&body, "leader_lock_held");
         assert_eq!(
             calls.load(Ordering::SeqCst),
             0,
@@ -1576,7 +1583,7 @@ mod recovery {
         for body in &cases {
             let (status, json) = call(app.clone(), "POST", Some(body), None).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {json}");
-            assert_eq!(json["status"], "rejected", "{body}");
+            assert_eq!(json["code"], "invalid_request", "{body}");
         }
         assert!(seen.lock().unwrap().is_empty());
     }
@@ -1587,6 +1594,7 @@ mod recovery {
         let (status, json) = call(app, "POST", Some(&grant_body()), None).await;
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(json["message"], "digest differs");
+        assert_error_object(&json, "command_rejected");
         let (app, _) = app_with(false, CommandResponse::error("raft timeout"));
         let (status, _) = call(app, "DELETE", None, None).await;
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
@@ -1638,25 +1646,26 @@ mod recovery {
         assert!((9..=10).contains(&left), "{left}");
     }
 
-    /// The `status` of every command response is lowercase.
+    /// The `status` of an accepted command and the `code` of an error are pinned.
     #[tokio::test]
     async fn status_values_are_pinned_lowercase() {
         for (reply, text, code) in [
             (CommandResponse::accepted("m"), "accepted", StatusCode::OK),
             (
                 CommandResponse::rejected("m"),
-                "rejected",
+                "command_rejected",
                 StatusCode::CONFLICT,
             ),
             (
                 CommandResponse::error("m"),
-                "error",
+                "command_failed",
                 StatusCode::INTERNAL_SERVER_ERROR,
             ),
         ] {
             let (app, seen) = app_with(false, reply);
             let (status, body) = call(app, "GET", None, None).await;
-            assert_eq!(body["status"], text);
+            // Accepted keeps its `status` field, errors carry the error object.
+            assert_eq!(body.get("status").or(body.get("code")).unwrap(), text);
             assert_eq!(status, code, "{text}");
             assert_eq!(
                 seen.lock().unwrap().len(),
@@ -1992,5 +2001,371 @@ async fn test_no_enum_value_of_any_endpoint_has_an_uppercase_letter() {
                 "{uri} never {code}: {statuses:?}"
             );
         }
+    }
+}
+
+/// Every REST error is exactly `{"code", "message", "details"}`: all three
+/// keys, `code` a snake_case string equal to `code`, `message` a non-empty
+/// string, `details` an object or null.
+fn assert_error_object(body: &serde_json::Value, code: &str) {
+    let obj = body
+        .as_object()
+        .unwrap_or_else(|| panic!("not an object: {body}"));
+    let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["code", "details", "message"], "{body}");
+    assert_eq!(obj["code"], code, "{body}");
+    assert!(
+        code.chars().all(|c| c.is_ascii_lowercase() || c == '_'),
+        "{code}"
+    );
+    assert!(
+        obj["message"].as_str().is_some_and(|m| !m.is_empty()),
+        "{body}"
+    );
+    assert!(
+        obj["details"].is_null() || obj["details"].is_object(),
+        "{body}"
+    );
+}
+mod error_object {
+    use super::*;
+    use pg_ha_core::commands::CommandResponse;
+    async fn send(
+        app: axum::Router,
+        method: &str,
+        uri: &str,
+        content_type: Option<&str>,
+        body: &str,
+        authorization: Option<&str>,
+    ) -> (StatusCode, axum::http::HeaderMap, serde_json::Value) {
+        let mut req = Request::builder().method(method).uri(uri);
+        if let Some(ct) = content_type {
+            req = req.header("content-type", ct);
+        }
+        if let Some(a) = authorization {
+            req = req.header("authorization", a);
+        }
+        let resp = app
+            .oneshot(req.body(Body::from(body.to_string())).unwrap())
+            .await
+            .unwrap();
+        let (status, headers) = (resp.status(), resp.headers().clone());
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json = serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| panic!("not JSON: {:?}", String::from_utf8_lossy(&bytes)));
+        (status, headers, json)
+    }
+    const JSON: Option<&str> = Some("application/json");
+    #[tokio::test]
+    async fn unknown_route_is_404() {
+        for method in ["GET", "POST"] {
+            let (status, _, body) =
+                send(build_router(test_state()), method, "/nope", None, "", None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+            assert_error_object(&body, "not_found");
+        }
+    }
+    #[tokio::test]
+    async fn wrong_method_is_405() {
+        for (method, uri) in [
+            ("GET", "/switchover"),
+            ("POST", "/primary"),
+            ("PUT", "/wal"),
+        ] {
+            let (status, _, body) =
+                send(build_router(test_state()), method, uri, None, "", None).await;
+            assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED, "{method} {uri}");
+            assert_error_object(&body, "method_not_allowed");
+        }
+    }
+    #[tokio::test]
+    async fn bad_json_body_is_the_error_object() {
+        for (method, uri) in [
+            ("POST", "/switchover"),
+            ("POST", "/failover"),
+            ("PUT", "/config"),
+            ("PATCH", "/config"),
+            ("POST", "/recovery"),
+        ] {
+            let app = build_router(test_state());
+            let (status, _, body) = send(app.clone(), method, uri, JSON, "not json", None).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{method} {uri}");
+            assert_error_object(&body, "invalid_request");
+            // Missing Content-Type: axum answers 415.
+            let (status, _, body) = send(app.clone(), method, uri, None, "{}", None).await;
+            // /recovery has always answered 400 for every body problem.
+            let expected = if uri == "/recovery" {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::UNSUPPORTED_MEDIA_TYPE
+            };
+            assert_eq!(status, expected, "{method} {uri}");
+            assert_error_object(&body, "invalid_request");
+        }
+        // Valid JSON, wrong field type: 422.
+        let (status, _, body) = send(
+            build_router(test_state()),
+            "POST",
+            "/failover",
+            JSON,
+            r#"{"candidate": 5}"#,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_error_object(&body, "invalid_request");
+    }
+    #[tokio::test]
+    async fn bad_replica_query_is_the_error_object() {
+        let (status, _, body) = send(
+            build_router(test_state()),
+            "GET",
+            "/replica?lag=abc",
+            None,
+            "",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_error_object(&body, "invalid_request");
+    }
+    fn auth_app() -> axum::Router {
+        build_router_with_commands(
+            test_state(),
+            None,
+            AuthConfig {
+                username: Some("u".into()),
+                password: Some("p".into()),
+            },
+        )
+    }
+    #[tokio::test]
+    async fn unauthorized_keeps_the_challenge_header() {
+        let (status, headers, body) = send(auth_app(), "POST", "/restart", None, "", None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_error_object(&body, "unauthorized");
+        assert_eq!(headers["www-authenticate"], "Basic realm=\"pg-ha\"");
+    }
+    #[tokio::test]
+    async fn basic_auth_compares_user_and_password_exactly() {
+        // base64: "u:p" "u:" "u:pp" "uu:p" ":p" "u:p:x"
+        for (header, ok) in [
+            ("Basic dTpw", true),
+            ("Basic dTo=", false),
+            ("Basic dTpwcA==", false),
+            ("Basic dXU6cA==", false),
+            ("Basic OnA=", false),
+            ("Basic dTpwOng=", false),
+        ] {
+            let (status, _, _) = send(auth_app(), "POST", "/restart", None, "", Some(header)).await;
+            // The command channel is absent, so an accepted login reaches 503.
+            let expected = if ok {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                StatusCode::UNAUTHORIZED
+            };
+            assert_eq!(status, expected, "{header}");
+        }
+    }
+    #[tokio::test]
+    async fn bearer_scheme_is_not_accepted() {
+        // base64("u:p") used to pass as a bearer token.
+        let (status, _, body) = send(
+            auth_app(),
+            "POST",
+            "/restart",
+            None,
+            "",
+            Some("Bearer dTpw"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_error_object(&body, "unauthorized");
+    }
+    #[tokio::test]
+    async fn no_dcs_is_dcs_unavailable() {
+        let app = build_router(test_state());
+        for (method, body) in [("GET", ""), ("PUT", "{}"), ("PATCH", "{}")] {
+            let (status, _, json) = send(app.clone(), method, "/config", JSON, body, None).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{method}");
+            assert_error_object(&json, "dcs_unavailable");
+        }
+    }
+    #[tokio::test]
+    async fn no_command_channel_is_ha_loop_unavailable() {
+        let (status, _, body) = send(
+            build_router(test_state()),
+            "POST",
+            "/restart",
+            None,
+            "",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_error_object(&body, "ha_loop_unavailable");
+    }
+    #[tokio::test]
+    async fn closed_command_channel_is_ha_loop_unavailable() {
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        drop(rx);
+        let app = build_router_with_commands(
+            test_state(),
+            Some(tx),
+            AuthConfig {
+                username: None,
+                password: None,
+            },
+        );
+        let (status, _, body) = send(app, "POST", "/restart", None, "", None).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_error_object(&body, "ha_loop_unavailable");
+    }
+    #[tokio::test]
+    async fn config_errors_carry_their_codes() {
+        let stored = r#"{"loop_wait":5,"ttl":15,"pause":false}"#;
+        let (state, _) = config_state(stored);
+        let app = build_router(state);
+        let (status, _, body) = send(
+            app.clone(),
+            "PUT",
+            "/config",
+            JSON,
+            r#"{"synchronous_mode":"on"}"#,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_error_object(&body, "invalid_config");
+        let (status, _, body) = send(
+            app.clone(),
+            "PATCH",
+            "/config",
+            JSON,
+            r#"{"synchronous_mode":"on"}"#,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_error_object(&body, "invalid_config");
+        let (status, _, body) =
+            send(app, "PATCH", "/config", JSON, r#"{"loop_wait":6}"#, None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_error_object(&body, "lease_timing_rejected");
+        let (state, _) = config_state(
+            r#"{"synchronous_mode":true,"synchronous_node_count":2,"ttl":15,"loop_wait":5}"#,
+        );
+        let (status, _, body) = send(
+            build_router(state),
+            "PATCH",
+            "/config",
+            JSON,
+            r#"{"pause":true}"#,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_error_object(&body, "stored_config_invalid");
+    }
+    #[tokio::test]
+    async fn config_get_of_unparsable_document_is_stored_config_invalid() {
+        let (state, _) = config_state("not json at all");
+        let (status, _, body) = send(build_router(state), "GET", "/config", None, "", None).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_error_object(&body, "stored_config_invalid");
+    }
+    #[tokio::test]
+    async fn rejected_command_puts_structured_data_in_details() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<(
+            pg_ha_core::commands::ManagementCommand,
+            tokio::sync::mpsc::Sender<CommandResponse>,
+        )>(1);
+        tokio::spawn(async move {
+            while let Some((_, reply)) = rx.recv().await {
+                let r = CommandResponse::rejected("no")
+                    .with_data(serde_json::json!({"candidate": "node2"}));
+                let _ = reply.send(r).await;
+            }
+        });
+        let app = build_router_with_commands(
+            test_state(),
+            Some(tx),
+            AuthConfig {
+                username: None,
+                password: None,
+            },
+        );
+        let (status, _, body) = send(app, "GET", "/recovery", None, "", None).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_error_object(&body, "command_rejected");
+        assert_eq!(body["details"], serde_json::json!({"candidate": "node2"}));
+    }
+    #[tokio::test]
+    async fn failed_command_is_command_failed() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<(
+            pg_ha_core::commands::ManagementCommand,
+            tokio::sync::mpsc::Sender<CommandResponse>,
+        )>(1);
+        tokio::spawn(async move {
+            while let Some((_, reply)) = rx.recv().await {
+                let _ = reply.send(CommandResponse::error("Stop failed")).await;
+            }
+        });
+        let app = build_router_with_commands(
+            test_state(),
+            Some(tx),
+            AuthConfig {
+                username: None,
+                password: None,
+            },
+        );
+        let (status, _, body) = send(app, "POST", "/restart", None, "", None).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_error_object(&body, "command_failed");
+        assert_eq!(body["message"], "Stop failed");
+    }
+    #[tokio::test]
+    async fn accepted_command_keeps_its_shape() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<(
+            pg_ha_core::commands::ManagementCommand,
+            tokio::sync::mpsc::Sender<CommandResponse>,
+        )>(1);
+        tokio::spawn(async move {
+            while let Some((_, reply)) = rx.recv().await {
+                let _ = reply.send(CommandResponse::accepted("done")).await;
+            }
+        });
+        let app = build_router_with_commands(
+            test_state(),
+            Some(tx),
+            AuthConfig {
+                username: None,
+                password: None,
+            },
+        );
+        let (status, _, body) = send(app, "POST", "/restart", None, "", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body,
+            serde_json::json!({"status": "accepted", "message": "done"})
+        );
+    }
+    #[tokio::test]
+    async fn health_503_is_not_an_error_object() {
+        let (status, _, body) = send(
+            build_router(test_state()),
+            "GET",
+            "/primary",
+            None,
+            "",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(body.get("code").is_none(), "{body}");
+        assert!(body.get("role").is_some(), "{body}");
     }
 }

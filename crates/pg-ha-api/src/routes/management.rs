@@ -5,6 +5,7 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::mpsc;
 
+use super::error::{ApiError, ApiJson};
 use super::router_state::RouterState;
 use pg_ha_core::commands::{CommandStatus, ManagementCommand};
 
@@ -27,48 +28,71 @@ async fn send_command(state: RouterState, cmd: ManagementCommand) -> impl IntoRe
     let cmd_tx = match &state.cmd_tx {
         Some(tx) => tx.clone(),
         None => {
-            return (
+            return ApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({"status": "error", "message": "Command channel not available"})),
+                "ha_loop_unavailable",
+                "Command channel not available",
             )
-                .into_response();
+            .into_response();
         }
     };
 
     let (reply_tx, mut reply_rx) = mpsc::channel(1);
     if cmd_tx.send((cmd, reply_tx)).await.is_err() {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"status": "error", "message": "Failed to send command to HA loop"})),
+        return ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "ha_loop_unavailable",
+            "Failed to send command to HA loop",
         )
-            .into_response();
+        .into_response();
     }
 
     match reply_rx.recv().await {
-        Some(resp) => {
-            let status_code = match resp.status {
-                CommandStatus::Accepted => StatusCode::OK,
-                CommandStatus::Rejected => StatusCode::CONFLICT,
-                CommandStatus::Error => StatusCode::INTERNAL_SERVER_ERROR,
-            };
-            let mut body = json!({"status": resp.status, "message": resp.message});
-            if let Some(data) = resp.data {
-                body["assessment"] = data;
+        Some(resp) => match resp.status {
+            CommandStatus::Accepted => {
+                let mut body = json!({"status": resp.status, "message": resp.message});
+                if let Some(data) = resp.data {
+                    body["assessment"] = data;
+                }
+                (StatusCode::OK, Json(body)).into_response()
             }
-            (status_code, Json(body)).into_response()
-        }
-        None => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"status": "error", "message": "No response from HA loop"})),
+            CommandStatus::Rejected => {
+                let (status, code) = (StatusCode::CONFLICT, "command_rejected");
+                command_error(status, code, resp.message, resp.data)
+            }
+            CommandStatus::Error => {
+                let (status, code) = (StatusCode::INTERNAL_SERVER_ERROR, "command_failed");
+                command_error(status, code, resp.message, resp.data)
+            }
+        },
+        None => ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "ha_loop_unavailable",
+            "No response from HA loop",
         )
-            .into_response(),
+        .into_response(),
     }
+}
+
+/// Error object for a command the HA loop answered with a non-accepted
+/// status. Structured data (the recovery assessment) is the `details` object.
+fn command_error(
+    status: StatusCode,
+    code: &'static str,
+    message: String,
+    data: Option<serde_json::Value>,
+) -> axum::response::Response {
+    let mut err = ApiError::new(status, code, message);
+    if let Some(data) = data {
+        err = err.with_details(data);
+    }
+    err.into_response()
 }
 
 /// POST /switchover
 pub(crate) async fn post_switchover(
     State(state): State<RouterState>,
-    Json(body): Json<SwitchoverRequest>,
+    ApiJson(body): ApiJson<SwitchoverRequest>,
 ) -> impl IntoResponse {
     let cmd = ManagementCommand::Switchover {
         leader: body.leader,
@@ -86,7 +110,7 @@ pub(crate) async fn delete_switchover(State(state): State<RouterState>) -> impl 
 /// POST /failover
 pub(crate) async fn post_failover(
     State(state): State<RouterState>,
-    Json(body): Json<FailoverRequest>,
+    ApiJson(body): ApiJson<FailoverRequest>,
 ) -> impl IntoResponse {
     let cmd = ManagementCommand::Failover {
         candidate: body.candidate,
@@ -113,11 +137,7 @@ pub(crate) struct RecoveryRequest {
 }
 
 fn bad_request(message: impl Into<String>) -> axum::response::Response {
-    (
-        StatusCode::BAD_REQUEST,
-        Json(json!({"status": "rejected", "message": message.into()})),
-    )
-        .into_response()
+    ApiError::invalid_request(message).into_response()
 }
 
 /// Validate a `POST /recovery` body: 1 or more distinct non-empty names

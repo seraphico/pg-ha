@@ -3,6 +3,7 @@
 use axum::{Json, extract::State, http::StatusCode, response::IntoResponse};
 use serde_json::json;
 
+use super::error::ApiError;
 use super::router_state::RouterState;
 
 // ─────────────────── Observability Endpoints ───────────────────
@@ -68,10 +69,7 @@ pub(crate) async fn get_history(State(state): State<RouterState>) -> impl IntoRe
     };
     match dcs.read_history().await {
         Ok((entries, _version)) => Json(json!(entries)).into_response(),
-        Err(e) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({"error": format!("failed to read /history from the DCS: {e}")})),
-        )
+        Err(e) => ApiError::dcs_unavailable(format!("failed to read /history from the DCS: {e}"))
             .into_response(),
     }
 }

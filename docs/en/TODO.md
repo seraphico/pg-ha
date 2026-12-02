@@ -88,7 +88,7 @@ Items 13 and 14 in the old numbering are closed. Item 15 (password in `conn_url`
 
 ### 2. Synchronous-replication failover constraint — done (S5)
 
-**Implemented**: with `synchronous_mode` set to `"sync"` or `"quorum"`, automatic election and a named `candidate` in Failover/Switchover must be in DCS `/sync.sync_standby`. A missing, empty, or `*` list promotes nobody. An ineligible candidate gets 409 with status `rejected`. The only authority is DCS `/sync`. `synchronous_mode_strict` only blocks commits; it does not vote.
+**Implemented**: with `synchronous_mode` set to `"sync"` or `"quorum"`, automatic election and a named `candidate` in Failover/Switchover must be in DCS `/sync.sync_standby`. A missing, empty, or `*` list promotes nobody. An ineligible candidate gets 409 with error code `command_rejected`. The only authority is DCS `/sync`. `synchronous_mode_strict` only blocks commits; it does not vote.
 
 **Sync side completed (#52)**: `maximum_lag_on_syncnode` (dynamic config, bytes, `None` = off) is wired: `enforce_synchronous_replication` reads live lag from `pg_stat_replication`, and only a standby that is actually streaming and inside the lag counts and is added to `/sync`. Two-phase writes keep DCS `/sync` a subset of PG `synchronous_standby_names`, with symmetric add/remove order; strict mode uses an unsatisfiable placeholder list to block writes (not `'*'`). See [invariants.md](invariants.md) S5 and "two-phase transition window" in [operations-guide.md](operations-guide.md).
 

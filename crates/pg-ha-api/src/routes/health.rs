@@ -1,12 +1,8 @@
 //! Health check handlers for the router.
 
+use super::error::{ApiError, ApiQuery};
 use super::router_state::{ReplicaQuery, RouterState};
-use axum::{
-    Json,
-    extract::{Query, State},
-    http::StatusCode,
-    response::IntoResponse,
-};
+use axum::{Json, extract::State, http::StatusCode, response::IntoResponse};
 use serde_json::json;
 
 /// GET /primary, GET /, GET /read-write
@@ -54,7 +50,7 @@ fn election_json(s: &crate::state::NodeState) -> serde_json::Value {
 /// Returns 200 if this node is a healthy replica (optionally with lag check).
 pub(crate) async fn health_replica(
     State(state): State<RouterState>,
-    Query(params): Query<ReplicaQuery>,
+    ApiQuery(params): ApiQuery<ReplicaQuery>,
 ) -> impl IntoResponse {
     let s = state.app.read().await;
 
@@ -302,25 +298,22 @@ pub(crate) async fn get_cluster(State(state): State<RouterState>) -> impl IntoRe
 /// the published copy). Open like the other health routes; peers call it
 /// during a quorum election. 503 when unavailable, busy, slow or failing.
 pub(crate) async fn wal_endpoint(State(state): State<RouterState>) -> impl IntoResponse {
-    let unavailable = |msg: String| {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": msg })),
-        )
+    let unavailable = |code: &'static str, msg: String| {
+        ApiError::new(StatusCode::SERVICE_UNAVAILABLE, code, msg).into_response()
     };
     let Some(probe) = state.app.wal_probe().cloned() else {
-        return unavailable("live WAL probe not available".into());
+        return unavailable("wal_unavailable", "live WAL probe not available".into());
     };
     let Some(_permit) = state.app.try_wal_permit() else {
-        return unavailable("busy".into());
+        return unavailable("busy", "busy".into());
     };
     let wal = match tokio::time::timeout(state.app.wal_timeout(), probe.probe()).await {
         Ok(Ok(wal)) => wal,
-        Ok(Err(err)) => return unavailable(err.to_string()),
-        Err(_) => return unavailable("live WAL read timed out".into()),
+        Ok(Err(err)) => return unavailable("wal_unavailable", err.to_string()),
+        Err(_) => return unavailable("timeout", "live WAL read timed out".into()),
     };
     if wal.timeline.is_none() {
-        return unavailable("timeline unknown".into());
+        return unavailable("wal_unavailable", "timeline unknown".into());
     }
     let (name, scope) = {
         let s = state.app.read().await;
@@ -347,7 +340,7 @@ pub(crate) async fn wal_endpoint(State(state): State<RouterState>) -> impl IntoR
             )
             .collect();
     }
-    (StatusCode::OK, Json(body))
+    (StatusCode::OK, Json(body)).into_response()
 }
 
 /// POST /vote
@@ -361,42 +354,46 @@ pub(crate) async fn wal_endpoint(State(state): State<RouterState>) -> impl IntoR
 /// it sits behind the same Basic Auth as `/switchover` (open when no REST
 /// credentials are configured); `GET /wal` stays open.
 pub(crate) async fn vote_endpoint(State(state): State<RouterState>) -> impl IntoResponse {
-    let refuse = |status: StatusCode, msg: String| (status, Json(json!({ "error": msg })));
+    let refuse = |status: StatusCode, code: &'static str, msg: String| {
+        ApiError::new(status, code, msg).into_response()
+    };
+    let unavailable = StatusCode::SERVICE_UNAVAILABLE;
     let Some(fencer) = state.app.vote_fencer().cloned() else {
         return refuse(
-            StatusCode::SERVICE_UNAVAILABLE,
+            unavailable,
+            "wal_unavailable",
             "vote fence not available".into(),
         );
     };
     if let Some(dcs) = state.app.dcs() {
         match dcs.get_cluster().await {
             Ok(cluster) if cluster.leader.is_some() => {
-                return refuse(StatusCode::CONFLICT, "leader lock is held".into());
+                return refuse(
+                    StatusCode::CONFLICT,
+                    "leader_lock_held",
+                    "leader lock is held".into(),
+                );
             }
             Ok(_) => {}
             Err(err) => {
                 return refuse(
-                    StatusCode::SERVICE_UNAVAILABLE,
+                    unavailable,
+                    "dcs_unavailable",
                     format!("DCS unavailable: {err}"),
                 );
             }
         }
     }
     let Some(_permit) = state.app.try_wal_permit() else {
-        return refuse(StatusCode::SERVICE_UNAVAILABLE, "busy".into());
+        return refuse(unavailable, "busy", "busy".into());
     };
     let wal = match tokio::time::timeout(state.app.wal_timeout(), fencer.fence_and_read()).await {
         Ok(Ok(wal)) => wal,
-        Ok(Err(err)) => return refuse(StatusCode::SERVICE_UNAVAILABLE, err.to_string()),
-        Err(_) => {
-            return refuse(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "vote fence timed out".into(),
-            );
-        }
+        Ok(Err(err)) => return refuse(unavailable, "wal_unavailable", err.to_string()),
+        Err(_) => return refuse(unavailable, "timeout", "vote fence timed out".into()),
     };
     if wal.timeline.is_none() {
-        return refuse(StatusCode::SERVICE_UNAVAILABLE, "timeline unknown".into());
+        return refuse(unavailable, "wal_unavailable", "timeline unknown".into());
     }
     let (name, scope) = {
         let s = state.app.read().await;
@@ -413,4 +410,5 @@ pub(crate) async fn vote_endpoint(State(state): State<RouterState>) -> impl Into
             "fenced": true,
         })),
     )
+        .into_response()
 }
