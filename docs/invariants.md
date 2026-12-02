@@ -385,7 +385,7 @@
 
 | 日期 | PR | 说明 |
 |------|----|------|
-| 2026-12-02 | #TBD | S1 补充：`POST /switchover` 把当前 leader 自己指定为 candidate 时在降级之前拒绝（409），不写 `/failover`、不停库。此前它被接受并释放 leader 锁，而指定的接任者就是刚退下的节点 |
+| 2026-12-02 | #120 | S1 补充：`POST /switchover` 把当前 leader 自己指定为 candidate 时在降级之前拒绝（409），不写 `/failover`、不停库。此前它被接受并释放 leader 锁，而指定的接任者就是刚退下的节点 |
 | 2026-12-02 | #119 | H2 与稳态检查改用固定形状的 REST 响应体：`/patroni` 换成 `/node`，`replication_lag` 改为 `replication_lag_bytes`，`/replica` 的 503 原因由文本改为固定代码 `noloadbalance`、`leaderless_stuck`，lag 未知时为 `"replication_lag_bytes": null`。只改表述，检查本身不变 |
 | 2026-12-01 | #116 | P4 补充启动时的规则：数据文件存在但读不出或解析失败、WAL 打不开、WAL 中间损坏、数据目录建不出来时启动失败，不再当作空数据启动或在没有 WAL 时继续运行；原子写入的目录 fsync 失败作为写入失败返回，不再忽略 |
 | 2026-12-01 | #114 | S6（2）补充：promote 前的 `ALTER SYSTEM` 总是执行，不再因为 `SHOW` 已显示同样的形状而跳过。此前先前被打断的写入若在文件里留下另一个值，而选举的目标值恰好等于生效值，新主会带着这个潜伏的文件值 promote，第一次 reload 之后它生效，而 `/sync` 仍是上一任的记录；模型发现这一点（旧 `V` 里还有其它投票节点时会丢失已确认的提交；窗口很窄，需要被打断的 pre-promote 写入、之后目标值恰好相同的选举和 leader 在窗口内故障叠加） |
