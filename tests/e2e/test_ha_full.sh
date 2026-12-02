@@ -106,7 +106,7 @@ REJOINED=false
 OLD_PORT=$(port_of "$PRIMARY")
 for i in $(seq 1 12); do
   sleep 5
-  ROLE=$(curl "${CURL_OPTS[@]}" $SCHEME://localhost:$OLD_PORT/patroni 2>/dev/null | python3 -c "import sys,json; d=json.load(sys.stdin); print(d['role'])" 2>/dev/null)
+  ROLE=$(curl "${CURL_OPTS[@]}" $SCHEME://localhost:$OLD_PORT/node 2>/dev/null | python3 -c "import sys,json; d=json.load(sys.stdin); print(d['role'])" 2>/dev/null)
   if [ "$ROLE" = "replica" ]; then
     REJOINED=true
     echo "  ✅ 旧Primary已rejoin为Replica (${i}x5s)"; PASS=$((PASS+1))
@@ -151,7 +151,7 @@ echo "  Waiting for candidate $CANDIDATE_CTR to be a caught-up replica..."
 CANDIDATE_READY=false
 for i in $(seq 1 60); do
   RCODE=$(curl "${CURL_OPTS[@]}" -o /dev/null -w "%{http_code}" $SCHEME://localhost:$CANDIDATE_PORT/replica 2>/dev/null)
-  CSTATE=$(curl "${CURL_OPTS[@]}" $SCHEME://localhost:$CANDIDATE_PORT/patroni 2>/dev/null | python3 -c "import sys,json; print(json.load(sys.stdin)['state'])" 2>/dev/null || echo "")
+  CSTATE=$(curl "${CURL_OPTS[@]}" $SCHEME://localhost:$CANDIDATE_PORT/node 2>/dev/null | python3 -c "import sys,json; print(json.load(sys.stdin)['state'])" 2>/dev/null || echo "")
   if [ "$RCODE" = "200" ] && [ "$CSTATE" = "running" ]; then
     CANDIDATE_READY=true
     break
@@ -215,7 +215,7 @@ echo ""
 # ── Final state ──
 echo "── 最终集群状态 ──"
 for port in 8008 8009 8010; do
-  STATUS=$(curl "${CURL_OPTS[@]}" $SCHEME://localhost:$port/patroni 2>/dev/null | python3 -c "import sys,json; d=json.load(sys.stdin); print(f\"{d['name']}: {d['role']} ({d['state']})\")" 2>/dev/null || echo "not responding")
+  STATUS=$(curl "${CURL_OPTS[@]}" $SCHEME://localhost:$port/node 2>/dev/null | python3 -c "import sys,json; d=json.load(sys.stdin); print(f\"{d['name']}: {d['role']} ({d['state']})\")" 2>/dev/null || echo "not responding")
   echo "  :$port -> $STATUS"
 done
 echo ""

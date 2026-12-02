@@ -27,7 +27,7 @@ wait_cluster_ready() {
   while true; do
     local ready=0 primary=0
     for port in 8008 8009 8010; do
-      [ "$(curl "${CURL_OPTS[@]}" -o /dev/null -w '%{http_code}' $SCHEME://localhost:$port/patroni 2>/dev/null)" = "200" ] && ready=$((ready+1))
+      [ "$(curl "${CURL_OPTS[@]}" -o /dev/null -w '%{http_code}' $SCHEME://localhost:$port/node 2>/dev/null)" = "200" ] && ready=$((ready+1))
       [ "$(curl "${CURL_OPTS[@]}" -o /dev/null -w '%{http_code}' $SCHEME://localhost:$port/primary 2>/dev/null)" = "200" ] && primary=1
     done
     if [ "$ready" -eq 3 ] && [ "$primary" -eq 1 ]; then
@@ -93,7 +93,7 @@ for node in pg-ha-node1 pg-ha-node2 pg-ha-node3; do
   case "$node" in
     pg-ha-node1) PORT=8008 ;; pg-ha-node2) PORT=8009 ;; pg-ha-node3) PORT=8010 ;;
   esac
-  HA_ROLE=$(curl "${CURL_OPTS[@]}" $SCHEME://localhost:$PORT/patroni | jq -r '.role')
+  HA_ROLE=$(curl "${CURL_OPTS[@]}" $SCHEME://localhost:$PORT/node | jq -r '.role')
   PG_RECOVERY=$(psql_node "$node" "SELECT pg_is_in_recovery()")
 
   echo ""
@@ -154,7 +154,7 @@ if [ -n "$NEW_PRIMARY" ]; then
     pg-ha-node1) NP_PORT=8008 ;; pg-ha-node2) NP_PORT=8009 ;; pg-ha-node3) NP_PORT=8010 ;;
   esac
 
-  NP_HA_ROLE=$(curl "${CURL_OPTS[@]}" $SCHEME://localhost:$NP_PORT/patroni | jq -r '.role')
+  NP_HA_ROLE=$(curl "${CURL_OPTS[@]}" $SCHEME://localhost:$NP_PORT/node | jq -r '.role')
   check "$NP_HA_ROLE" "primary" "新 Primary: HA role = primary"
 
   NP_PRIMARY_CODE=$(curl "${CURL_OPTS[@]}" -o /dev/null -w '%{http_code}' $SCHEME://localhost:$NP_PORT/primary)
@@ -172,7 +172,7 @@ if [ -n "$NEW_PRIMARY" ]; then
       pg-ha-node1) R_PORT=8008 ;; pg-ha-node2) R_PORT=8009 ;; pg-ha-node3) R_PORT=8010 ;;
     esac
     R_RECOVERY=$(psql_node "$node" "SELECT pg_is_in_recovery()")
-    R_HA_ROLE=$(curl "${CURL_OPTS[@]}" $SCHEME://localhost:$R_PORT/patroni | jq -r '.role')
+    R_HA_ROLE=$(curl "${CURL_OPTS[@]}" $SCHEME://localhost:$R_PORT/node | jq -r '.role')
     check "$R_RECOVERY" "t" "$node: PG in-recovery"
     check "$R_HA_ROLE" "replica" "$node: HA role = replica"
     # 数据复制到了存活 Replica：轮询等待复制追上（替代固定 sleep 2）
@@ -202,7 +202,7 @@ echo "  等待旧 Primary rejoin 为 replica (max 120s)..."
 wait_replica_ready "$OLD_PORT" 120 || echo "  ⚠️  旧 Primary 未在 120s 内变为 replica"
 
 OLD_RECOVERY=$(psql_node "$PRIMARY" "SELECT pg_is_in_recovery()")
-OLD_HA_ROLE=$(curl "${CURL_OPTS[@]}" $SCHEME://localhost:$OLD_PORT/patroni | jq -r '.role')
+OLD_HA_ROLE=$(curl "${CURL_OPTS[@]}" $SCHEME://localhost:$OLD_PORT/node | jq -r '.role')
 OLD_PRIMARY_CODE=$(curl "${CURL_OPTS[@]}" -o /dev/null -w '%{http_code}' $SCHEME://localhost:$OLD_PORT/primary)
 OLD_REPLICA_CODE=$(curl "${CURL_OPTS[@]}" -o /dev/null -w '%{http_code}' $SCHEME://localhost:$OLD_PORT/replica)
 

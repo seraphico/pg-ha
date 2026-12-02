@@ -28,7 +28,6 @@ pub struct CascadeNode {
     pub upstream: Option<String>,
 
     /// The configured replicatefrom tag value (None if not set or if following primary)
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub replicatefrom: Option<String>,
 }
 
@@ -489,7 +488,7 @@ mod tests {
         let json = serde_json::to_value(&node).unwrap();
         assert_eq!(json["name"], "node2");
         assert_eq!(json["upstream"], "node1");
-        // replicatefrom should be absent (skip_serializing_if)
-        assert!(json.get("replicatefrom").is_none());
+        // replicatefrom is always present, null when not set
+        assert!(json["replicatefrom"].is_null());
     }
 }

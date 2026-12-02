@@ -132,7 +132,7 @@
 - 所有 pg_rewind 都只以就绪的锁持有者为源。源未就绪时不跑 pg_rewind、不算失败、不进入「rewind 失败」保持：日志 INFO `Not running pg_rewind: <leader> <原因>`；本地 PG 若是主库身份先停库（先写 `standby.signal` 和标记）；第二次确认失败时 PG 已停，保持停止，下一轮以备库启动后再等。
 - 没有锁持有者时发现的陈旧主（以主库运行、不是最健康节点）只停库，不 rewind；下次以备库启动（带标记），等 leader 出现后再 rewind。如果它是唯一可当选的节点，就按带标记节点的规则参选。
 - 节点在成员数据里发布 `rewind_check`（标记文件是否存在），供其他节点在选举和 switchover 中使用（见下一小节）。老版本节点不发布这个字段，按未带标记处理；滚动升级期间老节点仍可能让位给不会参选的新版本带标记节点。
-- 带标记的备库在等待 rewind 检查期间（leader 未就绪、分区期间、恢复网络后 pg_rewind 之前）仍以只读备库运行，`/patroni` state 为 `running`，但 **`/replica` 返回 503**（H2），Proxy RO 不把它当健康副本，避免读到分叉历史。
+- 带标记的备库在等待 rewind 检查期间（leader 未就绪、分区期间、恢复网络后 pg_rewind 之前）仍以只读备库运行，`/node` state 为 `running`，但 **`/replica` 返回 503**（H2），Proxy RO 不把它当健康副本，避免读到分叉历史。
 
 #### 跟随门：重启 PostgreSQL 去跟随之前先确认 leader 锁
 
@@ -227,14 +227,14 @@
 **H1 / H2 的逐条判定**（`crates/pg-ha-api/src/state.rs`，数据最多滞后一个 HA cycle）：
 
 - `/primary` 200 ⟺ 持有 leader lock ∧ `state = running` ∧ `role = primary` ∧ 观测不在 recovery ∧ 不在优雅关停中。观测缺失时为 503。
-- 优雅关停：收到 SIGTERM / SIGINT 起 `/primary` 一律 503（`shutting_down`），其他节点的 Proxy 不再把新写路由到本节点（与旧版关停时 REST 已停的路由效果相同）；REST API 在整个关停期间继续服务，`/patroni`、`/cluster` 照实报告角色和锁。`/liveness` 在 drain 期间（没有 HA 周期）会变 503。
-- `/replica` 200 ⟺ `state = running` ∧ `role = replica` ∧ 观测在 recovery ∧ 无 rewind 检查标记（再叠加 `lag` 阈值：只有 lag **已知**且大于阈值才返回 503；lag 未知时仍返回 200，响应里 `"lag": null`。原因：failover 期间没有 leader，所有副本的 lag 都未知，fail-closed 会在这时把所有副本同时摘出读池）。观测为不在 recovery 的节点，不论记录的 role 是什么，都不作为副本对外服务。带 `pg-ha.rewind_check` 的节点返回 503，避免 RO 客户端读到分叉历史上的数据。带 `noloadbalance` 标签的节点返回 503（`reason: noloadbalance`）。
-- **无 leader 且选举卡住**：节点看到集群处于这个状态时 `/replica` 返回 503，响应带 `reason: "cluster has no leader and the election is stuck"`；`GET /cluster` 的 `election.leaderless_stuck` 为 true，并给出 `hint: pg-ha-ctl recover`。此时只读路径没有可跟随的 leader，需要运维处理。状态由 HA 循环观测（`ha/stuck.rs`），下面任一成立即为卡住：(1) 本节点作为候选连续两次被拒票，且拒绝原因是等待解决不了的（`InsufficientVotes`、`HigherTimeline`、`BehindPeer`；`PrimaryAlive`、自己的 WAL 读不出、超过 `maximum_lag_on_failover` 不算）；不是候选或这次投票通过，计数清零；(2) 连续没有 leader 满一个锁 `ttl`；(3) DCS 读取连续失败满一个 `ttl`（一次失败不算，下一次成功读取就清除）。有 leader 出现时 (1)(2) 清除。普通 failover 里锁缺失的几秒内 `/replica` 仍为 200。
+- 优雅关停：收到 SIGTERM / SIGINT 起 `/primary` 一律 503（`shutting_down`），其他节点的 Proxy 不再把新写路由到本节点（与旧版关停时 REST 已停的路由效果相同）；REST API 在整个关停期间继续服务，`/node`、`/cluster` 照实报告角色和锁。`/liveness` 在 drain 期间（没有 HA 周期）会变 503。
+- `/replica` 200 ⟺ `state = running` ∧ `role = replica` ∧ 观测在 recovery ∧ 无 rewind 检查标记（再叠加 `lag` 阈值：只有 lag **已知**且大于阈值才返回 503；lag 未知时仍返回 200，响应里 `"replication_lag_bytes": null`。原因：failover 期间没有 leader，所有副本的 lag 都未知，fail-closed 会在这时把所有副本同时摘出读池）。观测为不在 recovery 的节点，不论记录的 role 是什么，都不作为副本对外服务。带 `pg-ha.rewind_check` 的节点返回 503，避免 RO 客户端读到分叉历史上的数据。带 `noloadbalance` 标签的节点返回 503（`reason: "noloadbalance"`）。
+- **无 leader 且选举卡住**：节点看到集群处于这个状态时 `/replica` 返回 503，响应带 `reason: "leaderless_stuck"`；`GET /cluster` 的 `election.leaderless_stuck` 为 true，并给出 `hint: pg-ha-ctl recover`。此时只读路径没有可跟随的 leader，需要运维处理。状态由 HA 循环观测（`ha/stuck.rs`），下面任一成立即为卡住：(1) 本节点作为候选连续两次被拒票，且拒绝原因是等待解决不了的（`InsufficientVotes`、`HigherTimeline`、`BehindPeer`；`PrimaryAlive`、自己的 WAL 读不出、超过 `maximum_lag_on_failover` 不算）；不是候选或这次投票通过，计数清零；(2) 连续没有 leader 满一个锁 `ttl`；(3) DCS 读取连续失败满一个 `ttl`（一次失败不算，下一次成功读取就清除）。有 leader 出现时 (1)(2) 清除。普通 failover 里锁缺失的几秒内 `/replica` 仍为 200。
 - `/health` 只反映 PG 进程是否运行，与 HA 身份无关。
-- `replication_lag` = leader 成员记录里最后发布的 `wal_position` 减本节点自己的 `wal_position`（字节，最小为 0；`ha::lag::replication_lag_bytes`，纯函数）。本节点的位置就是 `touch_member` 发布到 DCS 的同一个值（主库 `pg_current_wal_lsn`，副本 `max(receive, replay)`，R2），复用同一次 `wal_status`，不多一次 PostgreSQL 查询。注意：(1) leader 的位置每个 `loop_wait` 才刷新一次，写入很重时 lag 会偏小，最多约少一个 `loop_wait` 的 WAL；(2) 它衡量副本**已收到**的 WAL（receive 与 replay 取大），不是已应用的，所以用于读新鲜度判断时可能偏乐观；(3) 主库报告 0；副本没有 leader 记录、或任一侧位置缺失（含 PostgreSQL 未运行）时为**未知**：JSON 为 `null`，`/metrics` 省略 `pg_ha_replication_lag_bytes` 这一行（HELP/TYPE 保留），不会当成 0。降级 / 围栏路径（`publish_not_primary`）发布的快照把 `replication_lag` 置为未知（刚降级的主库相对新 leader 的 lag 不是 0），`timeline` / `wal_position` 保持最后一次采样。
+- `replication_lag_bytes`（`/node` 与健康检查响应体）= leader 成员记录里最后发布的 `wal_position` 减本节点自己的 `wal_position`（字节，最小为 0；`ha::lag::replication_lag_bytes`，纯函数）。本节点的位置就是 `touch_member` 发布到 DCS 的同一个值（主库 `pg_current_wal_lsn`，副本 `max(receive, replay)`，R2），复用同一次 `wal_status`，不多一次 PostgreSQL 查询。注意：(1) leader 的位置每个 `loop_wait` 才刷新一次，写入很重时 lag 会偏小，最多约少一个 `loop_wait` 的 WAL；(2) 它衡量副本**已收到**的 WAL（receive 与 replay 取大），不是已应用的，所以用于读新鲜度判断时可能偏乐观；(3) 主库报告 0；副本没有 leader 记录、或任一侧位置缺失（含 PostgreSQL 未运行）时为**未知**：JSON 为 `null`，`/metrics` 省略 `pg_ha_replication_lag_bytes` 这一行（HELP/TYPE 保留），不会当成 0。降级 / 围栏路径（`publish_not_primary`）发布的快照把 `replication_lag` 置为未知（刚降级的主库相对新 leader 的 lag 不是 0），`timeline` / `wal_position` 保持最后一次采样。
 - 降级 / 围栏不等本轮 cycle 结束：`stop_after_demotion_write` 在停库前、停库后（停库后的 `touch_member` 之前）各发布一次 API 状态（不持锁、role 非 primary、观测缺失），所以 `/primary` 不晚于 PG 不可写变成 503。停库后的 DCS 写在少数派上可能等满 `retry_timeout`，不影响这一点（`Ha::set_state_publisher`，测试 `test_demotion_publishes_non_primary_before_stop_and_touch_member`）。
 
-**稳态检查**：运维指南中 Primary / Replica / sync / async 的 curl 示例；三节点交叉探测 H3；`GET /patroni` 的 `pg_in_recovery` 字段即本节点最近一次观测。
+**稳态检查**：运维指南中 Primary / Replica / sync / async 的 curl 示例；三节点交叉探测 H3；`GET /node` 的 `pg_in_recovery` 字段即本节点最近一次观测。
 
 **相关**：架构「认证与安全 / 开放端点」；运维「同步 / 异步备库检查」；架构「同步复制数据流」「TCP Proxy 健康检查」。
 
@@ -385,6 +385,7 @@
 
 | 日期 | PR | 说明 |
 |------|----|------|
+| 2026-12-02 | #119 | H2 与稳态检查改用固定形状的 REST 响应体：`/patroni` 换成 `/node`，`replication_lag` 改为 `replication_lag_bytes`，`/replica` 的 503 原因由文本改为固定代码 `noloadbalance`、`leaderless_stuck`，lag 未知时为 `"replication_lag_bytes": null`。只改表述，检查本身不变 |
 | 2026-12-01 | #116 | P4 补充启动时的规则：数据文件存在但读不出或解析失败、WAL 打不开、WAL 中间损坏、数据目录建不出来时启动失败，不再当作空数据启动或在没有 WAL 时继续运行；原子写入的目录 fsync 失败作为写入失败返回，不再忽略 |
 | 2026-12-01 | #114 | S6（2）补充：promote 前的 `ALTER SYSTEM` 总是执行，不再因为 `SHOW` 已显示同样的形状而跳过。此前先前被打断的写入若在文件里留下另一个值，而选举的目标值恰好等于生效值，新主会带着这个潜伏的文件值 promote，第一次 reload 之后它生效，而 `/sync` 仍是上一任的记录；模型发现这一点（旧 `V` 里还有其它投票节点时会丢失已确认的提交；窗口很窄，需要被打断的 pre-promote 写入、之后目标值恰好相同的选举和 leader 在窗口内故障叠加） |
 | 2026-12-01 | #113 | S6（7）补充：写回失败时 pending 保留并标记为「待写回」，之后 `SHOW` 等于旧待确认值也不算确认，直到一次写回成功才丢弃，期间不降低 `q`。此前写回失败而文件已被改写、随后旧值生效时，执行器会误以为文件与生效值一致而放宽 `q`（窗口很窄，需要多次故障叠加） |

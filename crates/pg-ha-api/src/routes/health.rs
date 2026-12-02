@@ -1,50 +1,101 @@
 //! Health check handlers for the router.
 
 use super::error::{ApiError, ApiQuery};
+use super::fmt::lsn_opt;
 use super::router_state::{ReplicaQuery, RouterState};
 use axum::{Json, extract::State, http::StatusCode, response::IntoResponse};
+use pg_ha_core::cluster::{MemberRole, MemberState};
 use serde_json::json;
 
+/// The body every health check returns, 200 and 503 alike. `reason` is null
+/// on 200 and a fixed code on 503; `lag_limit_bytes` is the `?lag=` of
+/// `/replica`, null otherwise.
+fn health_body(
+    s: &crate::state::NodeState,
+    lag_limit: Option<u64>,
+    reason: Option<&str>,
+) -> serde_json::Value {
+    json!({
+        "name": s.name,
+        "role": s.role.as_str(),
+        "state": s.state.as_str(),
+        "timeline": s.timeline,
+        "wal_position": lsn_opt(s.wal_position),
+        "replication_lag_bytes": s.replication_lag,
+        "lag_limit_bytes": lag_limit,
+        "reason": reason,
+    })
+}
+/// 200 when `reason` is `None`, else 503 with the reason code.
+fn health_response(
+    s: &crate::state::NodeState,
+    lag_limit: Option<u64>,
+    reason: Option<&str>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let status = if reason.is_none() {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (status, Json(health_body(s, lag_limit, reason)))
+}
 /// GET /primary, GET /, GET /read-write
 /// Returns 200 if this node is the primary with the leader lock.
 pub(crate) async fn health_primary(State(state): State<RouterState>) -> impl IntoResponse {
-    let s: tokio::sync::RwLockReadGuard<'_, crate::state::NodeState> = state.app.read().await;
-    if s.is_primary_with_lock() {
-        (
-            StatusCode::OK,
-            Json(json!({
-                "state": "running",
-                "role": "primary",
-                "timeline": s.timeline,
-                "wal_position": s.wal_position,
-            })),
-        )
+    let s = state.app.read().await;
+    let reason = if s.is_primary_with_lock() {
+        None
+    } else if let Some(reason) = process_block(&s) {
+        Some(reason)
+    } else if s.shutting_down
+        && s.is_leader
+        && s.role == MemberRole::Primary
+        && s.pg_in_recovery == Some(false)
+    {
+        Some("shutting_down")
     } else {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({
-                "state": s.state.as_str(),
-                "role": s.role.as_str(),
-            })),
-        )
-    }
+        Some("not_primary")
+    };
+    health_response(&s, None, reason)
 }
-
-/// Why `/replica` is 503 while the cluster is leaderless and stuck.
-pub(crate) const LEADERLESS_STUCK_REASON: &str = "cluster has no leader and the election is stuck";
 /// Where an operator is sent while the election is stuck.
 const ELECTION_STUCK_HINT: &str = "pg-ha-ctl recover";
 /// `/cluster` `election` object: whether this node sees the cluster stuck
-/// without a leader, and whether its own votes are refused.
+/// without a leader, and whether its own votes are refused. `hint` is null
+/// unless the cluster is stuck.
 fn election_json(s: &crate::state::NodeState) -> serde_json::Value {
-    let mut election = json!({
+    json!({
         "stalled": s.election_stalled,
         "leaderless_stuck": s.leaderless_stuck,
-    });
-    if s.leaderless_stuck {
-        election["hint"] = json!(ELECTION_STUCK_HINT);
+        "hint": s.leaderless_stuck.then_some(ELECTION_STUCK_HINT),
+    })
+}
+/// `pg_not_running` when the PostgreSQL process is down; `pg_not_ready` when
+/// it is alive but its advertised state is not `running` (starting, or a
+/// server pg-ha cannot vouch for).
+fn process_block(s: &crate::state::NodeState) -> Option<&'static str> {
+    if s.state == MemberState::Running {
+        None
+    } else if s.pg_running {
+        Some("pg_not_ready")
+    } else {
+        Some("pg_not_running")
     }
-    election
+}
+/// Why this node is not a healthy replica, in the order the checks apply.
+/// Shared by `/replica`, `/sync` and `/async`.
+fn replica_block(s: &crate::state::NodeState) -> Option<&'static str> {
+    if let Some(reason) = process_block(s) {
+        Some(reason)
+    } else if s.role != MemberRole::Replica || s.pg_in_recovery != Some(true) {
+        Some("not_replica")
+    } else if s.rewind_check {
+        Some("rewind_check_pending")
+    } else if s.leaderless_stuck {
+        Some("leaderless_stuck")
+    } else {
+        None
+    }
 }
 /// GET /replica?lag=<max_lag_bytes>
 /// Returns 200 if this node is a healthy replica (optionally with lag check).
@@ -53,107 +104,42 @@ pub(crate) async fn health_replica(
     ApiQuery(params): ApiQuery<ReplicaQuery>,
 ) -> impl IntoResponse {
     let s = state.app.read().await;
-
-    if !s.is_healthy_replica() {
-        let mut body = json!({
-            "state": s.state.as_str(),
-            "role": s.role.as_str(),
-        });
-        if s.leaderless_stuck {
-            body["reason"] = json!(LEADERLESS_STUCK_REASON);
-        }
-        return (StatusCode::SERVICE_UNAVAILABLE, Json(body));
-    }
-
-    if s.is_noloadbalance() {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({
-                "role": "replica",
-                "reason": "noloadbalance",
-            })),
-        );
-    }
-
-    // Check lag threshold if specified. Fail-open: an unknown lag (no
-    // leader record, missing position) never rejects; only a known lag above
-    // the limit does.
-    if let Some(max_lag) = params.lag
-        && let Some(lag) = s.replication_lag
-        && lag > max_lag
-    {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({
-                "role": "replica",
-                "lag": lag,
-                "max_lag": max_lag,
-                "reason": "lag exceeds threshold",
-            })),
-        );
-    }
-
-    (
-        StatusCode::OK,
-        Json(json!({
-            "state": "running",
-            "role": "replica",
-            "timeline": s.timeline,
-            "wal_position": s.wal_position,
-            "lag": s.replication_lag,
-        })),
-    )
+    // Fail-open: an unknown lag (no leader record, missing position) never
+    // rejects; only a known lag above the limit does.
+    let lag_exceeded = matches!(
+        (params.lag, s.replication_lag),
+        (Some(max), Some(lag)) if lag > max
+    );
+    let reason = replica_block(&s).or(if s.is_noloadbalance() {
+        Some("noloadbalance")
+    } else if lag_exceeded {
+        Some("lag_exceeds_threshold")
+    } else {
+        None
+    });
+    health_response(&s, params.lag, reason)
 }
-
 /// GET /health
 /// Returns 200 if the PostgreSQL process is running, whatever its HA role.
 pub(crate) async fn health_check(State(state): State<RouterState>) -> impl IntoResponse {
     let s = state.app.read().await;
-    if s.pg_running {
-        (
-            StatusCode::OK,
-            Json(json!({
-                "state": "running",
-                "role": s.role.as_str(),
-            })),
-        )
-    } else {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({
-                "state": s.state.as_str(),
-                "role": s.role.as_str(),
-            })),
-        )
-    }
+    let reason = (!s.pg_running).then_some("pg_not_running");
+    health_response(&s, None, reason)
 }
-
 /// GET /liveness
 /// Returns 200 if the HA loop has executed within the TTL period.
 pub(crate) async fn liveness(State(state): State<RouterState>) -> impl IntoResponse {
     let s = state.app.read().await;
-    if s.is_live() {
-        StatusCode::OK
-    } else {
-        StatusCode::SERVICE_UNAVAILABLE
-    }
+    let reason = (!s.is_live()).then_some("ha_loop_stalled");
+    health_response(&s, None, reason)
 }
-
 /// GET /standby-leader
 /// Returns 200 only if this node is a standby leader.
 pub(crate) async fn health_standby_leader(State(state): State<RouterState>) -> impl IntoResponse {
     let s = state.app.read().await;
-    if s.is_standby_leader() {
-        (StatusCode::OK, Json(json!({"role": "standby_leader"}))).into_response()
-    } else {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({"role": s.role.as_str()})),
-        )
-            .into_response()
-    }
+    let reason = (!s.is_standby_leader()).then_some("not_standby_leader");
+    health_response(&s, None, reason)
 }
-
 /// 从 DCS /sync 判断该节点是否是同步备库
 async fn is_sync_standby(state: &RouterState, node_name: &str) -> bool {
     let Some(dcs) = state.app.dcs() else {
@@ -167,57 +153,41 @@ async fn is_sync_standby(state: &RouterState, node_name: &str) -> bool {
         Err(_) => false,
     }
 }
-
 /// GET /synchronous, GET /sync
 /// Returns 200 if this node is a synchronous standby.
 pub(crate) async fn health_sync(State(state): State<RouterState>) -> impl IntoResponse {
-    let s = state.app.read().await;
-    let name = s.name.clone();
-    let healthy = s.is_healthy_replica();
-    let role = s.role.as_str();
-    drop(s);
+    let name = state.app.read().await.name.clone();
     let is_sync = is_sync_standby(&state, &name).await;
-    if healthy && is_sync {
-        (StatusCode::OK, Json(json!({"role": "sync_standby"}))).into_response()
-    } else {
-        (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"role": role}))).into_response()
-    }
+    let s = state.app.read().await;
+    let reason = replica_block(&s).or((!is_sync).then_some("not_sync_standby"));
+    health_response(&s, None, reason)
 }
-
 /// GET /asynchronous, GET /async
 /// Returns 200 if this node is an asynchronous standby.
 pub(crate) async fn health_async(State(state): State<RouterState>) -> impl IntoResponse {
-    let s = state.app.read().await;
-    let name = s.name.clone();
-    let healthy = s.is_healthy_replica();
-    let role = s.role.as_str();
-    drop(s);
+    let name = state.app.read().await.name.clone();
     let is_sync = is_sync_standby(&state, &name).await;
-    if healthy && !is_sync {
-        (StatusCode::OK, Json(json!({"role": "async_standby"}))).into_response()
-    } else {
-        (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"role": role}))).into_response()
-    }
+    let s = state.app.read().await;
+    let reason = replica_block(&s).or(is_sync.then_some("is_sync_standby"));
+    health_response(&s, None, reason)
 }
-
-/// GET /patroni — Full node status (compatible with Patroni response format)
+/// GET /node — Full status of this node
 pub(crate) async fn node_status(State(state): State<RouterState>) -> impl IntoResponse {
     let s = state.app.read().await;
     Json(json!({
-        "state": s.state.as_str(),
-        "role": s.role.as_str(),
-        "scope": s.scope,
         "name": s.name,
+        "scope": s.scope,
+        "role": s.role.as_str(),
+        "state": s.state.as_str(),
         "timeline": s.timeline,
-        "wal_position": s.wal_position,
-        "replication_lag": s.replication_lag,
+        "wal_position": lsn_opt(s.wal_position),
+        "replication_lag_bytes": s.replication_lag,
         "paused": s.is_paused,
         "pending_restart": s.pending_restart,
         "pg_in_recovery": s.pg_in_recovery,
         "tags": s.tags,
     }))
 }
-
 /// The `sync` object of `GET /cluster`, from a fresh `/sync` read.
 ///
 /// `kind` is `priority` or `quorum`; `voters` are the names in `/sync`;
@@ -257,7 +227,7 @@ fn recovery_json(r: Option<&pg_ha_core::cluster::Recovery>) -> serde_json::Value
         "lost": r.lost,
         "timeline_loss": r.timeline_loss,
         "named_online": r.named_online,
-        "expires_in_s": r.expire_at_ms.map(|at| at.saturating_sub(now) / 1000),
+        "expires_in_ms": r.expire_at_ms.map(|at| at.saturating_sub(now)),
     })
 }
 /// GET /cluster — Cluster members summary with cascade topology
@@ -289,6 +259,7 @@ pub(crate) async fn get_cluster(State(state): State<RouterState>) -> impl IntoRe
         "members": [],
         "sync": null,
         "election": election_json(&s),
+        "recovery": null,
     }))
     .into_response()
 }

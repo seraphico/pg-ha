@@ -4,6 +4,7 @@ use axum::{Json, extract::State, http::StatusCode, response::IntoResponse};
 use serde_json::json;
 
 use super::error::ApiError;
+use super::fmt::{lsn_opt, rfc3339_utc};
 use super::router_state::RouterState;
 
 // ─────────────────── Observability Endpoints ───────────────────
@@ -62,13 +63,30 @@ pg_ha_is_paused {is_paused}
 }
 
 /// GET /history — JSON array of cluster history events (oldest first), read
-/// from the DCS `/history` key. `[]` without a DCS handle.
+/// from the DCS `/history` key. `[]` without a DCS handle. Each entry has
+/// all seven keys: `timestamp` is RFC 3339 UTC and `lsn` is `X/Y` or null.
 pub(crate) async fn get_history(State(state): State<RouterState>) -> impl IntoResponse {
     let Some(dcs) = state.app.dcs() else {
         return Json(json!([])).into_response();
     };
     match dcs.read_history().await {
-        Ok((entries, _version)) => Json(json!(entries)).into_response(),
+        Ok((entries, _version)) => {
+            let entries: Vec<_> = entries
+                .iter()
+                .map(|e| {
+                    json!({
+                        "timestamp": rfc3339_utc(e.timestamp),
+                        "event_type": e.event_type,
+                        "old_leader": e.old_leader,
+                        "new_leader": e.new_leader,
+                        "reason": e.reason,
+                        "timeline": e.timeline,
+                        "lsn": lsn_opt(e.lsn),
+                    })
+                })
+                .collect();
+            Json(entries).into_response()
+        }
         Err(e) => ApiError::dcs_unavailable(format!("failed to read /history from the DCS: {e}"))
             .into_response(),
     }

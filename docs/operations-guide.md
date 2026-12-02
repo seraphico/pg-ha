@@ -11,23 +11,23 @@
 curl -s http://localhost:8008/cluster | jq .
 ```
 
-响应来自 `CascadeManager::build_cascade_topology`。角色是小写（`primary` / `replica` / `standby_leader`），与 `/patroni` 和健康检查响应体里的 `role` 是同一套字符串。Primary 没有 `upstream`。带 `tags.replicatefrom` 的副本会多一个 `replicatefrom` 字段；上游不健康时 `upstream` 回退到当前 leader。
+响应来自 `CascadeManager::build_cascade_topology`。角色是小写（`primary` / `replica` / `standby_leader`），与 `/node` 和健康检查响应体里的 `role` 是同一套字符串。Primary 的 `upstream` 为 `null`。每个成员总有 `replicatefrom`：带 `tags.replicatefrom` 的副本是该标签的值，其余为 `null`；上游不健康时 `upstream` 回退到当前 leader。
 
 ```json
 {
   "scope": "prod-cluster",
   "members": [
-    {"name": "node1", "role": "primary", "upstream": null},
-    {"name": "node2", "role": "replica", "upstream": "node1"},
-    {"name": "node3", "role": "replica", "upstream": "node1"}
+    {"name": "node1", "role": "primary", "upstream": null, "replicatefrom": null},
+    {"name": "node2", "role": "replica", "upstream": "node1", "replicatefrom": null},
+    {"name": "node3", "role": "replica", "upstream": "node1", "replicatefrom": null}
   ],
   "sync": null,
-  "election": {"stalled": false, "leaderless_stuck": false},
+  "election": {"stalled": false, "leaderless_stuck": false, "hint": null},
   "recovery": null
 }
 ```
 
-`/cluster` 另有三个字段：`sync`（每次请求都重新读 DCS `/sync`）、`election`（见「Replica 检查」）和 `recovery`（未过期的 quorum 恢复授权，见 `pg-ha-ctl recover`；没有授权时为 `null`）。DCS 读失败时 `members` 为空数组，`sync` 为 `null`，且没有 `recovery` 字段。`sync` 的例子：
+`/cluster` 另有三个字段：`sync`（每次请求都重新读 DCS `/sync`）、`election`（见「Replica 检查」）和 `recovery`（未过期的 quorum 恢复授权，见 `pg-ha-ctl recover`；没有授权时为 `null`）。DCS 读失败时 `members` 为空数组，`sync` 和 `recovery` 为 `null`。`sync` 的例子：
 ```json
 "sync": {"kind": "quorum", "voters": ["node2", "node3"], "quorum": 2, "n": 1, "settled": false}
 ```
@@ -37,21 +37,21 @@ curl -s http://localhost:8008/cluster | jq .
 - `n`：PostgreSQL 实际生效的 `ANY n`（leader 的 Quorum 执行器上一轮从 `SHOW synchronous_standby_names` 读到）。**只有 leader 节点的 `/cluster` 有这个值**，其它节点、`priority`、leader 还没读过 SHOW 时为 `null`。
 - `settled`：`q == |voters| - n`，且 `n >= 1`（有投票节点而 `n` 还是 0，说明 PostgreSQL 还没切到 `ANY`，也算未就绪）。`false` 而 `n` 仍为 0 表示 PostgreSQL 还没切到 `ANY`（刚启用 quorum 时），`/sync` 里已经是低的 `q`，候选能赢得投票；`false` 而 `n >= 1` 表示 `q` 还没放宽，此时没有候选能赢得投票（见「同步复制」的已知限制）。`n` 未知时为 `null`。只有 leader 会读 `n`，所以其它节点和没有 leader 的集群上 `settled` 都是 `null`，要自己比较 `quorum` 和 `voters` 的个数。
 脚本要等 quorum 就绪，就轮询 leader 的 `/cluster`，直到 `sync.settled` 为 `true`。
-节点自己的运行状态、timeline、WAL、lag、暂停和待重启标志在 **本节点** 的 `/patroni` 上，不在 `/cluster` 里：
+节点自己的运行状态、timeline、WAL、lag、暂停和待重启标志在 **本节点** 的 `/node` 上，不在 `/cluster` 里：
 
 ```bash
-curl -s http://localhost:8008/patroni | jq .
+curl -s http://localhost:8008/node | jq .
 ```
 
 ```json
 {
-  "state": "running",
-  "role": "primary",
-  "scope": "prod-cluster",
   "name": "node1",
+  "scope": "prod-cluster",
+  "role": "primary",
+  "state": "running",
   "timeline": 1,
-  "wal_position": 12345678,
-  "replication_lag": 0,
+  "wal_position": "0/BC614E",
+  "replication_lag_bytes": 0,
   "paused": false,
   "pending_restart": false,
   "pg_in_recovery": false,
@@ -69,11 +69,11 @@ curl -s http://localhost:8008/patroni | jq .
 }
 ```
 
-`timeline`、`wal_position`、`replication_lag` 由 HA 循环每个 cycle 更新。`replication_lag`（字节）= leader 最后发布的 `wal_position` 减本节点的 `wal_position`，最小为 0；主库为 0。副本没有 leader 记录、任一侧位置缺失、或 PostgreSQL 未运行时为 `null`（未知，不是 0），`timeline` 在 PostgreSQL 未运行时同样为 `null`。注意：leader 的位置每个 `loop_wait` 才刷新一次，写入很重时 lag 偏小，最多约少一个 `loop_wait` 的 WAL；它衡量副本已**收到**的 WAL（`max(receive, replay)`），不是已应用的。
+`timeline`、`wal_position`、`replication_lag_bytes` 由 HA 循环每个 cycle 更新。`wal_position` 是 `%X/%X` 形式的字符串（`pg_lsn` 写法），未知时为 `null`。`replication_lag_bytes`（字节）= leader 最后发布的 `wal_position` 减本节点的 `wal_position`，最小为 0；主库为 0。副本没有 leader 记录、任一侧位置缺失、或 PostgreSQL 未运行时为 `null`（未知，不是 0），`timeline` 在 PostgreSQL 未运行时同样为 `null`。注意：leader 的位置每个 `loop_wait` 才刷新一次，写入很重时 lag 偏小，最多约少一个 `loop_wait` 的 WAL；它衡量副本已**收到**的 WAL（`max(receive, replay)`），不是已应用的。
 
-所有接口返回的 `role` / `state` 都是小写（多个单词用 snake_case，如 `standby_leader`），`/patroni`、`/cluster`、`/health` 等的 503 响应体和 `/metrics` 标签用同一套字符串。旧版本的 `/patroni` 返回 `Primary`、`Replica`、`Running` 这类首字母大写的写法；这是破坏性变更，依赖旧写法的外部脚本需要改成小写。
+所有接口返回的 `role` / `state` 都是小写（多个单词用 snake_case，如 `standby_leader`），`/node`、`/cluster`、`/health` 等的响应体和 `/metrics` 标签用同一套字符串。旧版本的 `/patroni` 返回 `Primary`、`Replica`、`Running` 这类首字母大写的写法；这是破坏性变更，依赖旧写法的外部脚本需要改成小写。
 
-健康检查（`/primary`、`/replica`、`/health`、`/liveness`、`/standby-leader`、`/sync`、`/async`、`/cluster`、`/patroni`、`/metrics`、`/history`）和 `/wal`（quorum 投票时节点之间读取的实时 WAL 位置，见「法定人数同步复制」）不要求认证。`/switchover`（含 `DELETE`）、`/failover`、`/restart`、`/reinitialize`、`/config`、`/recovery`（`GET` / `POST` / `DELETE`，`pg-ha-ctl recover` 使用）以及 `POST /vote`（quorum 投票请求，节点之间用本节点的 REST 凭据发送）在 YAML 里设置了 `restapi.username` 和 `restapi.password` 时要求 HTTP Basic Auth（REST 开启 mTLS 时还要求客户端证书）。`/` 和 `/read-write` 是 `/primary` 的别名。Docker 入口默认用户名 `admin`、密码 `secret`。
+健康检查（`/primary`、`/replica`、`/health`、`/liveness`、`/standby-leader`、`/sync`、`/async`、`/cluster`、`/node`、`/metrics`、`/history`）和 `/wal`（quorum 投票时节点之间读取的实时 WAL 位置，见「法定人数同步复制」）不要求认证。`/switchover`（含 `DELETE`）、`/failover`、`/restart`、`/reinitialize`、`/config`、`/recovery`（`GET` / `POST` / `DELETE`，`pg-ha-ctl recover` 使用）以及 `POST /vote`（quorum 投票请求，节点之间用本节点的 REST 凭据发送）在 YAML 里设置了 `restapi.username` 和 `restapi.password` 时要求 HTTP Basic Auth（REST 开启 mTLS 时还要求客户端证书）。`/` 和 `/read-write` 是 `/primary` 的别名。Docker 入口默认用户名 `admin`、密码 `secret`。
 
 > **TLS / HTTPS**：下面的示例用 `http://`，是 REST API 的默认明文形态。配置了 `restapi.tls`（`cert` + `key`）后，REST API 改为 HTTPS，所有示例请把 `http://` 换成 `https://`，并用 `--cacert <ca.crt>` 提供信任根；开启 mTLS（`require_client_cert: true`）时还需 `--cert <client.crt> --key <client.key>`。代理探活 `/primary` 和 `/replica` 使用同一套材料：HTTPS 时信任 `ca_cert`，mTLS 时出示本节点自己的服务端证书。**Basic Auth 凭据只有在启用 TLS 后才在传输中受保护**——明文 HTTP 下凭据与管理命令都以明文传输，生产环境请为 REST API 启用 TLS（配置见部署指南的「REST API TLS / mTLS」）。
 
@@ -85,7 +85,7 @@ curl -s http://localhost:8008/patroni | jq .
 ```
 - `code` 是下表里固定的 snake_case 字符串，脚本应该按它判断。以后可能新增 code，已有 code 的含义不变。`message` 给人看，版本之间可能变。`details` 是带结构化数据的对象，或 `null`。
 - 它取代了原来的 `{"error": "..."}`（`/config`、`/wal`、`/vote`、`/history`、`401`）和 `{"status": "rejected" | "error", "message": "..."}`（管理命令），以及未知路由（`404`）、方法不对（`405`）、请求体格式错误或 `/replica?lag=` 取值错误时的空响应体或纯文本。管理命令被接受时仍是 `200` 加 `{"status": "accepted", "message": "..."}`。
-- 健康检查（`/primary`、`/`、`/read-write`、`/replica`、`/health`、`/liveness`、`/standby-leader`、`/sync`、`/synchronous`、`/async`、`/asynchronous`）的 `503` 不是错误，响应体不变。`401` 仍带 `WWW-Authenticate: Basic realm="pg-ha"` 头。
+- 健康检查（`/primary`、`/`、`/read-write`、`/replica`、`/health`、`/liveness`、`/standby-leader`、`/sync`、`/synchronous`、`/async`、`/asynchronous`）的 `503` 不是错误，响应体是下面「REST 响应形状」里的固定形状。`401` 仍带 `WWW-Authenticate: Basic realm="pg-ha"` 头。
 - HTTP 状态码遵守 RFC 9110。除下表注明的以外都与之前一致。
 
 | `code` | HTTP | 含义 |
@@ -109,6 +109,45 @@ curl -s http://localhost:8008/patroni | jq .
 | `internal` | 500 | 预留给意外的服务端错误；目前没有处理函数返回它 |
 
 Basic Auth 现在用常量时间比较用户名和密码。没有文档说明的 `Authorization: Bearer <base64(user:password)>` 写法已删除，请用 `Authorization: Basic <base64(user:password)>`（`curl -u`、`pg-ha-ctl --username` 和节点之间的投票调用本来就是这种写法）。
+
+### REST 响应形状
+
+**破坏性变更（v0.2.0）。** 健康检查、`/node`、`/cluster` 和 `/history` 的响应体现在是固定形状：键总是齐全，没有值时是 `null`，不会省略键。脚本可以直接按键取值。
+
+- `/patroni` 已删除，没有别名，请求它得到 `404` 错误对象。改用 `/node`。
+- 字段改名：`/node` 的 `replication_lag` 改为 `replication_lag_bytes`；健康检查里的 `lag` 改为 `replication_lag_bytes`；`/replica?lag=N` 的上限在 `lag_limit_bytes` 里回显（原来的 `max_lag`）。
+- LSN 是字符串，写法与 PostgreSQL 的 `pg_lsn` 一致（`%X/%X`，大写十六进制，如 `"0/3039"`），未知时为 `null`。适用于 `/node` 和健康检查的 `wal_position`，以及 `/history` 的 `lsn`。`/wal` 和 `/vote` 不变，`wal_position` 仍是数字。
+- `/history` 的 `timestamp` 是 RFC 3339 UTC 字符串（如 `2026-11-26T06:20:29Z`），不再是 Unix 秒数。DCS 里存的历史记录格式不变。
+- `/cluster` 的 `recovery.expires_in_s` 改为 `expires_in_ms`，单位毫秒；`GET /recovery` 对同一个授权仍用 `expires_in_s`（秒）。`/cluster` 的每个成员总有 `replicatefrom`，`election` 总有 `hint`，DCS 读失败时也有 `recovery`（`null`）。
+- 11 条健康检查（`/primary`、`/`、`/read-write`、`/replica`、`/health`、`/liveness`、`/standby-leader`、`/sync`、`/synchronous`、`/async`、`/asynchronous`）用同一个响应体，200 和 503 形状相同：
+```json
+{
+  "name": "node1",
+  "role": "primary",
+  "state": "running",
+  "timeline": 1,
+  "wal_position": "0/BC614E",
+  "replication_lag_bytes": 0,
+  "lag_limit_bytes": null,
+  "reason": null
+}
+```
+
+`name`、`role`、`state` 取自本节点的当前状态（`role`、`state` 是小写字符串）。`timeline` 是数字或 `null`，`wal_position` 是字符串或 `null`，`replication_lag_bytes` 的含义见上文，未知时为 `null`（仍可能是 200）。`lag_limit_bytes` 只有 `/replica?lag=N` 带了参数才有值。`reason` 在 200 时为 `null`，503 时是下表里固定的代码，脚本应该按它判断；以后可能新增代码，已有代码的含义不变。同一路由按表中顺序检查，先匹配的先返回。
+
+| 路由 | 503 的 `reason`（按检查顺序） |
+|---|---|
+| `/primary`、`/`、`/read-write` | `pg_not_running`、`pg_not_ready`、`shutting_down`（关停期间）、`not_primary`（没有 leader 锁、角色不是 primary，或观测到在恢复中或未知） |
+| `/replica` | `pg_not_running`、`pg_not_ready`、`not_replica`、`rewind_check_pending`、`leaderless_stuck`、`noloadbalance`（标签）、`lag_exceeds_threshold`（`?lag=N` 且已知 lag 大于 N） |
+| `/health` | `pg_not_running` |
+| `/liveness` | `ha_loop_stalled`（HA 循环在 `ttl` 内没有运行） |
+| `/standby-leader` | `not_standby_leader` |
+| `/sync`、`/synchronous` | `pg_not_running`、`pg_not_ready`、`not_replica`、`rewind_check_pending`、`leaderless_stuck`、`not_sync_standby` |
+| `/async`、`/asynchronous` | `pg_not_running`、`pg_not_ready`、`not_replica`、`rewind_check_pending`、`leaderless_stuck`、`is_sync_standby` |
+
+`pg_not_running` 表示 PostgreSQL 进程没有运行；`pg_not_ready` 表示进程在运行，但 `state` 不是 `running`（正在启动，或 pg-ha 无法确认它的状态），这时 `/health` 仍是 200。
+没有 DCS 句柄或读 DCS 失败时，`/sync` 总是 503（`not_sync_standby`），`/async` 仍可能是 200（现有行为，对 `/sync` 保持 fail-closed）。
+
 ### Primary 检查
 
 ```bash
@@ -116,7 +155,7 @@ Basic Auth 现在用常量时间比较用户名和密码。没有文档说明的
 curl -s -o /dev/null -w "%{http_code}" http://localhost:8008/primary
 # 200 → Primary, 503 → 不是 Primary
 
-# 带详情
+# 带详情（固定形状的响应体，见「REST 响应形状」）
 curl -s http://localhost:8008/primary | jq .
 ```
 
@@ -130,15 +169,15 @@ curl -s -o /dev/null -w "%{http_code}" http://localhost:8008/replica
 # 带 lag 阈值检查（单位：字节）
 curl -s http://localhost:8008/replica?lag=1048576 | jq .
 # 已知 lag 超过 1MB 时返回 503
-# lag 未知（没有 leader 记录或位置缺失，如 failover 期间）时仍返回 200，响应里 "lag": null（fail-open）
+# lag 未知（没有 leader 记录或位置缺失，如 failover 期间）时仍返回 200，响应里 "replication_lag_bytes": null（fail-open）
 ```
-**集群没有 leader 且选举卡住时**，`/replica` 返回 503，响应里带 `"reason": "cluster has no leader and the election is stuck"`，代理会把这个节点移出只读池。普通 failover 期间（leader 锁缺失几秒）`/replica` 保持 200，不会出现这个原因。只有下面三种情况之一才算卡住：
+**集群没有 leader 且选举卡住时**，`/replica` 返回 503，响应里带 `"reason": "leaderless_stuck"`，代理会把这个节点移出只读池。普通 failover 期间（leader 锁缺失几秒）`/replica` 保持 200，不会出现这个原因。`/sync` 和 `/async` 在这种状态下同样以 `leaderless_stuck` 返回 503。只有下面三种情况之一才算卡住：
 
 - 集群没有 leader 已经满一个锁 `ttl`；
 - 本节点作为候选连续两次投票被拒绝（`InsufficientVotes`、`HigherTimeline`、`BehindPeer`；对方是可写主库这类等一等就会好的拒绝不算）；
 - DCS 连续读失败满一个 `ttl`（只失败一次不算）。
 
-出现新的 leader 后下一个周期（最多 `loop_wait`）就清除，`/replica` 恢复 200。`/primary`、`/health`、`/sync`、`/async` 不受影响。`GET /cluster` 里的 `election` 对象给出这个节点的判断：`stalled`（本节点最近两次投票都被拒绝）、`leaderless_stuck`（上面三种情况之一），卡住时还有 `hint`，值为 `pg-ha-ctl recover`，指向本指南「场景 4b」的恢复流程（`recover` 不带参数只读）。
+出现新的 leader 后下一个周期（最多 `loop_wait`）就清除，`/replica` 恢复 200。`/primary` 和 `/health` 不受影响。`GET /cluster` 里的 `election` 对象给出这个节点的判断：`stalled`（本节点最近两次投票都被拒绝）、`leaderless_stuck`（上面三种情况之一），`hint` 卡住时值为 `pg-ha-ctl recover`，否则为 `null`，指向本指南「场景 4b」的恢复流程（`recover` 不带参数只读）。
 
 ### 同步 / 异步备库检查
 
@@ -166,7 +205,7 @@ curl -s http://localhost:8008/health | jq .
 curl -s -o /dev/null -w "%{http_code}" http://localhost:8008/liveness
 
 # 节点完整状态
-curl -s http://localhost:8008/patroni | jq .
+curl -s http://localhost:8008/node | jq .
 ```
 
 ### Prometheus 指标
@@ -751,7 +790,7 @@ quorum 模式下，leader 在下列情况出现时输出 WARN，情况持续时�
 
 - 任意节点的 `GET /cluster` 里没有 role 为 `primary` 的成员，并且 `sync.kind` 为 `"quorum"`，`sync.quorum` 大于等于 `sync.voters` 里的名字数。非 leader 节点上 `sync.n` 和 `sync.settled` 都是 `null`（只有 leader 会读 `n`），所以要自己比较 `quorum` 和 `voters`。
 - 候选节点每 60 秒输出一条 ERROR：`The cluster has no leader and this candidate cannot collect enough votes (quorum vote refused: InsufficientVotes { got: .., need: .. }); /sync has q=<q> over voters [..]. Voters that cannot answer: ..`。`q >= |V|` 时第一次被拒就输出；`q < |V|` 时从连续第二次被拒开始输出。
-- 备库的 `/replica` 返回 503，带原因 `cluster has no leader and the election is stuck`（见「Replica 检查」），`GET /cluster` 里 `election.leaderless_stuck` 为 `true`。
+- 备库的 `/replica` 返回 503，带原因 `leaderless_stuck`（见「Replica 检查」），`GET /cluster` 里 `election.leaderless_stuck` 为 `true`。
 - 如果 `q < |V|`，原因不同：在线并能应答的投票节点少于 `q` 个。投票节点回来、彼此之间 `GET /wal` 通了之后会自己恢复。
 
 没用的操作（从代码得出，重启一项有容器测试佐证）：重启任意节点上的 pg-ha 或 PostgreSQL；重启旧主（容器测试里 214 秒后集群仍然没有主库，`/sync` 不变）；`POST /failover`（指定 candidate 时返回 409，不指定时投票仍然拒绝）；`POST /switchover`（需要 leader）；用 `PUT` / `PATCH /config` 改成别的 `synchronous_mode`（执行器只在 leader 上运行，而带投票节点的 quorum `/sync` 会让投票和成员规则一直生效，不管模式写什么）。`/sync` 只有 leader 会写（不变量 [C2](invariants.md)）。没有任何 REST 端点或 CLI 命令写 `/sync`。投票节点永久丢失时有用的是下面的 `pg-ha-ctl recover`：它写一次性的 `/recovery` 授权，不写 `/sync`。
@@ -813,7 +852,7 @@ $ pg-ha-ctl --endpoint http://node1:8008 recover --lost node5 --digest 64e578423
 [200] quorum recovery authorized: node1 may be promoted, accepting the loss of commits that only node5 may hold; the grant expires in 15 s
 node1 is the primary (5 s after the grant)
 ```
-2. `recover --lost node5 --digest <digest>` 在你调用的节点上重新评估，只有点名的集合等于当前无法计票的投票节点、digest 等于当前算出的值时才执行（LSN 不在 digest 里，投票时会重新读）。随后写一次性的 DCS 键 `/recovery`（只能创建、TTL 等于 leader 锁 TTL，默认 15 秒），并最多等 60 秒直到 `GET /cluster` 显示候选成为主库（`--no-wait` 不等）。已有授权时再次执行会被拒绝（退出码 4，「already authorized」）；`recover --cancel` 删除未使用的授权。`GET /cluster` 在授权有效期内显示 `recovery`（`candidate`、`lost`、`timeline_loss`、`expires_in_s`），`/history` 以 `quorum_recovery` 记录这次晋升，原因形如 `quorum recovery: accepted loss of node5; timeline loss: no`。
+2. `recover --lost node5 --digest <digest>` 在你调用的节点上重新评估，只有点名的集合等于当前无法计票的投票节点、digest 等于当前算出的值时才执行（LSN 不在 digest 里，投票时会重新读）。随后写一次性的 DCS 键 `/recovery`（只能创建、TTL 等于 leader 锁 TTL，默认 15 秒），并最多等 60 秒直到 `GET /cluster` 显示候选成为主库（`--no-wait` 不等）。已有授权时再次执行会被拒绝（退出码 4，「already authorized」）；`recover --cancel` 删除未使用的授权。`GET /cluster` 在授权有效期内显示 `recovery`（`candidate`、`lost`、`timeline_loss`、`named_online`、`expires_in_ms`），`/history` 以 `quorum_recovery` 记录这次晋升，原因形如 `quorum recovery: accepted loss of node5; timeline loss: no`。
 3. 只有被点名的候选使用授权，且仅在 leader 锁空闲、`/sync` 和 `/timeline` 与解释时一致时使用。它重新跑一轮 `POST /vote`：点名集合之外的每个投票节点都要应答，在同一 timeline 上且没有更靠前，任何地方都没有可写主库；被点名但仍然应答的节点也会被检查，若它更靠前就拒绝投票。新主在 `pg_ctl promote` 之前把 `synchronous_standby_names` 设为 `ANY 1 (在场的投票节点)`。任何一次拿到 leader 锁都会删除授权。候选若挂掉，授权在 TTL 后过期，再次解释会得到新的 digest。
 **丢失的含义。** 只有被点名的投票节点持有、且在 quorum 下已确认的提交会被放弃。丢失的投票节点数不超过 `|V| - q - 1` 时不会丢提交；解释里的 `risk.possible` 告诉你属于哪种情况。丢失的节点如果回来，会被 `pg_rewind` 回到新主的历史，只有它持有的行会消失（容器测试用真实 PostgreSQL 验证）。已死主库当时生效的 `n` 不存在 DCS 里；它的 `postgresql.auto.conf` 可能显示这个值，只能当作提示，因为在写文件和 reload 之间崩溃会让它差一步。
 **所有投票节点在线且 `q >= |V|`。** 正常投票需要 `q` 个其它投票节点，`q >= |V|` 时不管多少节点应答都通不过；本来由已死的主库放宽 `q`。它回不来时，`recover` 只在这一种状态下提供出路：所有投票节点应答、没有可写主库、投票永远通不过。它点名一个在线投票节点（位置最低的那个）作为放弃对象（`risk.named_online`，解释里写 `online voter given up: node4`）。可能丢的东西：任何投票节点持有的、已确认的提交都不会丢。候选是最靠前的投票节点，在它的 timeline 上应答的其它投票节点持有的都是它 WAL 的前缀；投票会重新读位置，被点名的节点（或任何投票节点）更靠前时以 `BehindPeer` / `HigherTimeline` 拒绝，所以只有被点名节点持有的提交不会被悄悄丢掉。没有任何投票节点持有过的提交（`/sync` 异步期间确认的）本来就不受 quorum 保护，与任何一次故障切换相同。其它场景的规则不变：被点名但本可以被正常计票的在线节点仍被拒绝（`the voters that cannot be counted now are [..], not [..]`），更靠前且不能参选的节点仍会阻止恢复。被点名节点之后的处理：和所有投票节点一样被投票隔离；新主在 `pg_ctl promote` 之前安装的 `ANY 1 (...)` 不包含它（所以它既不能确认也不能卡住最初的写入）；它赢不了选举（它自己的投票仍需要 `q` 个其它投票节点）；它像普通备库一样跟随新主，WAL 分叉时会被 rewind，开始流复制后由 executor 把它加回投票集合。`/history` 记录 `quorum recovery: accepted online voter node4 (...)`，`GET /cluster` 的 `recovery.named_online` 为 `true`。持有候选 WAL 前缀的旧 timeline 投票节点（位置在候选 history 文件里的切换点或之前）和投票时一样计票。由单元测试、HA 循环测试、模型测试（`stuck_q_*`）以及 PG 18.7 的 5 节点容器验证：先 switchover，再在 `/sync` 为 4 个投票节点 `q=4` 时杀掉新主；由 timeline 1 节点给出的解释点名一个在线投票节点，执行后候选升主，61 个已确认 id 缺失 0 个，之后所有节点都以主库的数据流复制。
@@ -975,7 +1014,7 @@ docker stop pg-ha-node1
 
 pg-ha 收到第一个 SIGTERM 或 SIGINT 后（`Ha::graceful_shutdown`）：
 
-1. HA 循环停止。REST API 继续服务，但 `/primary` 从这一刻起一律 503，其他节点的 Proxy 不再把新写路由到本节点；`/patroni`、`/cluster` 照实报告角色和锁，`/liveness` 在 drain 期间会变 503（没有 HA 周期）。Proxy 的监听任务也还在 accept。pg-ha 从此不再启动 PostgreSQL，管理命令（switchover、restart 等）一律被拒绝：`Graceful shutdown in progress; command rejected`。
+1. HA 循环停止。REST API 继续服务，但 `/primary` 从这一刻起一律 503，其他节点的 Proxy 不再把新写路由到本节点；`/node`、`/cluster` 照实报告角色和锁，`/liveness` 在 drain 期间会变 503（没有 HA 周期）。Proxy 的监听任务也还在 accept。pg-ha 从此不再启动 PostgreSQL，管理命令（switchover、restart 等）一律被拒绝：`Graceful shutdown in progress; command rejected`。
 2. 若本节点记为持锁而 leader 租约已经到期（例如本节点被分区），跳过 drain、CHECKPOINT 和删除锁，直接写 `standby.signal` 和标记，再 `pg_ctl stop -m immediate`（ERROR `Leader lease already expired at shutdown; skipping drain, CHECKPOINT and lock release, fencing PostgreSQL (immediate stop)`）。
 3. drain：等待 `shutdown.drain_timeout_secs`（默认 30 秒）。只等待，不会主动关掉已有 TCP。持锁时每个 `loop_wait` 续一次锁，最后一次在 drain 结束时；续锁失败就立即围栏（`immediate` 停库），不 CHECKPOINT、不删除锁。pause 下续锁失败只记 WARN，不围栏，drain 继续。
 4. CHECKPOINT（只在持锁时）和停库，两步合起来必须在最后一次续锁的租约内完成：`ttl − safety_margin`，默认 25 秒，docker 开发集群 10 秒（日志 INFO 写明剩余秒数）。停库先 `pg_ctl stop -m fast`，失败再试一次 `-m immediate`。时间到了还没完成，就丢下剩余步骤，按租约到期围栏（`standby.signal` + rewind 检查标记，再 `-m immediate`），锁不删除，等 TTL 过期。
@@ -1041,7 +1080,7 @@ sudo -u postgres kill -QUIT $(head -1 $PGDATA/postmaster.pid)
 
 ```bash
 # 1. 确认节点是 replica
-curl -s http://node2:8008/patroni | jq .role
+curl -s http://node2:8008/node | jq .role
 # → "replica"
 
 # 2. 停止节点
@@ -1102,7 +1141,7 @@ sudo systemctl start pg-ha
 #    - 以备库启动，开始 streaming replication 追赶数据
 
 # 5. 验证节点状态
-curl -s http://<recovered-node>:8008/patroni | jq .
+curl -s http://<recovered-node>:8008/node | jq .
 # state: "running", role: "replica"
 ```
 
@@ -1162,7 +1201,7 @@ pg_rewind 失败（例如新主上已经回收了需要的 WAL），或 pg_rewin
   ```
 
   PostgreSQL 启动失败时开头是 `Starting PostgreSQL after pg_rewind failed; ...`，其余相同。每个 cycle 的结果是 `PostgreSQL stopped after a pg_rewind failure; operator action required (see the ERROR log)`。`Cause` 取 pg_rewind 输出里的 `error:` / `fatal:` 行（没有这类行时取全部输出），多行用 ` | ` 连接。大小是数据目录下文件的总和，统计限时 2 秒：超时显示 `size unknown`，有读不了的子目录时显示 `at least <大小>`。
-- `/patroni` 的 `state` 为 `stopped`；`/primary`、`/replica` 均为 503；该节点不参选。
+- `/node` 的 `state` 为 `stopped`；`/primary`、`/replica` 均为 503；该节点不参选。
 - PGDATA 里的标记文件：pg_rewind 失败时有 `pg-ha.rewind_failed` 和 `pg-ha.rewind_check`；pg_rewind 成功但随后 PostgreSQL 起不来时只有 `pg-ha.rewind_failed`（`pg-ha.rewind_check` 在 rewind 成功后已删除）。两种情况都没有自动 pg_basebackup（日志里没有 `Running pg_basebackup`）。
 - 其他节点正常服务。
 - 保持期间有人手工启动 PostgreSQL，pg-ha 会再把它停掉。
@@ -1347,7 +1386,7 @@ post|1|900|900
 1. 新主和审计记录：`/history` 里有一条 `quorum_recovery`，日志里新主有 ERROR `Quorum recovery: took the leader lock under the operator's grant; promoting accepts the loss of node5`：
    ```console
    $ curl -s http://localhost:8008/history | jq -c '.[] | select(.event_type=="quorum_recovery")'
-   {"event_type":"quorum_recovery","lsn":100889184,"new_leader":"node1","old_leader":"node2","reason":"quorum recovery: accepted loss of node5; timeline loss: no","timeline":2,"timestamp":1795674029}
+   {"event_type":"quorum_recovery","lsn":"0/6037260","new_leader":"node1","old_leader":"node2","reason":"quorum recovery: accepted loss of node5; timeline loss: no","timeline":2,"timestamp":"2026-11-26T06:20:29Z"}
    ```
 2. 和你的应用侧记录（或日志、对账表）对比，找出缺失的已确认行。丢失的节点如果磁盘还在，可以在它停着时用 `pg_waldump` 读它的 WAL，看到底有什么没有到新主。
 3. 丢失的节点回来（node5 和 node2 都回来）后会被 `pg_rewind` 回到新主的历史，只有它们持有的行消失。它们回来时的日志：
@@ -1416,7 +1455,7 @@ node4 is the primary (5 s after the grant)
 1. 审计：`GET /cluster` 在授权有效期内显示 `recovery.named_online: true`，`/history` 记录这次晋升：
    ```console
    $ curl -s http://localhost:8011/history | jq -c '.[] | select(.event_type=="quorum_recovery")'
-   {"event_type":"quorum_recovery","lsn":134447280,"new_leader":"node4","old_leader":"node1","reason":"quorum recovery: accepted online voter node5 (every voter answered and q >= |V|; no commit a voter holds is given up, node5 leaves the synchronous set until it follows the new primary); timeline loss: no","timeline":3,"timestamp":1795672440}
+   {"event_type":"quorum_recovery","lsn":"0/80380B0","new_leader":"node4","old_leader":"node1","reason":"quorum recovery: accepted online voter node5 (every voter answered and q >= |V|; no commit a voter holds is given up, node5 leaves the synchronous set until it follows the new primary); timeline loss: no","timeline":3,"timestamp":"2026-11-26T05:54:00Z"}
    ```
    新主的日志有 ERROR `Quorum recovery: took the leader lock under the operator's grant; promoting accepts the online voter node5 ...`。
 2. 数据：和应用侧记录对比，应该一个已确认的行都不缺。
@@ -1528,7 +1567,7 @@ pg-ha 只 promote 它自己配置的备库（有 `standby.signal`）。PG 在 re
 sudo -u postgres touch /var/lib/postgresql/16/data/standby.signal
 
 # 确认
-curl -s http://localhost:8008/patroni | jq '{state, role, pg_in_recovery}'
+curl -s http://localhost:8008/node | jq '{state, role, pg_in_recovery}'
 ```
 
 ---
@@ -1603,7 +1642,7 @@ journalctl -u pg-ha -o cat --no-pager | jq 'select((.fields.message // "") | con
 | `DCS error: ...`（例如 `Forward to leader failed`），或 `PUT /config` 返回 `DCS write failed: ...` | Raft 集群无 leader | 检查 Raft 节点数是否满足多数派 |
 | `Raft storage persistence failed` | Raft 数据目录磁盘满或 IO 错误，本节点 Raft 已停止 | 见「场景 6」，修复磁盘后重启 pg-ha |
 | `unmanaged recovery` / `operator action required` | PG 在 recovery 但没有 `standby.signal`（`recovery.signal` 归档恢复，或 `standby.signal` 被删） | 见「场景 7」 |
-| 成员 `state` 为 `unknown`，进程却在运行 | 本轮未能观测 `pg_is_in_recovery()`，或处于非 pg-ha 造成的恢复 | 看 `GET /patroni` 的 `pg_in_recovery` 与日志；连续多轮则检查 PG 是否卡住 |
+| 成员 `state` 为 `unknown`，进程却在运行 | 本轮未能观测 `pg_is_in_recovery()`，或处于非 pg-ha 造成的恢复 | 看 `GET /node` 的 `pg_in_recovery` 与日志；连续多轮则检查 PG 是否卡住 |
 | `PostgreSQL failed to start` | 数据目录权限、端口冲突 | 检查权限 `chmod 0700 PGDATA`、端口 `ss -tlnp` |
 | API 返回 `401 Unauthorized` | Basic Auth 凭证错误（`code` 为 `unauthorized`） | 检查配置的 username/password |
 | Proxy 6432 连不上 | Primary 不健康或 HA 未就绪 | 检查 `/primary` 端点 |
@@ -1623,7 +1662,7 @@ CLI 只访问 REST。参数是 `--endpoint`（默认 `http://127.0.0.1:8008`）�
 REST 为 HTTPS 时把 `--endpoint` 改成 `https://`。服务器证书由私有 CA 签发时加 `--cacert`（覆盖 `PG_HA_CACERT`）。`require_client_cert: true` 时再加 `--cert` 和 `--key`（分别覆盖 `PG_HA_CERT`、`PG_HA_KEY`）。只给证书或只给私钥时退出码 2，不发请求。Basic Auth 解决的是 HTTP 401；没有这三份材料时，mTLS 在握手阶段就失败，到不了 401。
 
 `recover` 对应 `GET` / `POST` / `DELETE /recovery`，不带参数只读。退出码：0 完成或无事可做，1 错误，2 用法错误（`--lost` 必须带 `--digest`，`--cancel` 不能和它们同用），3 集群会自己恢复，4 被拒绝或需要确认（执行时的 HTTP 409 也是 4）。流程见「法定人数同步复制」，逐步的运维步骤见「场景 4b」。
-`list` 打的是 `/patroni`，只打印这一台节点，不是 `/cluster` 的全体成员。
+`list` 打的是 `/node`，只打印这一台节点，不是 `/cluster` 的全体成员。
 
 ```bash
 pg-ha-ctl --endpoint http://localhost:8008 list

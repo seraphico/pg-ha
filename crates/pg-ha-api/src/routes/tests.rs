@@ -274,6 +274,29 @@ async fn test_health_reports_process_even_when_role_not_vouched() {
 }
 
 #[tokio::test]
+async fn health_reports_pg_not_ready_for_a_live_unvouched_server() {
+    for member_state in [MemberState::Unknown, MemberState::Starting] {
+        for path in ["/primary", "/replica", "/sync", "/async"] {
+            let state = test_state();
+            set_replica(&state).await;
+            state
+                .update(|s| {
+                    s.state = member_state.clone();
+                    s.pg_running = true;
+                })
+                .await;
+            assert_health_route(
+                &state,
+                path,
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some("pg_not_ready"),
+            )
+            .await;
+        }
+    }
+}
+
+#[tokio::test]
 async fn test_liveness_returns_200_when_recent() {
     let state = test_state();
     state
@@ -476,7 +499,8 @@ async fn test_history_reads_the_dcs() {
     assert_eq!(entries[0]["new_leader"], "node2");
     assert_eq!(entries[0]["reason"], "leader lock expired");
     assert_eq!(entries[0]["timeline"], 2);
-    assert_eq!(entries[0]["lsn"], 64);
+    assert_eq!(entries[0]["lsn"], "0/40");
+    assert_eq!(entries[0]["timestamp"], "1970-01-01T00:00:10Z");
 }
 // ─── /config: lease timing constraint (R19) ───
 
@@ -494,11 +518,19 @@ struct ConfigDcs {
     recovery: std::sync::Mutex<Option<pg_ha_core::cluster::Recovery>>,
     /// The members `get_cluster` reports (`/cluster` role values).
     members: std::sync::Mutex<Vec<pg_ha_core::cluster::Member>>,
+    /// Makes `get_cluster` fail (a DCS read error).
+    fail_get_cluster: std::sync::atomic::AtomicBool,
 }
 
 #[async_trait::async_trait]
 impl pg_ha_core::dcs::DcsAdapter for ConfigDcs {
     async fn get_cluster(&self) -> pg_ha_core::Result<pg_ha_core::cluster::Cluster> {
+        if self
+            .fail_get_cluster
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(pg_ha_core::error::Error::Dcs("read failed".into()));
+        }
         Ok(pg_ha_core::cluster::Cluster {
             sync_state: self.sync.lock().unwrap().clone(),
             leader: self.leader.lock().unwrap().clone(),
@@ -574,6 +606,7 @@ fn config_state(stored: &str) -> (AppState, std::sync::Arc<ConfigDcs>) {
         leader: std::sync::Mutex::new(None),
         recovery: std::sync::Mutex::new(None),
         members: std::sync::Mutex::new(Vec::new()),
+        fail_get_cluster: std::sync::atomic::AtomicBool::new(false),
     });
     let state = AppState::with_dcs(
         "node1".into(),
@@ -791,15 +824,12 @@ async fn test_replica_is_503_with_the_reason_only_while_stuck() {
     set_replica(&state).await;
     let (status, body) = body_text(state.clone(), "/replica").await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert!(!body.contains("no leader"), "{body}");
+    assert!(!body.contains("leaderless_stuck"), "{body}");
     state.update(|s| s.leaderless_stuck = true).await;
     let (status, body) = body_text(state.clone(), "/replica").await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     let json: serde_json::Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(
-        json["reason"],
-        "cluster has no leader and the election is stuck"
-    );
+    assert_eq!(json["reason"], "leaderless_stuck");
     // The lag query string does not change it.
     assert_eq!(
         status_of(state.clone(), "/replica?lag=100000").await,
@@ -838,9 +868,10 @@ async fn test_replica_503_without_the_flag_has_no_stuck_reason() {
     state.update(|s| s.rewind_check = true).await;
     let (status, body) = body_text(state, "/replica").await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    assert!(!body.contains("election is stuck"), "{body}");
+    assert!(!body.contains("leaderless_stuck"), "{body}");
+    assert!(body.contains("rewind_check_pending"), "{body}");
 }
-/// An unknown lag fails open: 200 with `"lag": null`, never 503.
+/// An unknown lag fails open: 200 with `"replication_lag_bytes": null`, never 503.
 #[tokio::test]
 async fn test_replica_lag_unknown_fails_open() {
     let state = test_state();
@@ -849,7 +880,8 @@ async fn test_replica_lag_unknown_fails_open() {
     let (status, body) = body_text(state, "/replica?lag=10").await;
     assert_eq!(status, StatusCode::OK);
     let json: serde_json::Value = serde_json::from_str(&body).unwrap();
-    assert!(json["lag"].is_null());
+    assert!(json["replication_lag_bytes"].is_null());
+    assert_eq!(json["lag_limit_bytes"], 10);
 }
 
 /// The limit is exclusive of equality: lag == max passes, max+1 fails.
@@ -885,9 +917,9 @@ async fn test_metrics_omit_unknown_samples() {
     assert!(!text.contains("\npg_ha_timeline "));
 }
 
-/// /primary and /patroni expose the three fields.
+/// /primary and /node expose the three fields.
 #[tokio::test]
-async fn test_primary_and_patroni_show_fields() {
+async fn test_primary_and_node_show_fields() {
     let state = test_state();
     set_primary(&state).await;
     state.update(|s| s.replication_lag = Some(0)).await;
@@ -895,12 +927,12 @@ async fn test_primary_and_patroni_show_fields() {
     assert_eq!(status, StatusCode::OK);
     let json: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(json["timeline"], 1);
-    assert_eq!(json["wal_position"], 12345);
-    let (_, body) = body_text(state, "/patroni").await;
+    assert_eq!(json["wal_position"], "0/3039");
+    let (_, body) = body_text(state, "/node").await;
     let json: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(json["timeline"], 1);
-    assert_eq!(json["wal_position"], 12345);
-    assert_eq!(json["replication_lag"], 0);
+    assert_eq!(json["wal_position"], "0/3039");
+    assert_eq!(json["replication_lag_bytes"], 0);
 }
 
 // ───────────────────────── GET /wal ─────────────────────────
@@ -1052,7 +1084,7 @@ mod wal_endpoint {
     }
 }
 
-/// The node's own configured tags reach the API state: `/patroni` reports
+/// The node's own configured tags reach the API state: `/node` reports
 /// them and a healthy replica with `noloadbalance` is 503 on `/replica`.
 #[tokio::test]
 async fn test_own_noloadbalance_tag_from_config_makes_replica_503() {
@@ -1073,7 +1105,7 @@ async fn test_own_noloadbalance_tag_from_config_makes_replica_503() {
     let json: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(json["reason"], "noloadbalance");
 
-    let (_, body) = body_text(state, "/patroni").await;
+    let (_, body) = body_text(state, "/node").await;
     let json: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(json["tags"]["noloadbalance"], true);
     assert_eq!(json["tags"]["nosync"], true);
@@ -1089,7 +1121,7 @@ async fn test_default_own_tags_keep_replica_200_and_report_defaults() {
         .await;
     let (status, _) = body_text(state.clone(), "/replica").await;
     assert_eq!(status, StatusCode::OK);
-    let (_, body) = body_text(state, "/patroni").await;
+    let (_, body) = body_text(state, "/node").await;
     let json: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(json["tags"]["nofailover"], false);
     assert_eq!(json["tags"]["noloadbalance"], false);
@@ -1160,12 +1192,12 @@ async fn cluster_election_follows_the_flags() {
     let json = get(state.clone()).await;
     assert_eq!(json["election"]["stalled"], false);
     assert_eq!(json["election"]["leaderless_stuck"], false);
-    assert!(json["election"].get("hint").is_none());
+    assert!(json["election"]["hint"].is_null());
     state.update(|s| s.election_stalled = true).await;
     let json = get(state.clone()).await;
     assert_eq!(json["election"]["stalled"], true);
     assert_eq!(json["election"]["leaderless_stuck"], false);
-    assert!(json["election"].get("hint").is_none());
+    assert!(json["election"]["hint"].is_null());
     state.update(|s| s.leaderless_stuck = true).await;
     let json = get(state).await;
     assert_eq!(json["election"]["leaderless_stuck"], true);
@@ -1642,8 +1674,8 @@ mod recovery {
         assert_eq!(json["recovery"]["candidate"], "node2");
         assert_eq!(json["recovery"]["lost"], serde_json::json!(["node1"]));
         assert_eq!(json["recovery"]["named_online"], true);
-        let left = json["recovery"]["expires_in_s"].as_u64().unwrap();
-        assert!((9..=10).contains(&left), "{left}");
+        let left = json["recovery"]["expires_in_ms"].as_u64().unwrap();
+        assert!((9_000..=10_500).contains(&left), "{left}");
     }
 
     /// The `status` of an accepted command and the `code` of an error are pinned.
@@ -1682,9 +1714,9 @@ async fn json_of(state: &AppState, uri: &str) -> (StatusCode, serde_json::Value)
     (status, json)
 }
 
-/// `/patroni` pins the exact JSON values for every role and state.
+/// `/node` pins the exact JSON values for every role and state.
 #[tokio::test]
-async fn test_patroni_pins_lowercase_role_and_state_values() {
+async fn test_node_pins_lowercase_role_and_state_values() {
     let roles = [
         (MemberRole::Primary, "primary"),
         (MemberRole::Replica, "replica"),
@@ -1711,7 +1743,7 @@ async fn test_patroni_pins_lowercase_role_and_state_values() {
                     n.state = s;
                 })
                 .await;
-            let (status, json) = json_of(&state, "/patroni").await;
+            let (status, json) = json_of(&state, "/node").await;
             assert_eq!(status, StatusCode::OK);
             assert_eq!(json["role"], role_text);
             assert_eq!(json["state"], *state_text);
@@ -1724,7 +1756,7 @@ async fn test_patroni_pins_lowercase_role_and_state_values() {
 #[tokio::test]
 async fn test_no_emitted_role_or_state_value_has_an_uppercase_letter() {
     let endpoints = [
-        "/patroni",
+        "/node",
         "/health",
         "/primary",
         "/replica",
@@ -1883,7 +1915,7 @@ async fn test_config_pins_synchronous_mode_values() {
         assert_eq!(json["synchronous_mode"], mode);
     }
 }
-/// `/sync` and `/async` pin the 200 roles and the 503 role.
+/// `/sync` and `/async` report the node role and a reason code.
 #[tokio::test]
 async fn test_sync_and_async_bodies_are_pinned() {
     use pg_ha_core::cluster::SyncKind;
@@ -1893,18 +1925,22 @@ async fn test_sync_and_async_bodies_are_pinned() {
     *dcs.sync.lock().unwrap() = Some(sync_value(Some("node1"), 1, SyncKind::Priority));
     let (s, j) = json_of(&state, "/sync").await;
     assert_eq!(s, StatusCode::OK);
-    assert_eq!(j["role"], "sync_standby");
+    assert_eq!(j["role"], "replica");
+    assert!(j["reason"].is_null());
     let (s, j) = json_of(&state, "/async").await;
     assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(j["role"], "replica");
+    assert_eq!(j["reason"], "is_sync_standby");
     // node1 is not listed: /async 200, /sync 503.
     *dcs.sync.lock().unwrap() = Some(sync_value(Some("node2"), 1, SyncKind::Priority));
     let (s, j) = json_of(&state, "/async").await;
     assert_eq!(s, StatusCode::OK);
-    assert_eq!(j["role"], "async_standby");
+    assert_eq!(j["role"], "replica");
+    assert!(j["reason"].is_null());
     let (s, j) = json_of(&state, "/sync").await;
     assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(j["role"], "replica");
+    assert_eq!(j["reason"], "not_sync_standby");
 }
 /// One scan over every enum-valued key of every endpoint. The node is set
 /// up so the 200 and the 503 bodies of all endpoints are reached.
@@ -1914,7 +1950,7 @@ async fn test_no_enum_value_of_any_endpoint_has_an_uppercase_letter() {
     use pg_ha_core::history::{HistoryEntry, HistoryEventType as E};
     let keys = ["role", "state", "kind", "event_type", "synchronous_mode"];
     let endpoints = [
-        "/patroni",
+        "/node",
         "/health",
         "/primary",
         "/replica",
@@ -2368,4 +2404,630 @@ mod error_object {
         assert!(body.get("code").is_none(), "{body}");
         assert!(body.get("role").is_some(), "{body}");
     }
+}
+
+// ───────────────────── fixed-shape response bodies ─────────────────────
+
+const HEALTH_KEYS: [&str; 8] = [
+    "name",
+    "role",
+    "state",
+    "timeline",
+    "wal_position",
+    "replication_lag_bytes",
+    "lag_limit_bytes",
+    "reason",
+];
+
+/// The object has exactly these keys, no more and no fewer.
+fn assert_keys(v: &serde_json::Value, keys: &[&str]) {
+    let mut got: Vec<&str> = v
+        .as_object()
+        .unwrap_or_else(|| panic!("not an object: {v}"))
+        .keys()
+        .map(String::as_str)
+        .collect();
+    let mut want = keys.to_vec();
+    got.sort_unstable();
+    want.sort_unstable();
+    assert_eq!(got, want, "{v}");
+}
+
+/// A health body: the 8 keys with their types, `reason` as expected.
+fn assert_health(json: &serde_json::Value, reason: Option<&str>) {
+    assert_keys(json, &HEALTH_KEYS);
+    assert!(json["name"].is_string(), "{json}");
+    assert!(json["role"].is_string(), "{json}");
+    assert!(json["state"].is_string(), "{json}");
+    assert!(
+        json["timeline"].is_null() || json["timeline"].is_u64(),
+        "{json}"
+    );
+    assert!(
+        json["wal_position"].is_null() || json["wal_position"].is_string(),
+        "{json}"
+    );
+    assert!(
+        json["replication_lag_bytes"].is_null() || json["replication_lag_bytes"].is_u64(),
+        "{json}"
+    );
+    assert!(
+        json["lag_limit_bytes"].is_null() || json["lag_limit_bytes"].is_u64(),
+        "{json}"
+    );
+    match reason {
+        Some(r) => assert_eq!(json["reason"], r, "{json}"),
+        None => assert!(json["reason"].is_null(), "{json}"),
+    }
+}
+
+async fn assert_health_route(
+    state: &AppState,
+    uri: &str,
+    status: StatusCode,
+    reason: Option<&str>,
+) -> serde_json::Value {
+    let (got, json) = json_of(state, uri).await;
+    assert_eq!(got, status, "{uri}: {json}");
+    assert_health(&json, reason);
+    json
+}
+
+#[tokio::test]
+async fn health_primary_routes_have_the_fixed_body() {
+    for uri in ["/primary", "/", "/read-write"] {
+        let state = test_state();
+        set_primary(&state).await;
+        let json = assert_health_route(&state, uri, StatusCode::OK, None).await;
+        assert_eq!(json["name"], "node1");
+        assert_eq!(json["role"], "primary");
+        assert_eq!(json["state"], "running");
+        assert_eq!(json["timeline"], 1);
+        assert_eq!(json["wal_position"], "0/3039");
+        assert!(json["replication_lag_bytes"].is_null());
+        assert!(json["lag_limit_bytes"].is_null());
+
+        // Not running wins over everything else.
+        state
+            .update(|s| {
+                s.pg_running = false;
+                s.state = MemberState::Stopped;
+            })
+            .await;
+        assert_health_route(
+            &state,
+            uri,
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some("pg_not_running"),
+        )
+        .await;
+
+        // A leader that is draining.
+        state
+            .update(|s| {
+                s.state = MemberState::Running;
+                s.shutting_down = true;
+            })
+            .await;
+        assert_health_route(
+            &state,
+            uri,
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some("shutting_down"),
+        )
+        .await;
+
+        // Draining but not a primary with the lock: plain not_primary.
+        state.update(|s| s.is_leader = false).await;
+        assert_health_route(
+            &state,
+            uri,
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some("not_primary"),
+        )
+        .await;
+
+        // A replica, and an unknown recovery observation.
+        let state = test_state();
+        set_replica(&state).await;
+        assert_health_route(
+            &state,
+            uri,
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some("not_primary"),
+        )
+        .await;
+        let state = test_state();
+        set_primary(&state).await;
+        state.update(|s| s.pg_in_recovery = None).await;
+        assert_health_route(
+            &state,
+            uri,
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some("not_primary"),
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn health_replica_has_the_fixed_body_and_every_reason() {
+    let state = test_state();
+    set_replica(&state).await;
+    let json = assert_health_route(&state, "/replica", StatusCode::OK, None).await;
+    assert_eq!(json["role"], "replica");
+    assert_eq!(json["wal_position"], "0/300C");
+    assert_eq!(json["replication_lag_bytes"], 45);
+    assert!(json["lag_limit_bytes"].is_null());
+
+    let json = assert_health_route(&state, "/replica?lag=100", StatusCode::OK, None).await;
+    assert_eq!(json["lag_limit_bytes"], 100);
+    let json = assert_health_route(
+        &state,
+        "/replica?lag=10",
+        StatusCode::SERVICE_UNAVAILABLE,
+        Some("lag_exceeds_threshold"),
+    )
+    .await;
+    assert_eq!(json["lag_limit_bytes"], 10);
+    assert_eq!(json["replication_lag_bytes"], 45);
+
+    // Unknown lag: still 200, null lag.
+    state.update(|s| s.replication_lag = None).await;
+    let json = assert_health_route(&state, "/replica?lag=10", StatusCode::OK, None).await;
+    assert!(json["replication_lag_bytes"].is_null());
+    state.update(|s| s.replication_lag = Some(45)).await;
+
+    // noloadbalance
+    state
+        .update(|s| {
+            s.tags
+                .insert("noloadbalance".into(), serde_json::json!(true));
+        })
+        .await;
+    assert_health_route(
+        &state,
+        "/replica",
+        StatusCode::SERVICE_UNAVAILABLE,
+        Some("noloadbalance"),
+    )
+    .await;
+    state.update(|s| s.tags.clear()).await;
+
+    // Reasons in order: leaderless_stuck < rewind_check_pending.
+    state
+        .update(|s| {
+            s.rewind_check = true;
+            s.leaderless_stuck = true;
+        })
+        .await;
+    assert_health_route(
+        &state,
+        "/replica",
+        StatusCode::SERVICE_UNAVAILABLE,
+        Some("rewind_check_pending"),
+    )
+    .await;
+    state.update(|s| s.rewind_check = false).await;
+    assert_health_route(
+        &state,
+        "/replica",
+        StatusCode::SERVICE_UNAVAILABLE,
+        Some("leaderless_stuck"),
+    )
+    .await;
+    state.update(|s| s.leaderless_stuck = false).await;
+
+    // Not a replica: wrong role, or not observed in recovery.
+    state.update(|s| s.pg_in_recovery = Some(false)).await;
+    assert_health_route(
+        &state,
+        "/replica",
+        StatusCode::SERVICE_UNAVAILABLE,
+        Some("not_replica"),
+    )
+    .await;
+    state
+        .update(|s| {
+            s.pg_in_recovery = Some(true);
+            s.role = MemberRole::Primary;
+        })
+        .await;
+    assert_health_route(
+        &state,
+        "/replica",
+        StatusCode::SERVICE_UNAVAILABLE,
+        Some("not_replica"),
+    )
+    .await;
+
+    // Not running wins.
+    state
+        .update(|s| {
+            s.pg_running = false;
+            s.state = MemberState::Crashed;
+        })
+        .await;
+    assert_health_route(
+        &state,
+        "/replica",
+        StatusCode::SERVICE_UNAVAILABLE,
+        Some("pg_not_running"),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn health_and_liveness_have_the_fixed_body() {
+    let state = test_state();
+    set_replica(&state).await;
+    let json = assert_health_route(&state, "/health", StatusCode::OK, None).await;
+    assert_eq!(json["role"], "replica");
+    assert_eq!(json["state"], "running");
+    assert_health_route(&state, "/liveness", StatusCode::OK, None).await;
+
+    state
+        .update(|s| {
+            s.pg_running = false;
+            s.state = MemberState::Stopped;
+            s.timeline = None;
+            s.wal_position = None;
+            s.last_loop_at = None;
+        })
+        .await;
+    let json = assert_health_route(
+        &state,
+        "/health",
+        StatusCode::SERVICE_UNAVAILABLE,
+        Some("pg_not_running"),
+    )
+    .await;
+    assert_eq!(json["state"], "stopped");
+    assert!(json["timeline"].is_null());
+    assert!(json["wal_position"].is_null());
+    assert_health_route(
+        &state,
+        "/liveness",
+        StatusCode::SERVICE_UNAVAILABLE,
+        Some("ha_loop_stalled"),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn health_standby_leader_has_the_fixed_body() {
+    let state = test_state();
+    state
+        .update(|s| {
+            s.role = MemberRole::StandbyLeader;
+            s.state = MemberState::Running;
+        })
+        .await;
+    let json = assert_health_route(&state, "/standby-leader", StatusCode::OK, None).await;
+    assert_eq!(json["role"], "standby_leader");
+    set_replica(&state).await;
+    assert_health_route(
+        &state,
+        "/standby-leader",
+        StatusCode::SERVICE_UNAVAILABLE,
+        Some("not_standby_leader"),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn health_sync_and_async_have_the_fixed_body_and_every_reason() {
+    use pg_ha_core::cluster::SyncKind;
+    let (state, dcs) = config_state("{}");
+    set_replica(&state).await;
+    for (sync_uri, async_uri) in [("/sync", "/async"), ("/synchronous", "/asynchronous")] {
+        *dcs.sync.lock().unwrap() = Some(sync_value(Some("node1"), 1, SyncKind::Priority));
+        assert_health_route(&state, sync_uri, StatusCode::OK, None).await;
+        assert_health_route(
+            &state,
+            async_uri,
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some("is_sync_standby"),
+        )
+        .await;
+        *dcs.sync.lock().unwrap() = Some(sync_value(Some("node2"), 1, SyncKind::Priority));
+        assert_health_route(&state, async_uri, StatusCode::OK, None).await;
+        assert_health_route(
+            &state,
+            sync_uri,
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some("not_sync_standby"),
+        )
+        .await;
+    }
+
+    // The replica blocks apply to both, and noloadbalance / lag do not.
+    *dcs.sync.lock().unwrap() = Some(sync_value(Some("node1"), 1, SyncKind::Priority));
+    state
+        .update(|s| {
+            s.tags
+                .insert("noloadbalance".into(), serde_json::json!(true));
+        })
+        .await;
+    assert_health_route(&state, "/sync", StatusCode::OK, None).await;
+    state.update(|s| s.tags.clear()).await;
+    state.update(|s| s.rewind_check = true).await;
+    for uri in ["/sync", "/async"] {
+        assert_health_route(
+            &state,
+            uri,
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some("rewind_check_pending"),
+        )
+        .await;
+    }
+    state
+        .update(|s| {
+            s.rewind_check = false;
+            s.leaderless_stuck = true;
+        })
+        .await;
+    for uri in ["/sync", "/async"] {
+        assert_health_route(
+            &state,
+            uri,
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some("leaderless_stuck"),
+        )
+        .await;
+    }
+    state
+        .update(|s| {
+            s.leaderless_stuck = false;
+            s.role = MemberRole::Primary;
+        })
+        .await;
+    for uri in ["/sync", "/async"] {
+        assert_health_route(
+            &state,
+            uri,
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some("not_replica"),
+        )
+        .await;
+    }
+    state
+        .update(|s| {
+            s.role = MemberRole::Replica;
+            s.pg_running = false;
+            s.state = MemberState::Stopped;
+        })
+        .await;
+    for uri in ["/sync", "/async"] {
+        assert_health_route(
+            &state,
+            uri,
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some("pg_not_running"),
+        )
+        .await;
+    }
+}
+
+/// Without a DCS handle `/sync` is 503 and `/async` stays 200 (fail-closed
+/// sync check).
+#[tokio::test]
+async fn health_sync_without_dcs_is_not_sync_standby() {
+    let state = test_state();
+    set_replica(&state).await;
+    assert_health_route(
+        &state,
+        "/sync",
+        StatusCode::SERVICE_UNAVAILABLE,
+        Some("not_sync_standby"),
+    )
+    .await;
+    assert_health_route(&state, "/async", StatusCode::OK, None).await;
+}
+
+#[tokio::test]
+async fn node_has_the_fixed_body_and_patroni_is_gone() {
+    let state = test_state();
+    set_replica(&state).await;
+    let (status, json) = json_of(&state, "/node").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_keys(
+        &json,
+        &[
+            "name",
+            "scope",
+            "role",
+            "state",
+            "timeline",
+            "wal_position",
+            "replication_lag_bytes",
+            "paused",
+            "pending_restart",
+            "pg_in_recovery",
+            "tags",
+        ],
+    );
+    assert_eq!(json["name"], "node1");
+    assert_eq!(json["scope"], "test-cluster");
+    assert_eq!(json["role"], "replica");
+    assert_eq!(json["state"], "running");
+    assert_eq!(json["timeline"], 1);
+    assert_eq!(json["wal_position"], "0/300C");
+    assert_eq!(json["replication_lag_bytes"], 45);
+    assert_eq!(json["paused"], false);
+    assert_eq!(json["pending_restart"], false);
+    assert_eq!(json["pg_in_recovery"], true);
+    assert!(json["tags"].is_object());
+
+    // Unknowns stay present as null.
+    let state = test_state();
+    let (_, json) = json_of(&state, "/node").await;
+    assert!(json["timeline"].is_null());
+    assert!(json["wal_position"].is_null());
+    assert!(json["replication_lag_bytes"].is_null());
+    assert!(json["pg_in_recovery"].is_null());
+
+    let (status, json) = json_of(&state, "/patroni").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_error_object(&json, "not_found");
+}
+
+const CLUSTER_KEYS: [&str; 5] = ["scope", "members", "sync", "election", "recovery"];
+
+#[tokio::test]
+async fn cluster_has_the_same_keys_on_every_branch() {
+    // No DCS handle.
+    let state = test_state();
+    let (status, json) = json_of(&state, "/cluster").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_keys(&json, &CLUSTER_KEYS);
+    assert_eq!(json["members"], serde_json::json!([]));
+    assert!(json["sync"].is_null());
+    assert!(json["recovery"].is_null());
+    assert_keys(&json["election"], &["stalled", "leaderless_stuck", "hint"]);
+
+    // DCS read failure.
+    let (state, dcs) = config_state("{}");
+    dcs.fail_get_cluster
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (status, json) = json_of(&state, "/cluster").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_keys(&json, &CLUSTER_KEYS);
+    assert_eq!(json["members"], serde_json::json!([]));
+    assert!(json["recovery"].is_null());
+    assert_keys(&json["election"], &["stalled", "leaderless_stuck", "hint"]);
+
+    // DCS ok, no grant.
+    dcs.fail_get_cluster
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    *dcs.members.lock().unwrap() = vec![dcs_member("n1", "primary"), dcs_member("n2", "replica")];
+    let (status, json) = json_of(&state, "/cluster").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_keys(&json, &CLUSTER_KEYS);
+    assert_keys(&json["election"], &["stalled", "leaderless_stuck", "hint"]);
+    assert!(json["recovery"].is_null());
+    for m in json["members"].as_array().unwrap() {
+        assert_keys(m, &["name", "role", "upstream", "replicatefrom"]);
+        assert!(m["replicatefrom"].is_null());
+    }
+    assert!(json["members"][0]["upstream"].is_null());
+}
+
+#[tokio::test]
+async fn cluster_recovery_grant_has_the_fixed_keys() {
+    let (state, dcs) = config_state("{}");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    *dcs.recovery.lock().unwrap() = Some(pg_ha_core::cluster::Recovery {
+        candidate: "node2".into(),
+        lost: vec!["node1".into()],
+        snapshot: pg_ha_core::cluster::RecoverySnapshot {
+            sync_leader: "node1".into(),
+            voters: vec!["node2".into()],
+            quorum: 1,
+            timeline: None,
+            timeline_version: None,
+        },
+        timeline_loss: false,
+        named_online: true,
+        digest: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+        created_by: "node3".into(),
+        pg_ha_version: pg_ha_core::VERSION.into(),
+        expire_at_ms: Some(now + 10_500),
+    });
+    let (_, json) = json_of(&state, "/cluster").await;
+    assert_keys(&json, &CLUSTER_KEYS);
+    assert_keys(
+        &json["recovery"],
+        &[
+            "candidate",
+            "lost",
+            "timeline_loss",
+            "named_online",
+            "expires_in_ms",
+        ],
+    );
+    assert!(json["recovery"]["expires_in_ms"].is_u64());
+    assert!(json["recovery"].get("expires_in_s").is_none());
+}
+
+#[tokio::test]
+async fn cluster_member_shows_replicatefrom_when_tagged() {
+    let (state, dcs) = config_state("{}");
+    let mut n3 = dcs_member("n3", "replica");
+    n3.tags
+        .insert("replicatefrom".into(), serde_json::json!("n2"));
+    *dcs.members.lock().unwrap() =
+        vec![dcs_member("n1", "primary"), dcs_member("n2", "replica"), n3];
+    let (_, json) = json_of(&state, "/cluster").await;
+    assert_eq!(json["members"][2]["replicatefrom"], "n2");
+    assert!(json["members"][1]["replicatefrom"].is_null());
+}
+
+#[tokio::test]
+async fn history_entries_have_the_fixed_keys_and_formats() {
+    use pg_ha_core::history::{HistoryEntry, HistoryEventType};
+    let (state, dcs) = config_state("{}");
+    let (status, json) = json_of(&state, "/history").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json, serde_json::json!([]));
+
+    *dcs.history.lock().unwrap() = vec![
+        HistoryEntry {
+            timestamp: 1_700_000_000,
+            event_type: HistoryEventType::Switchover,
+            old_leader: Some("node1".into()),
+            new_leader: Some("node2".into()),
+            reason: "manual".into(),
+            timeline: Some(3),
+            lsn: Some((1 << 32) + 0xAB),
+        },
+        HistoryEntry {
+            timestamp: 0,
+            event_type: HistoryEventType::Promote,
+            old_leader: None,
+            new_leader: None,
+            reason: "r".into(),
+            timeline: None,
+            lsn: None,
+        },
+    ];
+    let (_, json) = json_of(&state, "/history").await;
+    let entries = json.as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    let keys = [
+        "timestamp",
+        "event_type",
+        "old_leader",
+        "new_leader",
+        "reason",
+        "timeline",
+        "lsn",
+    ];
+    for e in entries {
+        assert_keys(e, &keys);
+        let ts = e["timestamp"].as_str().unwrap();
+        let b = ts.as_bytes();
+        assert_eq!(b.len(), 20, "{ts}");
+        for (i, c) in b.iter().enumerate() {
+            match i {
+                4 | 7 => assert_eq!(*c, b'-', "{ts}"),
+                10 => assert_eq!(*c, b'T', "{ts}"),
+                13 | 16 => assert_eq!(*c, b':', "{ts}"),
+                19 => assert_eq!(*c, b'Z', "{ts}"),
+                _ => assert!(c.is_ascii_digit(), "{ts}"),
+            }
+        }
+    }
+    assert_eq!(entries[0]["timestamp"], "2023-11-14T22:13:20Z");
+    assert_eq!(entries[0]["timeline"], 3);
+    assert_eq!(entries[0]["lsn"], "1/AB");
+    assert_eq!(entries[0]["old_leader"], "node1");
+    assert_eq!(entries[1]["timestamp"], "1970-01-01T00:00:00Z");
+    assert!(entries[1]["timeline"].is_null());
+    assert!(entries[1]["lsn"].is_null());
+    assert!(entries[1]["old_leader"].is_null());
+    assert!(entries[1]["new_leader"].is_null());
 }
