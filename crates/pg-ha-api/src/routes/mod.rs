@@ -10,6 +10,7 @@ use crate::state::AppState;
 mod auth;
 mod config;
 mod error;
+mod fmt;
 mod health;
 mod management;
 mod observability;
@@ -66,7 +67,7 @@ pub fn build_router_with_commands(
         .route("/sync", get(health_sync))
         .route("/asynchronous", get(health_async))
         .route("/async", get(health_async))
-        .route("/patroni", get(node_status))
+        .route("/node", get(node_status))
         .route("/cluster", get(get_cluster))
         .route("/metrics", get(get_metrics))
         .route("/history", get(get_history))

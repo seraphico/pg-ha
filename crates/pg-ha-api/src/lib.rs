@@ -1,6 +1,7 @@
 //! pg-ha-api: REST API for health checks and cluster management
 //!
-//! Compatible with HAProxy health check endpoints and Patroni tooling.
+//! Health checks, node and cluster status, and management over REST for pg-ha
+//! and HAProxy-style load balancers.
 
 pub mod routes;
 pub mod state;
