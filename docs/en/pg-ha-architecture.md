@@ -468,7 +468,7 @@ curl -u admin:s3cr3t -X POST http://localhost:8008/switchover \
 
 # Unauthenticated requests return 401
 curl -X POST http://localhost:8008/failover
-# → {"error": "Unauthorized"}
+# → {"code": "unauthorized", "message": "Unauthorized", "details": null}
 ```
 
 > The examples above are plaintext HTTP (`restapi.tls` is not configured). After `restapi.tls` is enabled, use `https://` and `--cacert` to trust the CA of the server certificate (mTLS also adds `--cert` / `--key`). Every node's REST TLS mode must be the same; mixed clusters are not supported.

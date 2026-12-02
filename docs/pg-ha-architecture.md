@@ -468,7 +468,7 @@ curl -u admin:s3cr3t -X POST http://localhost:8008/switchover \
 
 # 未认证会返回 401
 curl -X POST http://localhost:8008/failover
-# → {"error": "Unauthorized"}
+# → {"code": "unauthorized", "message": "Unauthorized", "details": null}
 ```
 
 > 以上示例是明文 HTTP（未配置 `restapi.tls`）。启用 `restapi.tls` 后改用 `https://`，并用 `--cacert` 信任服务器证书的 CA（mTLS 另加 `--cert` / `--key`）。所有节点的 REST TLS 模式必须一致，不支持混合集群。

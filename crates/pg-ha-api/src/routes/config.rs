@@ -3,6 +3,7 @@
 use axum::{Json, extract::State, http::StatusCode, response::IntoResponse};
 use serde_json::json;
 
+use super::error::{ApiError, ApiJson};
 use super::router_state::RouterState;
 use pg_ha_core::dynamic_config::{GlobalConfig, check_lease_timing_change, patch_config};
 
@@ -13,11 +14,7 @@ pub(crate) async fn get_config(State(state): State<RouterState>) -> impl IntoRes
     let dcs = match state.app.dcs() {
         Some(dcs) => dcs.clone(),
         None => {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({"error": "DCS not available"})),
-            )
-                .into_response();
+            return ApiError::dcs_unavailable("DCS not available").into_response();
         }
     };
 
@@ -32,20 +29,18 @@ pub(crate) async fn get_config(State(state): State<RouterState>) -> impl IntoRes
                     // Return raw value if it doesn't parse as GlobalConfig
                     match serde_json::from_str::<serde_json::Value>(&value) {
                         Ok(v) => (StatusCode::OK, Json(v)).into_response(),
-                        Err(e) => (
+                        Err(e) => ApiError::new(
                             StatusCode::INTERNAL_SERVER_ERROR,
-                            Json(json!({"error": format!("Invalid config in DCS: {e}")})),
+                            "stored_config_invalid",
+                            format!("Invalid config in DCS: {e}"),
                         )
-                            .into_response(),
+                        .into_response(),
                     }
                 }
             }
         }
         Ok(None) => (StatusCode::OK, Json(json!({}))).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": format!("Failed to read config from DCS: {e}")})),
-        )
+        Err(e) => ApiError::dcs_unavailable(format!("Failed to read config from DCS: {e}"))
             .into_response(),
     }
 }
@@ -53,16 +48,12 @@ pub(crate) async fn get_config(State(state): State<RouterState>) -> impl IntoRes
 /// PUT /config — Full replacement of dynamic configuration
 pub(crate) async fn put_config(
     State(state): State<RouterState>,
-    Json(body): Json<serde_json::Value>,
+    ApiJson(body): ApiJson<serde_json::Value>,
 ) -> impl IntoResponse {
     let dcs = match state.app.dcs() {
         Some(dcs) => dcs.clone(),
         None => {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({"error": "DCS not available"})),
-            )
-                .into_response();
+            return ApiError::dcs_unavailable("DCS not available").into_response();
         }
     };
 
@@ -70,11 +61,12 @@ pub(crate) async fn put_config(
     let config: GlobalConfig = match serde_json::from_value(body.clone()) {
         Ok(c) => c,
         Err(e) => {
-            return (
+            return ApiError::new(
                 StatusCode::BAD_REQUEST,
-                Json(json!({"error": format!("Invalid config: {e}")})),
+                "invalid_config",
+                format!("Invalid config: {e}"),
             )
-                .into_response();
+            .into_response();
         }
     };
 
@@ -86,10 +78,7 @@ pub(crate) async fn put_config(
         Ok(Some(value)) => serde_json::from_str(&value).unwrap_or_default(),
         Ok(None) => GlobalConfig::default(),
         Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error": format!("Failed to read current config: {e}")})),
-            )
+            return ApiError::dcs_unavailable(format!("Failed to read current config: {e}"))
                 .into_response();
         }
     };
@@ -104,16 +93,13 @@ pub(crate) async fn put_config(
             Json(serde_json::to_value(&config).unwrap_or(json!({}))),
         )
             .into_response(),
-        Ok(false) => (
+        Ok(false) => ApiError::new(
             StatusCode::CONFLICT,
-            Json(json!({"error": "Failed to write config to DCS"})),
+            "write_conflict",
+            "Failed to write config to DCS",
         )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": format!("DCS write failed: {e}")})),
-        )
-            .into_response(),
+        .into_response(),
+        Err(e) => ApiError::dcs_unavailable(format!("DCS write failed: {e}")).into_response(),
     }
 }
 
@@ -121,16 +107,12 @@ pub(crate) async fn put_config(
 /// Keys set to null are removed from the configuration.
 pub(crate) async fn patch_config_endpoint(
     State(state): State<RouterState>,
-    Json(body): Json<serde_json::Value>,
+    ApiJson(body): ApiJson<serde_json::Value>,
 ) -> impl IntoResponse {
     let dcs = match state.app.dcs() {
         Some(dcs) => dcs.clone(),
         None => {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({"error": "DCS not available"})),
-            )
-                .into_response();
+            return ApiError::dcs_unavailable("DCS not available").into_response();
         }
     };
 
@@ -142,23 +124,17 @@ pub(crate) async fn patch_config_endpoint(
         Ok(Some(value)) => match serde_json::from_str(&value) {
             Ok(c) => c,
             Err(e) => {
-                return (
+                return ApiError::new(
                     StatusCode::CONFLICT,
-                    Json(json!({
-                        "error": format!(
-                            "stored /config is invalid ({e}); fix it with PUT /config"
-                        )
-                    })),
+                    "stored_config_invalid",
+                    format!("stored /config is invalid ({e}); fix it with PUT /config"),
                 )
-                    .into_response();
+                .into_response();
             }
         },
         Ok(None) => GlobalConfig::default(),
         Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error": format!("Failed to read current config: {e}")})),
-            )
+            return ApiError::dcs_unavailable(format!("Failed to read current config: {e}"))
                 .into_response();
         }
     };
@@ -167,11 +143,12 @@ pub(crate) async fn patch_config_endpoint(
     let patched = match patch_config(&current_config, &body) {
         Ok(c) => c,
         Err(e) => {
-            return (
+            return ApiError::new(
                 StatusCode::BAD_REQUEST,
-                Json(json!({"error": format!("Invalid patch: {e}")})),
+                "invalid_config",
+                format!("Invalid patch: {e}"),
             )
-                .into_response();
+            .into_response();
         }
     };
 
@@ -186,16 +163,13 @@ pub(crate) async fn patch_config_endpoint(
             Json(serde_json::to_value(&patched).unwrap_or(json!({}))),
         )
             .into_response(),
-        Ok(false) => (
+        Ok(false) => ApiError::new(
             StatusCode::CONFLICT,
-            Json(json!({"error": "Failed to write config to DCS"})),
+            "write_conflict",
+            "Failed to write config to DCS",
         )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": format!("DCS write failed: {e}")})),
-        )
-            .into_response(),
+        .into_response(),
+        Err(e) => ApiError::dcs_unavailable(format!("DCS write failed: {e}")).into_response(),
     }
 }
 /// 400 when the update changes `ttl` / `loop_wait` / `retry_timeout` to
@@ -209,12 +183,11 @@ fn reject_lease_timing(
     let base = state.app.lease_timing()?;
     let problem = check_lease_timing_change(current, new, base).err()?;
     Some(
-        (
+        ApiError::new(
             StatusCode::BAD_REQUEST,
-            Json(json!({
-                "error": format!("Rejected, configuration not changed: {problem}")
-            })),
+            "lease_timing_rejected",
+            format!("Rejected, configuration not changed: {problem}"),
         )
-            .into_response(),
+        .into_response(),
     )
 }

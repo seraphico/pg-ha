@@ -88,7 +88,7 @@ docker-compose.yml + docker/entrypoint.sh 新增 `PG_HA_RESTAPI_TLS_*` 变量，
 
 ### 2. 同步复制 Failover 约束 — ✅ 已完成（S5）
 
-**已实现**：`synchronous_mode` 为 `"sync"` 或 `"quorum"` 时，自动选举与指定 `candidate` 的 Failover/Switchover 均强制候选属于 DCS `/sync.sync_standby`；名单缺失、空或为 `*` 时不晋升；不合格候选返回 409，`status` 为 `rejected`。权威来源仅为 DCS `/sync`。`synchronous_mode_strict` 只影响写阻塞，不参与选举。
+**已实现**：`synchronous_mode` 为 `"sync"` 或 `"quorum"` 时，自动选举与指定 `candidate` 的 Failover/Switchover 均强制候选属于 DCS `/sync.sync_standby`；名单缺失、空或为 `*` 时不晋升；不合格候选返回 409，错误对象的 `code` 为 `command_rejected`。权威来源仅为 DCS `/sync`。`synchronous_mode_strict` 只影响写阻塞，不参与选举。
 
 **同步侧已补齐（#52）**：`maximum_lag_on_syncnode`（动态配置，单位字节，`None`=关闭）已接入——`enforce_synchronous_replication` 从 `pg_stat_replication` 读实时 lag，只有实际在流复制且 lag 在阈值内的备库才算合格并被加进 `/sync`。两阶段写入（DCS `/sync` 始终是 PG `synchronous_standby_names` 的子集，加/删对称顺序）落地；strict 用不可满足的占位名单真正阻塞写入（不是 `'*'`）。详见 [invariants.md](invariants.md) S5 与 [operations-guide.md](operations-guide.md)「两阶段过渡窗口」。
 

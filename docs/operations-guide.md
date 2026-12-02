@@ -77,6 +77,38 @@ curl -s http://localhost:8008/patroni | jq .
 
 > **TLS / HTTPS**：下面的示例用 `http://`，是 REST API 的默认明文形态。配置了 `restapi.tls`（`cert` + `key`）后，REST API 改为 HTTPS，所有示例请把 `http://` 换成 `https://`，并用 `--cacert <ca.crt>` 提供信任根；开启 mTLS（`require_client_cert: true`）时还需 `--cert <client.crt> --key <client.key>`。代理探活 `/primary` 和 `/replica` 使用同一套材料：HTTPS 时信任 `ca_cert`，mTLS 时出示本节点自己的服务端证书。**Basic Auth 凭据只有在启用 TLS 后才在传输中受保护**——明文 HTTP 下凭据与管理命令都以明文传输，生产环境请为 REST API 启用 TLS（配置见部署指南的「REST API TLS / mTLS」）。
 
+### REST 错误响应
+
+**破坏性变更。** 所有 REST 错误（4xx 和 5xx）统一为同一种响应体，三个键总是出现：
+```json
+{"code": "dcs_unavailable", "message": "DCS not available", "details": null}
+```
+- `code` 是下表里固定的 snake_case 字符串，脚本应该按它判断。以后可能新增 code，已有 code 的含义不变。`message` 给人看，版本之间可能变。`details` 是带结构化数据的对象，或 `null`。
+- 它取代了原来的 `{"error": "..."}`（`/config`、`/wal`、`/vote`、`/history`、`401`）和 `{"status": "rejected" | "error", "message": "..."}`（管理命令），以及未知路由（`404`）、方法不对（`405`）、请求体格式错误或 `/replica?lag=` 取值错误时的空响应体或纯文本。管理命令被接受时仍是 `200` 加 `{"status": "accepted", "message": "..."}`。
+- 健康检查（`/primary`、`/`、`/read-write`、`/replica`、`/health`、`/liveness`、`/standby-leader`、`/sync`、`/synchronous`、`/async`、`/asynchronous`）的 `503` 不是错误，响应体不变。`401` 仍带 `WWW-Authenticate: Basic realm="pg-ha"` 头。
+- HTTP 状态码遵守 RFC 9110。除下表注明的以外都与之前一致。
+
+| `code` | HTTP | 含义 |
+|---|---|---|
+| `unauthorized` | 401 | 没有 Basic Auth 凭据或凭据错误 |
+| `invalid_request` | 400（JSON 解析器还会给 415、422） | 请求体不是合法 JSON、Content-Type 不对、字段类型错或有未知字段、`/replica?lag=` 取值错，或校验失败（`POST /recovery` 的名字和 digest） |
+| `not_found` | 404 | 未知路由 |
+| `method_not_allowed` | 405 | 该路由不接受这个方法 |
+| `invalid_config` | 400 | `PUT` / `PATCH /config` 的内容不能作为配置使用 |
+| `lease_timing_rejected` | 400 | 对 `ttl` / `loop_wait` / `retry_timeout` 的修改违反租约时间约束 |
+| `stored_config_invalid` | `PATCH /config` 为 409，`GET /config` 为 500 | DCS 里存的 `/config` 文档解析不了；用 `PUT /config` 修复 |
+| `command_rejected` | 409 | HA 循环拒绝了命令（候选不合格、没有 leader、`POST /recovery` 时状态已变等）。恢复评估等结构化数据放在 `details` |
+| `command_failed` | 500 | HA 循环执行了命令但失败（例如停库没有完成） |
+| `leader_lock_held` | 409 | leader 锁被持有时调用 `POST /vote` |
+| `write_conflict` | 409 | DCS 没有接受 `/config` 的写入 |
+| `dcs_unavailable` | 503 | 没有 DCS，或 DCS 读写失败（`/config` 的状态码从 500 改为 503） |
+| `ha_loop_unavailable` | 503 | 命令通道不存在、已关闭或没有回复（通道已关闭时状态码从 500 改为 503） |
+| `busy` | 503 | `GET /wal` 或 `POST /vote`：并发调用过多 |
+| `timeout` | 503 | `GET /wal` 读取或 `POST /vote` 围栏超时 |
+| `wal_unavailable` | 503 | `GET /wal` 或 `POST /vote`：探测或围栏不可用或失败，或 timeline 未知 |
+| `internal` | 500 | 预留给意外的服务端错误；目前没有处理函数返回它 |
+
+Basic Auth 现在用常量时间比较用户名和密码。没有文档说明的 `Authorization: Bearer <base64(user:password)>` 写法已删除，请用 `Authorization: Basic <base64(user:password)>`（`curl -u`、`pg-ha-ctl --username` 和节点之间的投票调用本来就是这种写法）。
 ### Primary 检查
 
 ```bash
@@ -203,16 +235,16 @@ curl -u admin:secret -X POST http://localhost:8008/switchover \
 {"status": "accepted", "message": "Switchover initiated, leader lock released"}
 ```
 
-带 `scheduled_at` 时 HTTP 409，`message` 含 `scheduled switchover is not implemented`。`status` 一律小写：`accepted`、`rejected`、`error`。不合格候选（sync 开启且不在 `/sync`）返回 HTTP 409：
+带 `scheduled_at` 时 HTTP 409，`message` 含 `scheduled switchover is not implemented`。接受时返回 `{"status": "accepted", "message": ...}`；其余都是错误对象（见「REST 错误响应」）。不合格候选（sync 开启且不在 `/sync`）返回 HTTP 409：
 
 ```json
-{"status": "rejected", "message": "Candidate 'node3' is not a synchronous standby (sync mode requires /sync membership)"}
+{"code": "command_rejected", "message": "Candidate 'node3' is not a synchronous standby (sync mode requires /sync membership)", "details": null}
 ```
 
 候选不存在、带 `nofailover` 或 `failover_priority: 0`、或不在 Running，同样是 409。（候选按各节点在成员记录里发布的 tags 校验；节点自己被指定为候选时，如果自己的配置是 `nofailover` 或 `failover_priority: 0`，也拒绝升主。）候选带 rewind 检查标记（`pg-ha.rewind_check`，尚未经 pg_rewind 验证）时也是 409，`POST /failover` 同样：
 
 ```json
-{"status": "rejected", "message": "Candidate 'node2' has a rewind-check marker (not yet verified with pg_rewind)"}
+{"code": "command_rejected", "message": "Candidate 'node2' has a rewind-check marker (not yet verified with pg_rewind)", "details": null}
 ```
 
 请求受理之后 candidate 按 [invariants.md](invariants.md) 1a「D6」不能参选时（例如它不在最新 timeline 上），其他节点打 WARN `Designated candidate <c> may not take part in the election (it is not running, is not allowed to fail over, or is not shown to be on the latest timeline); proceeding as if no candidate were designated`，按没有指定 candidate 选举：仍排除 `/failover` 里的 `leader`，不把锁还给刚退下来的旧主。
@@ -220,7 +252,7 @@ curl -u admin:secret -X POST http://localhost:8008/switchover \
 不指定 candidate、且除本节点外没有处于 running、允许 failover、并且（sync 开启时）属于 `/sync` 的成员时，返回 409，不写 `/failover`、不停库：
 
 ```json
-{"status": "rejected", "message": "No other running member can take over; refusing switchover without a candidate"}
+{"code": "command_rejected", "message": "No other running member can take over; refusing switchover without a candidate", "details": null}
 ```
 
 **取消已计划的 switchover：** `DELETE /switchover` 仍可清除本进程里残留的 `pending_switchover`（历史字段）；定时 switchover 未实现，生产请勿依赖。
@@ -443,7 +475,7 @@ ttl >= loop_wait + retry_timeout + watchdog.safety_margin，且 retry_timeout >=
   `bootstrap.dcs` 不满足时错误以 `bootstrap.dcs:` 开头。
 - `PATCH` / `PUT /config` 改动 `ttl`、`loop_wait` 或 `retry_timeout` 后不满足时返回 400，配置不写入：
   ```json
-  {"error": "Rejected, configuration not changed: ttl (15) must be >= loop_wait (6) + retry_timeout (5) + watchdog.safety_margin (5) = 16: ..."}
+  {"code": "lease_timing_rejected", "message": "Rejected, configuration not changed: ttl (15) must be >= loop_wait (6) + retry_timeout (5) + watchdog.safety_margin (5) = 16: ...", "details": null}
   ```
   动态配置里没有的项按接收请求的节点的静态值计算；`safety_margin` 只有静态值。不改这三项的请求不检查。
 - 动态修改 `ttl` / `retry_timeout` 会实时生效：写进锁的 TTL 与 DCS 写的超时都从原子变量读取，`PATCH` / `PUT /config` 通过校验后立即更新（`RaftDcs::set_lock_timing`）。无需重启。调大 `loop_wait` 前仍要确认约束 `ttl >= loop_wait + retry_timeout + safety_margin` 成立（否则返回 400、配置不写入）。
@@ -615,7 +647,7 @@ switchover 和带 `candidate` 的 failover 会用同样的输入在动作之前�
 
 - 它的用途是让候选节点在投票时比较实时位置。成员记录里发布的 `wal_position` 每个 `loop_wait` 才刷新一次，可能过时：对优先级选举可以接受，对 quorum 不行。
 - **不需要认证**，和健康检查一样，这样节点之间不必共享 Basic Auth 凭据。它暴露节点名、集群 scope、timeline、WAL 位置和是否在恢复中。像其它开放端点一样，请用防火墙或网络策略把 REST 端口限制在集群节点和监控系统之内。
-- 每次调用都会打开一个 PostgreSQL 超级用户连接，所以同时最多处理 8 个。超过上限，或探测不可用、超时（1.8 秒）、失败、timeline 未知时，返回 `503`（`{"error": "..."}`，超限时为 `"busy"`）。503 只表示这个节点没有给出一票。
+- 每次调用都会打开一个 PostgreSQL 超级用户连接，所以同时最多处理 8 个。超过上限，或探测不可用、超时（1.8 秒）、失败、timeline 未知时，返回 `503`（错误对象，见「REST 错误响应」；`code` 为 `wal_unavailable`、`timeout` 或 `busy`，超限时是 `busy`）。503 只表示这个节点没有给出一票。
 - 启用 `restapi.tls` 时，节点之间用 HTTPS 调用，并信任 `ca_cert`。`require_client_cert: true` 时，调用方出示自己的服务端证书，所以每个节点的证书都要被其它每个节点的 CA 接受。
 - 每个节点必须能访问其它每个节点的 REST 端口（成员记录里的 `api_url`）。否则没人能赢得投票，failover 之后集群没有主库。
 
@@ -1573,7 +1605,7 @@ journalctl -u pg-ha -o cat --no-pager | jq 'select((.fields.message // "") | con
 | `unmanaged recovery` / `operator action required` | PG 在 recovery 但没有 `standby.signal`（`recovery.signal` 归档恢复，或 `standby.signal` 被删） | 见「场景 7」 |
 | 成员 `state` 为 `unknown`，进程却在运行 | 本轮未能观测 `pg_is_in_recovery()`，或处于非 pg-ha 造成的恢复 | 看 `GET /patroni` 的 `pg_in_recovery` 与日志；连续多轮则检查 PG 是否卡住 |
 | `PostgreSQL failed to start` | 数据目录权限、端口冲突 | 检查权限 `chmod 0700 PGDATA`、端口 `ss -tlnp` |
-| API 返回 `401 Unauthorized` | Basic Auth 凭证错误 | 检查配置的 username/password |
+| API 返回 `401 Unauthorized` | Basic Auth 凭证错误（`code` 为 `unauthorized`） | 检查配置的 username/password |
 | Proxy 6432 连不上 | Primary 不健康或 HA 未就绪 | 检查 `/primary` 端点 |
 | `pending_restart = true` | 修改了需要 restart 的 PG 参数 | 执行 `POST /restart` |
 | 节点反复重启，`Configuration error: ttl (...) must be ...` | 配置不满足 `ttl > loop_wait` 或 `ttl >= loop_wait + retry_timeout + watchdog.safety_margin` | 见「HA 时间参数约束」 |
@@ -1586,7 +1618,7 @@ journalctl -u pg-ha -o cat --no-pager | jq 'select((.fields.message // "") | con
 
 CLI 只访问 REST。参数是 `--endpoint`（默认 `http://127.0.0.1:8008`），不是 `--url`。
 
-管理接口在配置了 `restapi.username` 和 `restapi.password` 时要求 Basic Auth。`--username` 覆盖环境变量 `PG_HA_USERNAME`，`--password` 覆盖 `PG_HA_PASSWORD`。两个都空则不发送 `Authorization`，认证关闭的集群与以前相同。只给了其中一个时，进程以退出码 2 结束，不发请求。两个都有时，每个请求都带 Basic Auth，包括 `list`。密码用环境变量，避免出现在进程列表里。非 2xx（含 401）退出码为 1，并打印状态码和响应里的 `error` 或 `message`。
+管理接口在配置了 `restapi.username` 和 `restapi.password` 时要求 Basic Auth。`--username` 覆盖环境变量 `PG_HA_USERNAME`，`--password` 覆盖 `PG_HA_PASSWORD`。两个都空则不发送 `Authorization`，认证关闭的集群与以前相同。只给了其中一个时，进程以退出码 2 结束，不发请求。两个都有时，每个请求都带 Basic Auth，包括 `list`。密码用环境变量，避免出现在进程列表里。非 2xx（含 401）退出码为 1，并打印状态码和响应里的 `message`。
 
 REST 为 HTTPS 时把 `--endpoint` 改成 `https://`。服务器证书由私有 CA 签发时加 `--cacert`（覆盖 `PG_HA_CACERT`）。`require_client_cert: true` 时再加 `--cert` 和 `--key`（分别覆盖 `PG_HA_CERT`、`PG_HA_KEY`）。只给证书或只给私钥时退出码 2，不发请求。Basic Auth 解决的是 HTTP 401；没有这三份材料时，mTLS 在握手阶段就失败，到不了 401。
 

@@ -9,6 +9,7 @@ use crate::state::AppState;
 
 mod auth;
 mod config;
+mod error;
 mod health;
 mod management;
 mod observability;
@@ -96,7 +97,11 @@ pub fn build_router_with_commands(
             basic_auth_middleware,
         ));
 
-    health_routes.merge(mgmt_routes).with_state(router_state)
+    health_routes
+        .merge(mgmt_routes)
+        .fallback(error::not_found)
+        .method_not_allowed_fallback(error::method_not_allowed)
+        .with_state(router_state)
 }
 
 #[cfg(test)]

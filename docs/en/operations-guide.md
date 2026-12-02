@@ -77,6 +77,38 @@ Health checks (`/primary`, `/replica`, `/health`, `/liveness`, `/standby-leader`
 
 > **TLS / HTTPS**: The examples below use `http://`, which is the REST API's default cleartext form. After `restapi.tls` (`cert` + `key`) is configured, the REST API switches to HTTPS. In every example, replace `http://` with `https://` and supply the trust root with `--cacert <ca.crt>`. When mTLS is on (`require_client_cert: true`), also pass `--cert <client.crt> --key <client.key>`. Proxy probes of `/primary` and `/replica` use the same material: on HTTPS they trust `ca_cert`, and on mTLS they present this node's own server certificate. **Basic Auth credentials are protected in transit only after TLS is enabled** — on cleartext HTTP, credentials and management commands are both sent in the clear. In production, enable TLS for the REST API (see "REST API TLS / mTLS" in the deployment guide).
 
+### REST error responses
+
+**BREAKING.** Every REST error (4xx and 5xx) now has the same body, with all three keys always present:
+```json
+{"code": "dcs_unavailable", "message": "DCS not available", "details": null}
+```
+- `code` is a fixed snake_case string from the table below. It is the part scripts should match on. New codes may be added; existing codes do not change meaning. `message` is for people and may change between versions. `details` is an object with structured data, or `null`.
+- This replaces the earlier shapes `{"error": "..."}` (`/config`, `/wal`, `/vote`, `/history`, `401`) and `{"status": "rejected" | "error", "message": "..."}` (management commands), and the empty or plain-text bodies of unknown routes (`404`), wrong methods (`405`) and malformed request bodies or `/replica?lag=` values. An accepted management command keeps `{"status": "accepted", "message": "..."}` with `200`.
+- The `503` answers of the health checks (`/primary`, `/`, `/read-write`, `/replica`, `/health`, `/liveness`, `/standby-leader`, `/sync`, `/synchronous`, `/async`, `/asynchronous`) are not errors and keep their bodies. The `401` response keeps the `WWW-Authenticate: Basic realm="pg-ha"` header.
+- HTTP statuses follow RFC 9110. They are unchanged except where the table says otherwise.
+
+| `code` | HTTP | Meaning |
+|---|---|---|
+| `unauthorized` | 401 | Missing or wrong Basic Auth credentials |
+| `invalid_request` | 400 (also 415, 422 from the JSON body parser) | The body is not valid JSON, has the wrong content type, wrong field types or unknown fields, a bad `/replica?lag=` value, or fails validation (`POST /recovery` names and digest) |
+| `not_found` | 404 | Unknown route |
+| `method_not_allowed` | 405 | The route does not accept this method |
+| `invalid_config` | 400 | `PUT` / `PATCH /config` body cannot be applied as a configuration |
+| `lease_timing_rejected` | 400 | The `ttl` / `loop_wait` / `retry_timeout` change breaks the lease-timing constraint |
+| `stored_config_invalid` | 409 on `PATCH /config`, 500 on `GET /config` | The `/config` document stored in the DCS does not parse; repair it with `PUT /config` |
+| `command_rejected` | 409 | The HA loop refused the command (ineligible candidate, no leader, `POST /recovery` state changed, and so on). Structured data such as the recovery assessment is in `details` |
+| `command_failed` | 500 | The HA loop ran the command and it failed (for example a stop that did not complete) |
+| `leader_lock_held` | 409 | `POST /vote` while the leader lock is held |
+| `write_conflict` | 409 | The DCS did not take the `/config` write |
+| `dcs_unavailable` | 503 | No DCS handle, or a DCS read or write failed (status changed from 500 for `/config`) |
+| `ha_loop_unavailable` | 503 | The command channel is missing, closed or gave no reply (status changed from 500 when the channel is closed) |
+| `busy` | 503 | `GET /wal` or `POST /vote`: too many concurrent calls |
+| `timeout` | 503 | `GET /wal` read or `POST /vote` fence timed out |
+| `wal_unavailable` | 503 | `GET /wal` or `POST /vote`: probe or fence unavailable or failed, or the timeline is unknown |
+| `internal` | 500 | Reserved for unexpected server errors; not emitted by any handler today |
+
+Basic Auth now compares the user name and password in constant time. The undocumented `Authorization: Bearer <base64(user:password)>` form is removed; send `Authorization: Basic <base64(user:password)>` (`curl -u`, `pg-ha-ctl --username` and the peer vote call already do).
 ### Primary check
 
 ```bash
@@ -204,16 +236,16 @@ Response of an immediate switchover:
 {"status": "accepted", "message": "Switchover initiated, leader lock released"}
 ```
 
-With `scheduled_at`, the response is HTTP 409 and `message` contains `scheduled switchover is not implemented`. `status` is always lowercase: `accepted`, `rejected`, `error`. An ineligible candidate (sync is on and the candidate is not in `/sync`) returns HTTP 409:
+With `scheduled_at`, the response is HTTP 409 and `message` contains `scheduled switchover is not implemented`. An accepted command answers `{"status": "accepted", "message": ...}`; every other outcome is the error object (see "REST error responses"). An ineligible candidate (sync is on and the candidate is not in `/sync`) returns HTTP 409:
 
 ```json
-{"status": "rejected", "message": "Candidate 'node3' is not a synchronous standby (sync mode requires /sync membership)"}
+{"code": "command_rejected", "message": "Candidate 'node3' is not a synchronous standby (sync mode requires /sync membership)", "details": null}
 ```
 
 A candidate that does not exist, has `nofailover` or `failover_priority: 0`, or is not Running is also 409. (Candidates are checked against the tags each node publishes in its member record. A node that is itself the designated candidate also refuses to promote when its own config says `nofailover` or `failover_priority: 0`.) A candidate that carries a rewind-check marker (`pg-ha.rewind_check`, not yet verified with pg_rewind) is also 409, and the same applies to `POST /failover`:
 
 ```json
-{"status": "rejected", "message": "Candidate 'node2' has a rewind-check marker (not yet verified with pg_rewind)"}
+{"code": "command_rejected", "message": "Candidate 'node2' has a rewind-check marker (not yet verified with pg_rewind)", "details": null}
 ```
 
 After the request is accepted, if the candidate cannot take part in the election under [invariants.md](invariants.md) 1a "D6" (for example it is not on the latest timeline), other nodes log WARN `Designated candidate <c> may not take part in the election (it is not running, is not allowed to fail over, or is not shown to be on the latest timeline); proceeding as if no candidate were designated` and elect as if no candidate had been designated: the `leader` in `/failover` is still excluded, and the lock is not given back to the old primary that just stepped down.
@@ -221,7 +253,7 @@ After the request is accepted, if the candidate cannot take part in the election
 When no candidate is specified, and aside from this node there is no member that is running, allowed to fail over, and (when sync is on) a member of `/sync`, the response is 409. `/failover` is not written, and PostgreSQL is not stopped:
 
 ```json
-{"status": "rejected", "message": "No other running member can take over; refusing switchover without a candidate"}
+{"code": "command_rejected", "message": "No other running member can take over; refusing switchover without a candidate", "details": null}
 ```
 
 **Cancel a scheduled switchover:** `DELETE /switchover` can still clear a leftover `pending_switchover` in this process (a historical field). Scheduled switchover is not implemented; do not rely on it in production.
@@ -444,7 +476,7 @@ Reason: if the lock holder has not successfully renewed again within `ttl` − `
   When `bootstrap.dcs` does not satisfy it, the error begins with `bootstrap.dcs:`.
 - When `PATCH` / `PUT /config` changes `ttl`, `loop_wait`, or `retry_timeout` and the result does not satisfy the constraint, the response is 400 and the configuration is not written:
   ```json
-  {"error": "Rejected, configuration not changed: ttl (15) must be >= loop_wait (6) + retry_timeout (5) + watchdog.safety_margin (5) = 16: ..."}
+  {"code": "lease_timing_rejected", "message": "Rejected, configuration not changed: ttl (15) must be >= loop_wait (6) + retry_timeout (5) + watchdog.safety_margin (5) = 16: ...", "details": null}
   ```
   Items absent from the dynamic configuration are computed from the static values of the node that receives the request. `safety_margin` exists only as a static value. A request that does not change these three items is not checked.
 - A dynamic change to `ttl` / `retry_timeout` takes effect immediately: both the TTL written into the lock and the DCS-write timeout are read from atomic variables, and `PATCH` / `PUT /config` updates them as soon as validation passes (`RaftDcs::set_lock_timing`). No restart is required. Before increasing `loop_wait`, still confirm that `ttl >= loop_wait + retry_timeout + safety_margin` holds (otherwise the response is 400 and the configuration is not written).
@@ -618,7 +650,7 @@ The candidate does not ask a voter for a plain read. On `POST /vote` the voter, 
 
 - It exists so a candidate can compare live positions during the vote. The published `wal_position` is refreshed only once per `loop_wait` and can be stale, which is acceptable for the priority election but not for quorum.
 - It needs **no authentication**, like the health checks, so peers can call it without sharing Basic Auth credentials. It exposes the node name, the cluster scope, the timeline, the WAL position and the recovery flag. Limit access to the REST port to the cluster nodes and your monitoring (firewall or network policy), as you would for the other open endpoints.
-- Each call opens a PostgreSQL superuser connection, so at most 8 run at the same time. Beyond that, and also when the probe is unavailable, times out (1.8 s), fails, or the timeline is unknown, it answers `503` (`{"error": "..."}`, `"busy"` when the limit is hit). A 503 simply means no vote from this node.
+- Each call opens a PostgreSQL superuser connection, so at most 8 run at the same time. Beyond that, and also when the probe is unavailable, times out (1.8 s), fails, or the timeline is unknown, it answers `503` (the error object, see "REST error responses"; `code` is `wal_unavailable`, `timeout` or `busy`, and `busy` when the limit is hit). A 503 simply means no vote from this node.
 - With `restapi.tls` the peers call over HTTPS and trust `ca_cert`. With `require_client_cert: true` the caller presents its own server certificate, so every node's certificate must be accepted by every other node's CA.
 - Every node must be able to reach every other node's REST port (`api_url` in the member record). Otherwise nobody can win a vote and a failover leaves the cluster without a primary.
 
@@ -1583,7 +1615,7 @@ journalctl -u pg-ha -o cat --no-pager | jq 'select((.fields.message // "") | con
 | `unmanaged recovery` / `operator action required` | PostgreSQL is in recovery but has no `standby.signal` (archive recovery via `recovery.signal`, or `standby.signal` was deleted) | See "Scenario 7" |
 | A member's `state` is `unknown`, but the process is running | This round could not observe `pg_is_in_recovery()`, or the node is in a recovery that pg-ha did not create | Look at `pg_in_recovery` from `GET /patroni` and at the logs. If it continues for many rounds, check whether PostgreSQL is stuck |
 | `PostgreSQL failed to start` | Data-directory permissions, or a port conflict | Check the permissions with `chmod 0700 PGDATA`, and the port with `ss -tlnp` |
-| The API returns `401 Unauthorized` | The Basic Auth credentials are wrong | Check the configured username and password |
+| The API returns `401 Unauthorized` | The Basic Auth credentials are wrong (`code` is `unauthorized`) | Check the configured username and password |
 | The proxy on 6432 cannot be connected to | The primary is unhealthy, or HA is not ready | Check the `/primary` endpoint |
 | `pending_restart = true` | A PostgreSQL parameter that requires a restart was changed | Run `POST /restart` |
 | The node restarts over and over, with `Configuration error: ttl (...) must be ...` | The configuration does not satisfy `ttl > loop_wait`, or `ttl >= loop_wait + retry_timeout + watchdog.safety_margin` | See "HA timing-parameter constraints" |
@@ -1596,7 +1628,7 @@ journalctl -u pg-ha -o cat --no-pager | jq 'select((.fields.message // "") | con
 
 The CLI talks only to REST. The flag is `--endpoint` (default `http://127.0.0.1:8008`), not `--url`.
 
-Management endpoints require Basic Auth when `restapi.username` and `restapi.password` are configured. `--username` overrides the environment variable `PG_HA_USERNAME`, and `--password` overrides `PG_HA_PASSWORD`. If both are empty, no `Authorization` header is sent, which is the same as before on a cluster that has authentication turned off. If only one of the two is set, the process exits with code 2 and sends no request. When both are set, every request carries Basic Auth, including `list`. Put the password in an environment variable so it does not show up in the process list. A non-2xx response (including 401) exits with code 1 and prints the status code plus the response's `error` or `message`.
+Management endpoints require Basic Auth when `restapi.username` and `restapi.password` are configured. `--username` overrides the environment variable `PG_HA_USERNAME`, and `--password` overrides `PG_HA_PASSWORD`. If both are empty, no `Authorization` header is sent, which is the same as before on a cluster that has authentication turned off. If only one of the two is set, the process exits with code 2 and sends no request. When both are set, every request carries Basic Auth, including `list`. Put the password in an environment variable so it does not show up in the process list. A non-2xx response (including 401) exits with code 1 and prints the status code plus the response's `message`.
 
 When REST is HTTPS, change `--endpoint` to `https://`. When the server certificate is issued by a private CA, add `--cacert` (it overrides `PG_HA_CACERT`). When `require_client_cert: true`, also add `--cert` and `--key` (they override `PG_HA_CERT` and `PG_HA_KEY`). If only the certificate or only the private key is given, the exit code is 2 and no request is sent. Basic Auth is what answers an HTTP 401. Without those three files, mTLS fails during the handshake and never reaches 401.
 

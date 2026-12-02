@@ -48,10 +48,8 @@ pub fn format_http_result(
     body: &Value,
     sent_auth: bool,
 ) -> Result<String, String> {
-    let detail = body["error"]
-        .as_str()
-        .or_else(|| body["message"].as_str())
-        .unwrap_or("");
+    // Errors and accepted replies both carry a human `message`.
+    let detail = body["message"].as_str().unwrap_or("");
     let line = if detail.is_empty() {
         format!("[{}]", status.as_u16())
     } else {
@@ -162,7 +160,7 @@ mod tests {
     fn unauthorized_without_credentials_names_the_flags() {
         let err = format_http_result(
             StatusCode::UNAUTHORIZED,
-            &json!({"error": "Unauthorized"}),
+            &json!({"code": "unauthorized", "message": "Unauthorized", "details": null}),
             false,
         )
         .unwrap_err();
@@ -176,7 +174,7 @@ mod tests {
     fn unauthorized_with_credentials_has_no_hint() {
         let err = format_http_result(
             StatusCode::UNAUTHORIZED,
-            &json!({"error": "Unauthorized"}),
+            &json!({"code": "unauthorized", "message": "Unauthorized", "details": null}),
             true,
         )
         .unwrap_err();
@@ -184,17 +182,17 @@ mod tests {
     }
 
     #[test]
-    fn success_uses_message_and_failure_prefers_error() {
+    fn success_and_failure_both_use_message() {
         let ok = format_http_result(StatusCode::OK, &json!({"message": "switched"}), true).unwrap();
         assert_eq!(ok, "[200] switched");
         let err = format_http_result(
             StatusCode::BAD_REQUEST,
-            &json!({"error": "nope", "message": "ignored"}),
+            &json!({"code": "invalid_request", "message": "nope", "details": null}),
             true,
         )
         .unwrap_err();
         assert_eq!(err, "[400] nope");
-        let err = format_http_result(StatusCode::BAD_REQUEST, &json!({"error": "nope"}), false)
+        let err = format_http_result(StatusCode::BAD_REQUEST, &json!({"message": "nope"}), false)
             .unwrap_err();
         assert_eq!(err, "[400] nope");
     }
