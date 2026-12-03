@@ -1,14 +1,29 @@
 //! Builds the reference data directory used by the format regression test.
 //!
-//! The checked-in fixture `tests/fixtures/data-dir-v0` was produced by running
-//! [`build`] on the last build that wrote the unversioned format (no
-//! `format_version` anywhere, no WAL header). The regression test builds the
-//! same directory with the current code and compares the state read back from
-//! both, so the fixture only changes when the format is changed on purpose.
+//! The checked-in fixture `tests/fixtures/data-dir-v2` was produced by
+//! [`create`] with the current WAL format (version 2). The regression test
+//! builds the same directory with the current code and compares the state and
+//! identity read back from both, so the fixture only changes when the format
+//! is changed on purpose. `tests/fixtures/data-dir-v0` was written by the last
+//! build of the unversioned format (no `format_version` anywhere, no WAL
+//! header); the current build refuses it.
 
 use super::*;
 use openraft::{CommittedLeaderId, Membership};
 use std::collections::BTreeSet;
+
+/// Node id and cluster id recorded in the checked-in v2 fixture.
+pub(super) const FIXTURE_NODE_ID: NodeId = 0x8000_0000_0000_0007;
+pub(super) const FIXTURE_CLUSTER_ID: u128 = 0x0123_4567_89ab_cdef_0011_2233_4455_6677;
+
+/// Build the reference directory at `dir` with the fixture identity.
+pub(super) async fn create(dir: &std::path::Path) {
+    let mut s = Arc::new(
+        MemStore::new_persistent_with_node_id(dir.to_path_buf(), FIXTURE_NODE_ID).unwrap(),
+    );
+    s.adopt_cluster_id(FIXTURE_CLUSTER_ID).await.unwrap();
+    build(&mut s).await;
+}
 
 pub(super) fn log_id(term: u64, index: u64) -> LogId<NodeId> {
     LogId::new(CommittedLeaderId::new(term, 1), index)

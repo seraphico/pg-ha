@@ -229,14 +229,15 @@ flowchart LR
 
 **磁盘格式与版本**：每个持久化文件都带格式版本，以便以后升级格式时能识别并迁移。
 
-| 文件 | 版本记在哪里 | 版本 0（没有版本号） | 版本 1（当前） |
-|------|--------------|----------------------|----------------|
-| `raft_log.wal` | 文件的第一条记录是 `Header`（类型 4），载荷为 bincode 编码的 u32 | 没有 `Header`，只有 Append / Purge / Truncate 记录 | `Header` 之后是同样的记录 |
-| `hard_state.json`、`state_machine.json`、`membership.json`、`snapshot.json` | 顶层数字字段 `format_version` | 没有该字段，其余字段相同 | 同样的字段加 `format_version: 1` |
+| 文件 | 版本记在哪里 | 版本 0（没有版本号） | 版本 1 | 版本 2（WAL 当前） |
+|------|--------------|----------------------|--------|--------------------|
+| `raft_log.wal` | 文件的第一条记录是 `Header`（类型 4），载荷为 bincode 编码（定长小端） | 没有 `Header`，只有 Append / Purge / Truncate 记录 | `Header{format_version}`（4 字节），之后是 Append / Purge / Truncate | `Header{format_version, node_id, cluster_id?}`（u32、u64、可选 u128，13 或 29 字节），之后是 Append / Purge / Truncate / `Identity`（类型 5，载荷为 u128 `cluster_id`） |
+| `hard_state.json`、`state_machine.json`、`membership.json`、`snapshot.json` | 顶层数字字段 `format_version` | 没有该字段，其余字段相同 | 同样的字段加 `format_version: 1`（JSON 当前） | 无 |
 
-读取规则：没有版本号的文件按版本 0 读取，内容和今天的格式一致，升级后无需任何操作；非空的版本 0 WAL 继续追加，下一次压缩（`WalWriter::compact`）重写时才带上版本 1 的 `Header`。文件声明的版本比本程序支持的新（或 `format_version` 不是数字）时，启动失败并返回指出文件名和版本的 `StorageError`，程序不会猜测格式，也不会当作空数据重新开始。
+读取规则：没有版本号的 JSON 文件按版本 0 读取，内容和今天的格式一致，升级后无需任何操作。WAL 只读版本 2：版本 0（没有 `Header`）和版本 1 的 WAL 被拒绝，错误信息写明旧格式不做迁移、需要重建集群，文件不会被截断或改写（不提供迁移，随 v0.2.1 发布）。文件声明的版本比本程序支持的新（或 JSON 的 `format_version` 不是数字）时，同样启动失败并返回指出文件名和版本的 `StorageError`，程序不会猜测格式，也不会当作空数据重新开始。
+**节点身份**：身份只存在 `raft_log.wal` 里，没有额外文件。`node_id`（非零随机 u64）在创建 WAL 时生成并写入 `Header`，`Header` 和数据目录都 fsync 之后才开始使用；`cluster_id`（u128）单次赋值，用 `Identity` 记录追加并 fsync，已有相同值则不再写，不同值被拒绝。重放时 `Identity` 只能出现在第一条 Append / Purge / Truncate 之前，之后出现、与已有值冲突或没有 `Header` 都是损坏。压缩时新文件的 `Header` 带完整身份。没有有效 `Header` 却存在四个 JSON 文件之一（Raft 状态）时拒绝启动，不会生成新的 `node_id`；只有一条已损坏的 `Header` 且没有任何 Raft 状态时，按崩溃留下的残缺处理并重新生成 `node_id`。
 **损坏与读不出的文件**：启动时，JSON 文件存在但读不出或解析失败，WAL 打不开，或数据目录建不出来，都让启动失败，错误里写明文件名；不会把该文件当作不存在、也不会在没有 WAL 的情况下继续运行。缺少文件是正常的（首次启动或还没写过）。WAL 回放时遇到读不出的记录（不完整、magic 错、长度越界、CRC 不符），只在它后面再没有有效记录时才当作崩溃留下的残缺尾部丢弃：崩溃只会损坏最后一次 fsync 之后写入的字节，这些条目从未确认给 Raft。读不出的记录后面还有有效记录，说明损坏在文件中间，启动失败并报出字节偏移，文件保持原样。CRC 正确但内容用不了的记录（未知记录类型、载荷解不开、不在开头的 `Header`）不可能来自残缺写入，同样启动失败。处理见运维「场景 5」。
-降级（用旧版本程序读新版本写的文件）不受支持：旧程序会把 `Header` 当成损坏的尾部，把整个 WAL 截断为空并从空日志开始。快照里的 `data`（状态机的 JSON 字节）是节点之间传输的内容，没有单独的版本号，它随 `snapshot.json` 的版本一起演进。
+降级（用旧版本程序读新版本写的文件）不受支持：版本 1 的程序读到版本 2 的 `Header` 时，因版本更新而拒绝启动，不会改写文件。快照里的 `data`（状态机的 JSON 字节）是节点之间传输的内容，没有单独的版本号，它随 `snapshot.json` 的版本一起演进。
 
 **已知限制（崩溃一致性）**：上述文件各自原子写入（临时文件、fsync、rename、目录 fsync），但彼此之间不是一个原子操作。应用日志时先写 `state_machine.json`，再写保存 `last_applied_log` 的 `membership.json`；进程在两次写之间崩溃，只会留下"数据比 `last_applied_log` 新"的状态，重启后 openraft 会重放这些条目，结果不变。反过来（`last_applied_log` 已持久而数据文件没有）只在数据文件的 rename 没有真正落盘时出现，例如目录 fsync 报告成功而 rename 实际没有落盘，此时该条目会在这个节点上丢失。目录 fsync 失败本身会作为写入失败返回（见不变量 P4），不会被忽略。崩溃注入测试（`store/crash_tests.rs`、`raft_dcs/crash_cluster_tests.rs`）覆盖了每个持久化点；这个缺口用一个标记为 `#[ignore]` 的测试保留。
 
