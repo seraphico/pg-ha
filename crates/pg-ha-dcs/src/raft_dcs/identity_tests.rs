@@ -605,9 +605,13 @@ async fn first_rpc_with_a_cluster_id_is_adopted_and_recorded() {
     assert_eq!(post(None, Some(&hex)).await.unwrap().status(), 409);
     assert_eq!(post(Some(&own), None).await.unwrap().status(), 409);
     assert_eq!(node.dcs.identity().cluster_id, None);
-    // Malformed header.
+    // Malformed headers (cluster id, then target id).
     assert_eq!(
         post(Some(&own), Some("nothex")).await.unwrap().status(),
+        400
+    );
+    assert_eq!(
+        post(Some("nothex"), Some(&hex)).await.unwrap().status(),
         400
     );
     assert_eq!(node.dcs.identity().cluster_id, None);
