@@ -387,7 +387,7 @@
 
 | 日期 | PR | 说明 |
 |------|----|------|
-| 2026-12-03 | #TBD | P6 补充并关闭第 9 节登记的两个过渡风险：每个 Raft RPC 带 `x-pg-ha-cluster-id` 和 `x-pg-ha-target-id`，缺头、目标 ID 不是本节点、`cluster_id` 不一致、本节点有 Raft 状态却没有 `cluster_id` 一律 409（目标 ID 先于采纳，丢了数据目录的节点不会采纳 leader 的 `cluster_id`）；服务端 ERROR 每个对端每 30 秒最多一条，客户端先读状态码并记 WARN；启动时与可达对端比对 `cluster_id`，检查本节点地址与成员表一致，数据目录丢失的节点退出。`/raft/identify` 不受这些头约束，仍在 P5 的 mTLS 之后。P5 正文不变 |
+| 2026-12-03 | #127 | P6 补充并关闭第 9 节登记的两个过渡风险：每个 Raft RPC 带 `x-pg-ha-cluster-id` 和 `x-pg-ha-target-id`，缺头、目标 ID 不是本节点、`cluster_id` 不一致、本节点有 Raft 状态却没有 `cluster_id` 一律 409（目标 ID 先于采纳，丢了数据目录的节点不会采纳 leader 的 `cluster_id`）；服务端 ERROR 每个对端每 30 秒最多一条，客户端先读状态码并记 WARN；启动时与可达对端比对 `cluster_id`，检查本节点地址与成员表一致，数据目录丢失的节点退出。`/raft/identify` 不受这些头约束，仍在 P5 的 mTLS 之后。P5 正文不变 |
 | 2026-12-03 | #125 | 新增 P6（节点身份）：`node_id` 随机生成、写进 `raft_log.wal` 后不再改变；有 Raft 状态却没有有效身份时拒绝启动；`cluster_id` 先落盘再被依赖；全新集群的首次引导由全体节点 ID 中最小的节点通过 `GET /raft/identify` 交换后调用一次 `initialize`，要求所有节点在线且地址集合一致；没有 `cluster_id` 的节点采纳第一个带 `cluster_id` 头的 Raft RPC。P6 与 P5 互补：P5 管谁能连，P6 管连上的是不是对的节点。P5 正文不变。第 9 节登记尚未实现的 RPC 身份检查 |
 | 2026-12-02 | #121 | S6（5）与 S7 的节点间读取（`GET /wal`、`POST /vote`）改为固定形状：`wal_position` 和 `timeline_history[].switchpoint` 是 LSN 字符串，两个端点键集相同，`timeline_history` 总是数组（没有历史文件时是 `[]`，读取方按没有祖先处理，前缀规则仍然 fail closed）。读取方不同时接受数字，旧版本的应答是坏响应、不计票，所以混合版本的集群无法进行 quorum 选举。投票规则本身不变 |
 | 2026-12-02 | #120 | S1 补充：`POST /switchover` 把当前 leader 自己指定为 candidate 时在降级之前拒绝（409），不写 `/failover`、不停库。此前它被接受并释放 leader 锁，而指定的接任者就是刚退下的节点 |
