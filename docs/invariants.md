@@ -387,7 +387,7 @@
 
 | 日期 | PR | 说明 |
 |------|----|------|
-| 2026-12-03 | #TBD | 新增 P6（节点身份）：`node_id` 随机生成、写进 `raft_log.wal` 后不再改变；有 Raft 状态却没有有效身份时拒绝启动；`cluster_id` 先落盘再被依赖；全新集群的首次引导由全体节点 ID 中最小的节点通过 `GET /raft/identify` 交换后调用一次 `initialize`，要求所有节点在线且地址集合一致；没有 `cluster_id` 的节点采纳第一个带 `cluster_id` 头的 Raft RPC。P6 与 P5 互补：P5 管谁能连，P6 管连上的是不是对的节点。P5 正文不变。第 9 节登记尚未实现的 RPC 身份检查 |
+| 2026-12-03 | #125 | 新增 P6（节点身份）：`node_id` 随机生成、写进 `raft_log.wal` 后不再改变；有 Raft 状态却没有有效身份时拒绝启动；`cluster_id` 先落盘再被依赖；全新集群的首次引导由全体节点 ID 中最小的节点通过 `GET /raft/identify` 交换后调用一次 `initialize`，要求所有节点在线且地址集合一致；没有 `cluster_id` 的节点采纳第一个带 `cluster_id` 头的 Raft RPC。P6 与 P5 互补：P5 管谁能连，P6 管连上的是不是对的节点。P5 正文不变。第 9 节登记尚未实现的 RPC 身份检查 |
 | 2026-12-02 | #121 | S6（5）与 S7 的节点间读取（`GET /wal`、`POST /vote`）改为固定形状：`wal_position` 和 `timeline_history[].switchpoint` 是 LSN 字符串，两个端点键集相同，`timeline_history` 总是数组（没有历史文件时是 `[]`，读取方按没有祖先处理，前缀规则仍然 fail closed）。读取方不同时接受数字，旧版本的应答是坏响应、不计票，所以混合版本的集群无法进行 quorum 选举。投票规则本身不变 |
 | 2026-12-02 | #120 | S1 补充：`POST /switchover` 把当前 leader 自己指定为 candidate 时在降级之前拒绝（409），不写 `/failover`、不停库。此前它被接受并释放 leader 锁，而指定的接任者就是刚退下的节点 |
 | 2026-12-02 | #119 | H2 与稳态检查改用固定形状的 REST 响应体：`/patroni` 换成 `/node`，`replication_lag` 改为 `replication_lag_bytes`，`/replica` 的 503 原因由文本改为固定代码 `noloadbalance`、`leaderless_stuck`，lag 未知时为 `"replication_lag_bytes": null`。只改表述，检查本身不变 |
