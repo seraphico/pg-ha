@@ -14,7 +14,8 @@
 #      node is rewound;
 #   T4a (5 nodes) race: the lost voter returns between explain and apply;
 #   T4b (5 nodes) race: the candidate is killed right after the apply; the lost
-#      voter's container and volumes are destroyed and it joins again as a new node.
+#      voter's container and volumes are destroyed; recreated with empty volumes it is refused
+#      (data directory lost, exit non-zero) and the other four nodes keep serving.
 #
 # Why 5 nodes for T3/T4: the DCS is the built-in Raft over the pg-ha nodes. With
 # 3 nodes, losing the primary and one voter loses the Raft majority, so no
@@ -624,7 +625,7 @@ test_lost_voter_returns_before_apply() {
 
 # ── T4b: the candidate is killed right after the apply; the lost voter is destroyed ──
 test_candidate_killed_after_apply() {
-    log_section "T4b ($QRC_NODES nodes): kill the candidate after the apply; the lost voter is destroyed and rejoins as a new node"
+    log_section "T4b ($QRC_NODES nodes): kill the candidate after the apply; the lost voter is destroyed and is refused as a new node"
     local p L n cand digest s vols v
     p=$(qrc_prepare)
     assert_not_empty "$p" "cluster ready in quorum mode (primary $p)"
@@ -685,21 +686,48 @@ test_candidate_killed_after_apply() {
     comm -23 "$TMPD/b-hold-$L.ids" "$TMPD/b-surv.ids" > "$TMPD/b-onlylost.ids"
     qrc_ids_checked "$newp" "$TMPD/b-rows.ids" "T4b new primary"
     qrc_assert_acked "T4b" "$TMPD/b-acked.ids" "$TMPD/b-rows.ids" "$TMPD/b-onlylost.ids" "$TMPD/b-surv.ids"
-    # The destroyed voter comes back as a new node.
+    # The destroyed voter cannot come back as a new node: a node whose data
+    # directory is lost is refused until the cluster is rebuilt (node identity).
+    # It must exit non-zero with that message; the other nodes keep serving.
     qrc_compose_up "$L"
     docker start "$(qrc_c "$p")" > /dev/null 2>&1
-    local final
-    final=$(qrc_ready 480)
-    assert_not_empty "$final" "the destroyed $L and the old primary $p joined again (one primary, every standby 200)"
+    local w=0 code
+    while [ "$w" -lt 90 ] && qrc_running "$L"; do sleep 1; w=$((w + 1)); done
+    code=$(docker inspect -f '{{.State.ExitCode}}' "$(qrc_c "$L")" 2>/dev/null)
+    qrc_check "$(qrc_running "$L" && echo false || echo true)" "T4b: the recreated $L (new data directory) exited"
+    qrc_check "$([ -n "$code" ] && [ "$code" != 0 ] && echo true || echo false)" "T4b: $L exited with a non-zero code (got '$code')"
+    qrc_check "$(docker logs "$(qrc_c "$L")" 2>&1 | grep -q 'Replacing a node whose data directory was lost is not supported yet; rebuild the cluster' && echo true || echo false)" \
+        "T4b: $L logged the data-directory-lost refusal"
+    local final ok i m
+    local start=$SECONDS
+    final=""
+    while [ $((SECONDS - start)) -lt 480 ]; do
+        final=$(qrc_primary)
+        if [ -n "$final" ]; then
+            ok=1
+            for m in "${NODES[@]}"; do
+                [ "$m" = "$final" ] || [ "$m" = "$L" ] && continue
+                [ "$(qrc_code "$m" replica)" = 200 ] || { ok=0; break; }
+            done
+            [ "$ok" = 1 ] && break
+        fi
+        final=""
+        sleep 2
+    done
+    assert_not_empty "$final" "T4b: the four other nodes serve (one primary, every other standby 200) without $L"
+    [ -n "$final" ] || return
+    ok=failed
+    for i in $(seq 1 30); do
+        [ "$(qrc_psql "$final" "insert into ql_ack default values returning id" | grep -c '^[0-9]')" = 1 ] && { ok=ok; break; }
+        sleep 2
+    done
+    assert_eq "ok" "$ok" "T4b: a write is acknowledged on the primary $final without $L"
     qrc_sampler_stop t4b
     sleep 5
     qrc_ids_checked "$final" "$TMPD/b-final.ids" "T4b final primary"
-    qrc_ids_checked "$L" "$TMPD/b-L.ids" "T4b rebuilt $L"
-    assert_eq "0" "$(diff "$TMPD/b-L.ids" "$TMPD/b-final.ids" | wc -l | tr -d ' ')" "the rebuilt $L holds exactly the primary's rows"
     qrc_ids_checked "$p" "$TMPD/b-p.ids" "T4b old primary $p"
     assert_eq "0" "$(diff "$TMPD/b-p.ids" "$TMPD/b-final.ids" | wc -l | tr -d ' ')" "the old primary $p was rewound to exactly the primary's rows"
 }
-
 QRC_TESTS="${QRC_TESTS:-t1 t2 t3 t4a t4b}"
 qrc_wants() { case " $QRC_TESTS " in *" $1 "*) return 0 ;; esac; return 1; }
 log_section "TEST: quorum recovery ($QRC_NODES nodes, REST_TLS=$REST_TLS, tests: $QRC_TESTS)"
