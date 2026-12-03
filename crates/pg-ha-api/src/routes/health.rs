@@ -1,7 +1,7 @@
 //! Health check handlers for the router.
 
 use super::error::{ApiError, ApiQuery};
-use super::fmt::lsn_opt;
+use super::fmt::{lsn_opt, lsn_string};
 use super::router_state::{ReplicaQuery, RouterState};
 use axum::{Json, extract::State, http::StatusCode, response::IntoResponse};
 use pg_ha_core::cluster::{MemberRole, MemberState};
@@ -264,6 +264,35 @@ pub(crate) async fn get_cluster(State(state): State<RouterState>) -> impl IntoRe
     .into_response()
 }
 
+/// The body of `GET /wal` and `POST /vote`: one fixed shape, every key always
+/// present. LSNs are PostgreSQL strings. `timeline_history` is always an
+/// array: `[]` means this node has no history file to report (timeline 1, or
+/// the file is missing or unreadable), which a reader treats as "no
+/// ancestors known" (the prefix rule then counts no older-timeline voter).
+fn wal_body(
+    name: &str,
+    scope: &str,
+    wal: &pg_ha_core::WalStatus,
+    history: Vec<(u64, u64)>,
+    fenced: bool,
+) -> serde_json::Value {
+    json!({
+        "name": name,
+        "scope": scope,
+        "timeline": wal.timeline,
+        "wal_position": lsn_string(wal.wal_position),
+        "pg_in_recovery": wal.in_recovery,
+        "pg_ha_version": pg_ha_core::VERSION,
+        "fenced": fenced,
+        "timeline_history": history
+            .into_iter()
+            .map(|(timeline, switchpoint)| {
+                json!({"timeline": timeline, "switchpoint": lsn_string(switchpoint)})
+            })
+            .collect::<Vec<_>>(),
+    })
+}
+
 /// GET /wal
 /// Live WAL position and timeline of this node, read from PostgreSQL now (not
 /// the published copy). Open like the other health routes; peers call it
@@ -290,28 +319,18 @@ pub(crate) async fn wal_endpoint(State(state): State<RouterState>) -> impl IntoR
         let s = state.app.read().await;
         (s.name.clone(), s.scope.clone())
     };
-    let mut body = json!({
-        "name": name,
-        "scope": scope,
-        "timeline": wal.timeline,
-        "wal_position": wal.wal_position,
-        "pg_in_recovery": wal.in_recovery,
-        "pg_ha_version": pg_ha_core::VERSION,
-    });
     // This node's own history file for its timeline, so that a
     // `recover` explain served by another node counts voters with the same
-    // prefix rule as this node's own vote.
-    if let Some(timeline) = wal.timeline
-        && let Some(lines) = probe.timeline_history(timeline).await
-    {
-        body["timeline_history"] = lines
-            .into_iter()
-            .map(
-                |(timeline, switchpoint)| json!({"timeline": timeline, "switchpoint": switchpoint}),
-            )
-            .collect();
-    }
-    (StatusCode::OK, Json(body)).into_response()
+    // prefix rule as this node's own vote. `[]` when there is none.
+    let history = match wal.timeline {
+        Some(timeline) => probe.timeline_history(timeline).await.unwrap_or_default(),
+        None => Vec::new(),
+    };
+    (
+        StatusCode::OK,
+        Json(wal_body(&name, &scope, &wal, history, false)),
+    )
+        .into_response()
 }
 
 /// POST /vote
@@ -370,16 +389,14 @@ pub(crate) async fn vote_endpoint(State(state): State<RouterState>) -> impl Into
         let s = state.app.read().await;
         (s.name.clone(), s.scope.clone())
     };
+    // The fence answer carries this node's history like `GET /wal` does.
+    let history = match (wal.timeline, state.app.wal_probe()) {
+        (Some(timeline), Some(probe)) => probe.timeline_history(timeline).await.unwrap_or_default(),
+        _ => Vec::new(),
+    };
     (
         StatusCode::OK,
-        Json(json!({
-            "name": name,
-            "scope": scope,
-            "timeline": wal.timeline,
-            "wal_position": wal.wal_position,
-            "pg_in_recovery": wal.in_recovery,
-            "fenced": true,
-        })),
+        Json(wal_body(&name, &scope, &wal, history, true)),
     )
         .into_response()
 }

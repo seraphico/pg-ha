@@ -452,18 +452,20 @@ pub(crate) fn resolve_replica_wal(
 
 /// Parse a PostgreSQL LSN string (e.g., "0/3000060") into a byte offset (u64).
 ///
-/// LSN format is "A/B" where A and B are hexadecimal values.
-/// The result is (A << 32) | B, giving the total byte position.
+/// LSN format is "A/B" where A and B are 1 to 8 hexadecimal digits (either
+/// case; no sign, no whitespace). The result is (A << 32) | B, giving the
+/// total byte position. Anything else is None.
 pub fn parse_lsn(lsn: &str) -> Option<u64> {
-    let parts: Vec<&str> = lsn.split('/').collect();
-    if parts.len() != 2 {
-        return None;
-    }
-    let hi = u64::from_str_radix(parts[0], 16).ok()?;
-    let lo = u64::from_str_radix(parts[1], 16).ok()?;
-    Some((hi << 32) | lo)
+    let (hi, lo) = lsn.split_once('/')?;
+    let half = |s: &str| {
+        if (1..=8).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+            u64::from_str_radix(s, 16).ok()
+        } else {
+            None
+        }
+    };
+    Some((half(hi)? << 32) | half(lo)?)
 }
-
 /// A byte offset as PostgreSQL prints an LSN ("0/8037260").
 pub(crate) fn format_lsn(lsn: u64) -> String {
     format!("{:X}/{:X}", lsn >> 32, lsn & 0xFFFF_FFFF)
@@ -2621,6 +2623,38 @@ mod tests {
         assert_eq!(parse_lsn("0/0/0"), None);
         assert_eq!(parse_lsn("G/0"), None);
         assert_eq!(parse_lsn("0/G"), None);
+    }
+    #[test]
+    fn parse_lsn_is_strict() {
+        // Boundaries and either hex case.
+        assert_eq!(parse_lsn("FFFFFFFF/FFFFFFFF"), Some(u64::MAX));
+        assert_eq!(parse_lsn("ffffffff/ffffffff"), Some(u64::MAX));
+        assert_eq!(parse_lsn("0/00000001"), Some(1));
+        assert_eq!(parse_lsn("aB/cD"), Some((0xAB << 32) | 0xCD));
+        // A half wider than 32 bits would spill into the other half.
+        assert_eq!(parse_lsn("100000000/0"), None);
+        assert_eq!(parse_lsn("0/100000000"), None);
+        // Sign, whitespace, empty halves, prefixes, junk.
+        for bad in [
+            "+1/0",
+            "0/+1",
+            "-1/0",
+            " 0/0",
+            "0/0 ",
+            "0/ 0",
+            "/0",
+            "0/",
+            "/",
+            "0x1/0",
+            "0/0x1",
+            "1/2/3",
+            "0\\0",
+            "1234",
+            "０/0",
+            "0/3000060\n",
+        ] {
+            assert_eq!(parse_lsn(bad), None, "{bad:?}");
+        }
     }
 
     #[test]
