@@ -5,6 +5,11 @@ use crate::raft_dcs::{BootstrapError, BootstrapStep};
 use std::path::Path;
 use std::time::Duration;
 
+/// The multi-node tests here run one at a time. Each runs three persistent
+/// nodes that fsync on every Raft write; run together, and next to the crash
+/// cluster tests, they slow the disk enough to miss election timeouts.
+static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn test_dir(label: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("pg-ha-identity-{}-{label}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -31,6 +36,7 @@ async fn open(name: &str, dir: &Path) -> RaftDcs {
 /// acknowledgement, so a committed write proves it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn node_that_never_called_initialize_accepts_replication() {
+    let _serial = ONE_AT_A_TIME.lock().await;
     let base = test_dir("premise");
     let mut listeners = Vec::new();
     for _ in 0..2 {
@@ -284,6 +290,7 @@ fn voters(n: &TestNode) -> std::collections::BTreeSet<NodeId> {
 /// are not the position-derived 1..=3.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn three_fresh_nodes_bootstrap_exactly_once_and_share_one_cluster_id() {
+    let _serial = ONE_AT_A_TIME.lock().await;
     let (base, nodes) = start_three("form").await;
     let ids: Vec<NodeId> = nodes.iter().map(|n| n.dcs.identity().node_id).collect();
     assert!(
@@ -330,6 +337,7 @@ async fn three_fresh_nodes_bootstrap_exactly_once_and_share_one_cluster_id() {
 /// membership; a single restarted node catches up.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn full_restart_keeps_ids_cluster_id_and_membership() {
+    let _serial = ONE_AT_A_TIME.lock().await;
     let (base, nodes) = start_three("restart").await;
     form_cluster(&nodes).await;
     put(&nodes[0], "before").await;
@@ -389,6 +397,7 @@ fn has_log(n: &TestNode) -> bool {
 /// initializes a cluster.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn differing_address_lists_refuse_and_nobody_bootstraps() {
+    let _serial = ONE_AT_A_TIME.lock().await;
     let base = test_dir("differ");
     let live = free_addrs(2).await;
     let a_list = vec![live[0].clone(), live[1].clone(), "127.0.0.1:1".to_string()];
@@ -418,6 +427,7 @@ async fn differing_address_lists_refuse_and_nobody_bootstraps() {
 /// identify reports the collision and neither node bootstraps.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn copied_data_dir_is_refused_as_an_id_collision() {
+    let _serial = ONE_AT_A_TIME.lock().await;
     let base = test_dir("copy");
     let addrs = free_addrs(2).await;
     let dir_a = base.join("a");
@@ -447,6 +457,7 @@ async fn copied_data_dir_is_refused_as_an_id_collision() {
 /// without the header does not adopt anything.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn first_rpc_with_a_cluster_id_is_adopted_and_recorded() {
+    let _serial = ONE_AT_A_TIME.lock().await;
     let base = test_dir("adopt");
     let addrs = free_addrs(2).await;
     let node = TestNode::start("a", &base.join("a"), &addrs[0], addrs.clone()).await;
@@ -530,6 +541,7 @@ async fn first_rpc_with_a_cluster_id_is_adopted_and_recorded() {
 /// and whether the node holds Raft state.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn identify_reports_identity_pristine_and_membership() {
+    let _serial = ONE_AT_A_TIME.lock().await;
     let (base, nodes) = start_three("identify").await;
     let get = |addr: String| async move {
         reqwest::get(format!("http://{addr}/raft/identify"))
@@ -576,6 +588,7 @@ async fn identify_reports_identity_pristine_and_membership() {
 /// the cluster under the wrong identity; its first bootstrap step refuses.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn node_with_a_lost_data_dir_is_refused_and_not_adopted() {
+    let _serial = ONE_AT_A_TIME.lock().await;
     let (base, mut nodes) = start_three("lost").await;
     form_cluster(&nodes).await;
     put(&nodes[0], "x").await;
@@ -617,6 +630,7 @@ async fn node_with_a_lost_data_dir_is_refused_and_not_adopted() {
 /// `touch_member` publishes the node's id (16 hex digits) in its member record.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn touch_member_publishes_the_node_id() {
+    let _serial = ONE_AT_A_TIME.lock().await;
     let (base, nodes) = start_three("member").await;
     form_cluster(&nodes).await;
     let member = Member {
