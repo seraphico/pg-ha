@@ -211,13 +211,20 @@ async fn form_cluster(nodes: &[TestNode]) -> usize {
             tokio::time::Instant::now() < deadline,
             "cluster did not form: {leaders:?}"
         );
+        // All pristine nodes take their step at the same moment, as separate
+        // processes do: only the smallest id may initialize.
+        let mut round = tokio::task::JoinSet::new();
         for n in nodes {
             if n.dcs.store().is_pristine().await {
-                match n.step().await {
-                    Ok(BootstrapStep::Initialized { .. }) => initialized += 1,
-                    Ok(BootstrapStep::Waiting(_)) => {}
-                    Err(e) => panic!("bootstrap refused: {e}"),
-                }
+                let (dcs, addr, partners) = (n.dcs.clone(), n.addr.clone(), n.partners());
+                round.spawn(async move { dcs.first_bootstrap_step(&addr, &partners).await });
+            }
+        }
+        while let Some(done) = round.join_next().await {
+            match done.unwrap() {
+                Ok(BootstrapStep::Initialized { .. }) => initialized += 1,
+                Ok(BootstrapStep::Waiting(_)) => {}
+                Err(e) => panic!("bootstrap refused: {e}"),
             }
         }
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -601,6 +608,51 @@ async fn node_with_a_lost_data_dir_is_refused_and_not_adopted() {
         other => panic!("expected a refusal, got {other:?}"),
     }
     let _ = back.stop().await;
+    for n in nodes {
+        let _ = n.stop().await;
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// `touch_member` publishes the node's id (16 hex digits) in its member record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn touch_member_publishes_the_node_id() {
+    let (base, nodes) = start_three("member").await;
+    form_cluster(&nodes).await;
+    let member = Member {
+        name: "node0".into(),
+        conn_url: "postgres://node0:5432/postgres".into(),
+        api_url: "http://node0:8008".into(),
+        state: MemberState::Running,
+        role: MemberRole::Replica,
+        wal_position: None,
+        timeline: None,
+        tags: Default::default(),
+        version: None,
+        rewind_check: false,
+        lineage: None,
+        watchdog_failed: false,
+        node_id: None,
+    };
+    let value = serde_json::to_value(&member).unwrap();
+    assert!(
+        value["node_id"].is_null(),
+        "the caller does not set the node id"
+    );
+    nodes[0].dcs.touch_member(&value).await.unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let cluster = nodes[0].dcs.get_cluster().await.unwrap();
+        if let Some(m) = cluster.members.iter().find(|m| m.name == "node0") {
+            assert_eq!(
+                m.node_id.as_deref(),
+                Some(format!("{:016x}", nodes[0].dcs.identity().node_id).as_str())
+            );
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "member not stored");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     for n in nodes {
         let _ = n.stop().await;
     }
