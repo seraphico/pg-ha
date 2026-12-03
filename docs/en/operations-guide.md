@@ -1341,10 +1341,13 @@ sudo systemctl start pg-ha
 ### Scenario 4: Every node crashes at once (whole-cluster recovery)
 
 ```bash
-# 1. Start every node (the order does not matter: node_id comes from the sorted Raft addresses, and every node
-#    tries to bootstrap after a staggered delay; each node waits up to 30 s for a Raft leader,
-#    so start a majority within that time)
-sudo systemctl start pg-ha  # on node1 (node_id=1)
+# 1. Start every node (the order does not matter: each node's node_id and cluster_id are in the raft_log.wal
+#    of its own Raft data directory and do not change on restart, so not every node has to be online;
+#    a majority is enough to elect a leader. Each node waits up to 30 s for a Raft leader,
+#    so start a majority within that time.
+#    The first start of a brand-new cluster is different: it needs every configured node online, see
+#    "Node identity and first bootstrap" in the Deployment Guide)
+sudo systemctl start pg-ha  # on node1
 sleep 5
 sudo systemctl start pg-ha  # on node2
 sudo systemctl start pg-ha  # on node3
@@ -1603,10 +1606,26 @@ sudo -u pgha /usr/lib/postgresql/16/bin/pg_controldata \
 #    There is no log_entries.json
 sudo rm -rf /var/lib/pg-ha/raft/*
 
-# 4. Start the nodes (Raft bootstraps again)
+# 4. Start the nodes (the Raft data of every node is gone, which makes this a brand-new cluster: each node generates a
+#    new random node_id, and the node with the smallest ID generates a new cluster_id and bootstraps.
+#    The first bootstrap needs every node online within 30 seconds, otherwise the process logs an ERROR
+#    and keeps running, and a restart goes through the exchange again)
 #    The start order does not matter. With the Raft data gone, the `/timeline` record is gone too, and the election waits until the nodes have reported their timelines (see scenario 4a, "the latest timeline is unknown")
 sudo systemctl start pg-ha
 ```
+
+### Scenario 5a: the Raft data directory of one node is lost (disk replaced, deleted by mistake)
+
+The node starts with a newly created `raft_log.wal` and gets a new random `node_id`. The Raft RPCs of the cluster leader name the old ID and are refused (HTTP 409), so this node does not join the cluster under the wrong identity. It asks the other nodes for identify, finds that the cluster exists and that its new ID is not in the membership, and exits with a non-zero code. The log says:
+
+```
+ERROR pg_ha: Raft first bootstrap refused: cluster <cluster_id> already exists and node <node_id> is not a member. Replacing a node whose data directory was lost is not supported yet; rebuild the cluster
+```
+
+The other nodes are not affected and keep serving. This version has no way to replace a node online and no way to "write the old ID back": do not copy another node's data directory over (a repeated ID is refused). What to do:
+
+1. While the remaining nodes still form a majority, the cluster keeps serving; keep this node stopped.
+2. To bring it back into the cluster, rebuild the Raft data of every node as in scenario 5. Adding, removing and replacing nodes online, and changing a node's address, are not done yet (see [TODO.md](TODO.md)).
 
 ### Scenario 6: Raft data-directory write failure (disk full / IO error)
 

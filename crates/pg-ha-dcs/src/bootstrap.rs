@@ -1,0 +1,423 @@
+//! First bootstrap of a new cluster.
+//!
+//! Every pristine node asks all configured partners for `GET /raft/identify`.
+//! Only when all N nodes answered, report the same address list, no cluster
+//! id and no Raft state does the node with the smallest id generate the
+//! cluster id and call `initialize` once, with all N ids and addresses. The
+//! other nodes wait and adopt the cluster id from the first Raft RPC of the
+//! leader. [`decide`] is the pure part of that rule.
+
+use serde::{Deserialize, Serialize};
+
+use crate::store::NodeId;
+
+/// `format_version` of the identify answer.
+pub const IDENTIFY_FORMAT_VERSION: u32 = 1;
+
+/// Body of `GET /raft/identify`. Ids are hex strings (16 digits for a node id,
+/// 32 for a cluster id), because JSON numbers above 2^53 lose precision in
+/// many readers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentifyResponse {
+    pub format_version: u32,
+    pub node_id: String,
+    pub cluster_id: Option<String>,
+    /// The node holds no Raft state (no vote, log, snapshot).
+    pub pristine: bool,
+    /// The node's configured Raft addresses, itself included, sorted.
+    pub addrs: Vec<String>,
+    /// Node ids in the node's Raft membership; `None` while it has none.
+    pub member_ids: Option<Vec<String>>,
+}
+
+/// A peer's answer with the ids parsed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerView {
+    pub addr: String,
+    pub node_id: NodeId,
+    pub cluster_id: Option<u128>,
+    pub pristine: bool,
+    pub addrs: Vec<String>,
+    pub member_ids: Option<Vec<NodeId>>,
+}
+
+/// What this node knows about itself.
+#[derive(Debug, Clone)]
+pub struct LocalView {
+    pub node_id: NodeId,
+    pub cluster_id: Option<u128>,
+    pub self_addr: String,
+    /// Configured addresses, itself included, sorted.
+    pub addrs: Vec<String>,
+}
+
+/// Outcome of one round of the bootstrap rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Decision {
+    /// Nothing to do yet; the text says why.
+    Wait(String),
+    /// Stop: the configuration or the data directory is wrong.
+    Refuse(String),
+    /// This node must record the cluster id and call `initialize` with these
+    /// `(node_id, address)` members.
+    Initialize(Vec<(NodeId, String)>),
+}
+
+/// Hex form of a node id, as in REST and logs.
+pub fn fmt_node_id(id: NodeId) -> String {
+    format!("{id:016x}")
+}
+
+/// Hex form of a cluster id.
+pub fn fmt_cluster_id(id: u128) -> String {
+    format!("{id:032x}")
+}
+
+fn parse_hex<T>(s: &str, digits: usize, parse: fn(&str) -> Option<T>) -> Option<T> {
+    if s.len() == digits && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        parse(s)
+    } else {
+        None
+    }
+}
+
+/// Parse a 16-digit node id.
+pub fn parse_node_id(s: &str) -> Option<NodeId> {
+    parse_hex(s, 16, |s| u64::from_str_radix(s, 16).ok())
+}
+
+/// Parse a 32-digit cluster id.
+pub fn parse_cluster_id(s: &str) -> Option<u128> {
+    parse_hex(s, 32, |s| u128::from_str_radix(s, 16).ok())
+}
+
+impl IdentifyResponse {
+    /// Validate and parse the answer of the peer at `addr`.
+    pub fn parse(&self, addr: &str) -> Result<PeerView, String> {
+        let bad = |what: &str| format!("invalid identify answer from {addr}: {what}");
+        let node_id = parse_node_id(&self.node_id).ok_or_else(|| bad("node_id"))?;
+        if node_id == 0 {
+            return Err(bad("node_id is 0"));
+        }
+        let cluster_id = match &self.cluster_id {
+            Some(c) => Some(parse_cluster_id(c).ok_or_else(|| bad("cluster_id"))?),
+            None => None,
+        };
+        let member_ids = match &self.member_ids {
+            Some(ids) => Some(
+                ids.iter()
+                    .map(|i| parse_node_id(i).ok_or_else(|| bad("member_ids")))
+                    .collect::<Result<Vec<_>, _>>()?,
+            ),
+            None => None,
+        };
+        Ok(PeerView {
+            addr: addr.to_string(),
+            node_id,
+            cluster_id,
+            pristine: self.pristine,
+            addrs: self.addrs.clone(),
+            member_ids,
+        })
+    }
+}
+
+/// Apply the bootstrap rule to the answers of one polling round.
+///
+/// `answers` holds one entry per configured partner: the address asked and
+/// the answer, `None` when it did not answer (or answered with something this
+/// build does not understand).
+pub fn decide(local: &LocalView, answers: &[(String, Option<IdentifyResponse>)]) -> Decision {
+    let mut peers = Vec::new();
+    let mut unanswered = Vec::new();
+    for (addr, answer) in answers {
+        match answer {
+            None => unanswered.push(addr.as_str()),
+            Some(a) if a.format_version != IDENTIFY_FORMAT_VERSION => {
+                unanswered.push(addr.as_str());
+            }
+            Some(a) => match a.parse(addr) {
+                Ok(p) => peers.push(p),
+                Err(e) => return Decision::Refuse(e),
+            },
+        }
+    }
+
+    // 1. All nodes must be configured with the same address list.
+    for p in &peers {
+        if p.addrs != local.addrs {
+            return Decision::Refuse(format!(
+                "raft address lists differ: this node lists {:?}, {} lists {:?}",
+                local.addrs, p.addr, p.addrs
+            ));
+        }
+    }
+    // 2. Node ids must be unique (a copied data directory repeats one).
+    for (i, p) in peers.iter().enumerate() {
+        if p.node_id == local.node_id {
+            return Decision::Refuse(format!(
+                "node_id collision with {}: both use {}. A data directory was probably copied",
+                p.addr,
+                fmt_node_id(p.node_id)
+            ));
+        }
+        if let Some(q) = peers[..i].iter().find(|q| q.node_id == p.node_id) {
+            return Decision::Refuse(format!(
+                "node_id collision between {} and {}: both use {}. A data directory was probably copied",
+                q.addr,
+                p.addr,
+                fmt_node_id(p.node_id)
+            ));
+        }
+    }
+    // 3. A cluster that already exists must be one this node belongs to.
+    let mut existing: Option<(u128, &PeerView)> = None;
+    for p in &peers {
+        let Some(c) = p.cluster_id else { continue };
+        if let Some(mine) = local.cluster_id
+            && mine != c
+        {
+            return Decision::Refuse(format!(
+                "this data directory belongs to cluster {} but {} reports cluster {}",
+                fmt_cluster_id(mine),
+                p.addr,
+                fmt_cluster_id(c)
+            ));
+        }
+        match existing {
+            Some((e, q)) if e != c => {
+                return Decision::Refuse(format!(
+                    "{} reports cluster {} but {} reports cluster {}",
+                    q.addr,
+                    fmt_cluster_id(e),
+                    p.addr,
+                    fmt_cluster_id(c)
+                ));
+            }
+            Some(_) => {}
+            None => existing = Some((c, p)),
+        }
+    }
+    if let Some((c, _)) = existing {
+        // A listed node waits for the leader's RPCs, which carry the cluster
+        // id. An unlisted one cannot join (replacing nodes is not supported).
+        let not_listed = peers.iter().any(|p| {
+            p.cluster_id == Some(c)
+                && p.member_ids
+                    .as_ref()
+                    .is_some_and(|ids| !ids.contains(&local.node_id))
+        });
+        if not_listed {
+            return Decision::Refuse(format!(
+                "cluster {} already exists and node {} is not a member. Replacing a node whose \
+                 data directory was lost is not supported yet; rebuild the cluster",
+                fmt_cluster_id(c),
+                fmt_node_id(local.node_id)
+            ));
+        }
+        return Decision::Wait(format!(
+            "cluster {} exists; waiting for its leader to contact this node",
+            fmt_cluster_id(c)
+        ));
+    }
+    // 4. Bootstrap only with every node present, pristine and cluster-less.
+    if !unanswered.is_empty() {
+        return Decision::Wait(format!(
+            "no identify answer yet from {}",
+            unanswered.join(", ")
+        ));
+    }
+    if let Some(p) = peers.iter().find(|p| !p.pristine) {
+        return Decision::Wait(format!("{} already holds Raft state", p.addr));
+    }
+    let smallest = peers.iter().all(|p| local.node_id < p.node_id);
+    if !smallest {
+        return Decision::Wait("another node has the smallest id and bootstraps".to_string());
+    }
+    let mut members: Vec<(NodeId, String)> = peers
+        .iter()
+        .map(|p| (p.node_id, p.addr.clone()))
+        .chain(std::iter::once((local.node_id, local.self_addr.clone())))
+        .collect();
+    members.sort();
+    Decision::Initialize(members)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ADDRS: [&str; 3] = ["a:1", "b:1", "c:1"];
+
+    fn addrs() -> Vec<String> {
+        ADDRS.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn local(id: NodeId) -> LocalView {
+        LocalView {
+            node_id: id,
+            cluster_id: None,
+            self_addr: "a:1".into(),
+            addrs: addrs(),
+        }
+    }
+
+    fn answer(id: NodeId) -> IdentifyResponse {
+        IdentifyResponse {
+            format_version: IDENTIFY_FORMAT_VERSION,
+            node_id: fmt_node_id(id),
+            cluster_id: None,
+            pristine: true,
+            addrs: addrs(),
+            member_ids: None,
+        }
+    }
+
+    fn round(ids: [NodeId; 2]) -> Vec<(String, Option<IdentifyResponse>)> {
+        vec![
+            ("b:1".into(), Some(answer(ids[0]))),
+            ("c:1".into(), Some(answer(ids[1]))),
+        ]
+    }
+
+    #[test]
+    fn smallest_id_initializes_with_all_members() {
+        let big = u64::MAX - 5;
+        let d = decide(&local(7), &round([big, big - 1]));
+        assert_eq!(
+            d,
+            Decision::Initialize(vec![
+                (7, "a:1".into()),
+                (big - 1, "c:1".into()),
+                (big, "b:1".into())
+            ])
+        );
+    }
+
+    #[test]
+    fn a_node_that_is_not_the_smallest_waits() {
+        let d = decide(&local(100), &round([7, 200]));
+        assert!(
+            matches!(d, Decision::Wait(ref m) if m.contains("smallest")),
+            "{d:?}"
+        );
+    }
+
+    #[test]
+    fn missing_peer_blocks_bootstrap() {
+        let mut r = round([10, 11]);
+        r[1].1 = None;
+        let d = decide(&local(1), &r);
+        assert!(
+            matches!(d, Decision::Wait(ref m) if m.contains("c:1")),
+            "{d:?}"
+        );
+    }
+
+    #[test]
+    fn unknown_identify_version_counts_as_missing() {
+        let mut r = round([10, 11]);
+        r[0].1.as_mut().unwrap().format_version = 99;
+        assert!(matches!(decide(&local(1), &r), Decision::Wait(_)));
+    }
+
+    #[test]
+    fn peer_with_raft_state_blocks_bootstrap() {
+        let mut r = round([10, 11]);
+        r[0].1.as_mut().unwrap().pristine = false;
+        assert!(matches!(decide(&local(1), &r), Decision::Wait(_)));
+    }
+
+    #[test]
+    fn different_address_lists_are_refused() {
+        let mut r = round([10, 11]);
+        r[1].1.as_mut().unwrap().addrs = vec!["a:1".into(), "b:1".into(), "d:1".into()];
+        let d = decide(&local(1), &r);
+        assert!(
+            matches!(d, Decision::Refuse(ref m) if m.contains("address lists differ")),
+            "{d:?}"
+        );
+    }
+
+    #[test]
+    fn equal_ids_are_refused() {
+        let d = decide(&local(10), &round([10, 11]));
+        assert!(
+            matches!(d, Decision::Refuse(ref m) if m.contains("collision with b:1")),
+            "{d:?}"
+        );
+        let d = decide(&local(1), &round([11, 11]));
+        assert!(
+            matches!(d, Decision::Refuse(ref m) if m.contains("collision between")),
+            "{d:?}"
+        );
+    }
+
+    #[test]
+    fn conflicting_cluster_ids_are_refused() {
+        let mut r = round([10, 11]);
+        r[0].1.as_mut().unwrap().cluster_id = Some(fmt_cluster_id(1));
+        r[1].1.as_mut().unwrap().cluster_id = Some(fmt_cluster_id(2));
+        let d = decide(&local(1), &r);
+        assert!(
+            matches!(d, Decision::Refuse(ref m) if m.contains("reports cluster")),
+            "{d:?}"
+        );
+        // The node's own cluster id against a peer's.
+        let mut l = local(1);
+        l.cluster_id = Some(3);
+        let mut r = round([10, 11]);
+        r[0].1.as_mut().unwrap().cluster_id = Some(fmt_cluster_id(1));
+        let d = decide(&l, &r);
+        assert!(
+            matches!(d, Decision::Refuse(ref m) if m.contains("belongs to cluster")),
+            "{d:?}"
+        );
+    }
+
+    #[test]
+    fn existing_cluster_listing_this_node_waits_and_unlisted_is_refused() {
+        let mut r = round([10, 11]);
+        let c = Some(fmt_cluster_id(9));
+        for (_, a) in &mut r {
+            a.as_mut().unwrap().cluster_id = c.clone();
+            a.as_mut().unwrap().pristine = false;
+            a.as_mut().unwrap().member_ids =
+                Some(vec![fmt_node_id(1), fmt_node_id(10), fmt_node_id(11)]);
+        }
+        assert!(matches!(decide(&local(1), &r), Decision::Wait(_)));
+        let d = decide(&local(2), &r);
+        assert!(
+            matches!(d, Decision::Refuse(ref m) if m.contains("is not a member")),
+            "{d:?}"
+        );
+        // No membership yet (the leader has not initialized): keep waiting.
+        for (_, a) in &mut r {
+            a.as_mut().unwrap().member_ids = None;
+        }
+        assert!(matches!(decide(&local(2), &r), Decision::Wait(_)));
+    }
+
+    #[test]
+    fn own_cluster_id_from_an_interrupted_bootstrap_is_reused() {
+        let mut l = local(1);
+        l.cluster_id = Some(5);
+        assert!(matches!(
+            decide(&l, &round([10, 11])),
+            Decision::Initialize(_)
+        ));
+    }
+
+    #[test]
+    fn malformed_answers_are_refused() {
+        let mut r = round([10, 11]);
+        r[0].1.as_mut().unwrap().node_id = "xyz".into();
+        assert!(matches!(decide(&local(1), &r), Decision::Refuse(_)));
+        assert_eq!(parse_node_id("ffffffffffffffff"), Some(u64::MAX));
+        assert_eq!(parse_node_id("fffffffffffffff"), None);
+        assert_eq!(
+            parse_cluster_id(&fmt_cluster_id(u128::MAX)),
+            Some(u128::MAX)
+        );
+    }
+}

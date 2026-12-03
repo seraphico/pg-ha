@@ -425,6 +425,7 @@ impl World {
                     rewind_check: false,
                     lineage: None,
                     watchdog_failed: false,
+                    node_id: None,
                 }
             })
             .collect();
@@ -1390,7 +1391,7 @@ proptest! {
                 name: name(i + 1), conn_url: String::new(), api_url: String::new(),
                 state: MemberState::Running, role: MemberRole::Replica,
                 wal_position: Some(1), timeline: Some(1), tags, version: None,
-                rewind_check: false, lineage: None, watchdog_failed: false,
+                rewind_check: false, lineage: None, watchdog_failed: false, node_id: None,
             }
         }).collect();
         let snapshot = ReplicationSnapshot {

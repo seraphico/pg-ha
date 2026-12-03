@@ -8,9 +8,11 @@
 //! - `store`: openraft storage (log + state machine + snapshot)
 //! - `network`: HTTP client for Raft RPCs to other nodes
 //! - `raft_server`: HTTP server endpoints receiving Raft RPCs
+//! - `bootstrap`: identify answer and the rule for the first bootstrap
 //! - `raft_tls`: mutual TLS and member identity check for the Raft RPC port
 //! - `raft_dcs`: DcsAdapter implementation bridging HA engine to Raft
 
+pub mod bootstrap;
 #[cfg(test)]
 mod fault;
 pub mod network;

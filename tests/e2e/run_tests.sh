@@ -59,6 +59,7 @@ while [[ $# -gt 0 ]]; do
             echo "Test names:"
             echo "  smoke            Quick smoke test (quick_test.sh)"
             echo "  bootstrap        Cluster bootstrap tests"
+            echo "  identity         Node identity: random ids, one bootstrap, ids kept across restarts (IDENT_NODES=3|5)"
             echo "  failover         Auto failover tests"
             echo "  failover_ttl     /failover key TTL tests"
             echo "  switchover       Manual switchover tests"
@@ -256,6 +257,7 @@ run_all_tests() {
     local tests=(
         "quick_test.sh:Smoke (quick_test)"
         "test_bootstrap.sh:Bootstrap"
+        "test_identity.sh:Node Identity"
         "test_metrics.sh:Metrics"
         "test_dynamic_config.sh:Dynamic Configuration"
         "test_db_connections.sh:Database Connections"
@@ -302,6 +304,7 @@ run_specific_test() {
     case "$test_name" in
         smoke|quick) file="quick_test.sh" ;;
         bootstrap)  file="test_bootstrap.sh" ;;
+        identity)   file="test_identity.sh" ;;
         failover)   file="test_failover.sh" ;;
         failover_ttl|ttl) file="test_failover_ttl.sh" ;;
         switchover) file="test_switchover.sh" ;;
@@ -319,7 +322,7 @@ run_specific_test() {
         ha_full|full) file="test_ha_full.sh" ;;
         *)
             log_fail "Unknown test: $test_name"
-            echo "Valid tests: smoke, bootstrap, failover, failover_ttl, switchover, partition, pause, config, metrics, connections, rejoin, rewind_unclean, quorum_selfheal, quorum_recovery, consistency, ha_full"
+            echo "Valid tests: smoke, bootstrap, identity, failover, failover_ttl, switchover, partition, pause, config, metrics, connections, rejoin, rewind_unclean, quorum_selfheal, quorum_recovery, consistency, ha_full"
             exit 1
             ;;
     esac

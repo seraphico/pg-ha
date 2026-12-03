@@ -213,6 +213,11 @@ pg-ha 明确不支持外部 DCS，保留 failsafe 只会误导，故移除。
 - Proxy 吞吐 / 延迟
 - Raft 写入吞吐（WAL 路径）
 
+### 13a. 在线增删节点、替换节点、修改节点地址 — 未做
+
+**已有**（B1 节点身份）：节点 ID 随机生成、存在 `raft_log.wal`；首次引导由最小 ID 的节点通过 `GET /raft/identify` 交换后调用一次 `initialize`，要求所有节点在线。
+**未做**：丢了数据目录的节点只能重建整个集群（运维指南场景 5a）；没有在线加节点、移除节点、替换节点，也不支持修改节点的 Raft 地址（成员表里的地址与 `raft.self_addr` 不同时启动应当拒绝，这一步随地址变更一起做）。已移除节点 ID 的墓碑（防止被移除的节点用旧 ID 回来）还没有写代码。Raft RPC 缺少 `x-pg-ha-cluster-id` / `x-pg-ha-target-id` 头时仍被接受（见 [invariants.md](invariants.md) 第 9 节）。
+
 ---
 
 ## 已知代码 TODO 汇总

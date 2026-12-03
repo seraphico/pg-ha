@@ -498,3 +498,53 @@ async fn identity_is_readable_while_the_wal_lock_is_held() {
     release_tx.send(()).unwrap();
     holder.join().unwrap();
 }
+fn blank_entry() -> LogEntry {
+    Entry {
+        log_id: log_id(1, 1),
+        payload: openraft::EntryPayload::Blank,
+    }
+}
+/// A valid Header without a cluster id and any Raft state is refused with the
+/// files untouched; with the cluster id, or without Raft state, it starts.
+#[tokio::test]
+async fn raft_state_without_a_cluster_id_is_refused() {
+    // JSON state (a vote) without a cluster id.
+    let dir = fresh_dir("no-cid-vote");
+    let mut s = Arc::new(MemStore::new_persistent(dir.clone()).unwrap());
+    s.save_vote(&Vote::new(1, 1)).await.unwrap();
+    drop(s);
+    let before = dir_contents(&dir);
+    let err = MemStore::new_persistent(dir.clone())
+        .expect_err("vote without cluster id")
+        .to_string();
+    assert!(err.contains("records no cluster_id"), "{err}");
+    assert_eq!(dir_contents(&dir), before, "files must be untouched");
+
+    // A log entry in the WAL without a cluster id.
+    let dir = fresh_dir("no-cid-log");
+    let mut s = Arc::new(MemStore::new_persistent(dir.clone()).unwrap());
+    s.append_to_log([blank_entry()]).await.unwrap();
+    drop(s);
+    let before = dir_contents(&dir);
+    let err = MemStore::new_persistent(dir.clone())
+        .expect_err("log without cluster id")
+        .to_string();
+    assert!(err.contains("records no cluster_id"), "{err}");
+    assert_eq!(dir_contents(&dir), before, "files must be untouched");
+
+    // The same state after the cluster id was recorded starts normally.
+    let dir = fresh_dir("with-cid");
+    let mut s = Arc::new(MemStore::new_persistent(dir.clone()).unwrap());
+    s.adopt_cluster_id(9).await.unwrap();
+    s.append_to_log([blank_entry()]).await.unwrap();
+    drop(s);
+    assert_eq!(
+        MemStore::new_persistent(dir).unwrap().identity().cluster_id,
+        Some(9)
+    );
+
+    // No Raft state: a node that has no cluster id yet restarts fine.
+    let dir = fresh_dir("pristine");
+    let id = MemStore::new_persistent(dir.clone()).unwrap().identity();
+    assert_eq!(MemStore::new_persistent(dir).unwrap().identity(), id);
+}

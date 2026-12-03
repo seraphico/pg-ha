@@ -299,6 +299,7 @@
 | P3 | Failsafe 在 pg-ha 的内嵌 RaftDcs 架构下**不适用**：无法到达共识的场景由租约到期 fencing（L5 的时间界 / 本文件「租约到期围栏」）处理；pg-ha 明确不支持外部 DCS，故 failsafe 相关表面已移除。 | **已裁定（NO-GO）** |
 | P4 | 本地持久化（含 WAL）若失败，不得长期呈现「内存/Raft 已成功、磁盘未成功」且无 degraded 语义。 | 持有 |
 | P5 | Raft RPC 端口（`raft.self_addr`）只接受已认证的集群成员：服务端要求客户端证书链到 `raft.tls.ca_cert`，并带有等于某个集群成员 host 的 DNS 或 IP SAN（不看 CN）。成员 host 的集合 = `self_addr` 与 `partner_addrs` 的 host ∪ 当前 Raft 成员配置里的 host，每次握手重新计算。节点出站同样出示成员证书、只信任 Raft CA。未配置 `raft.tls` 时拒绝启动，只有显式设置 `raft.allow_insecure_raft: true` 才以明文、无认证的 Raft RPC 运行（只在 `raft.tls` 缺省时生效，启动时 WARN，仅限本地开发）。本节点出示的证书没有与 `raft.self_addr` 的 host 匹配的 SAN 时启动失败。 | 持有 |
+| P6 | 节点身份（`node_id`、`cluster_id`，都存在 `raft_log.wal` 里）：`node_id` 是创建 WAL 时生成的随机非零 u64，写进 `Header` 并 fsync 之后才对外使用，之后不再改变，也不会为一个已有 Raft 状态的数据目录重新生成；有 Raft 状态但没有有效身份（没有有效 `Header`，或 `Header` 没有 `cluster_id`）时拒绝启动。`cluster_id` 单次赋值，先 fsync 再被依赖：引导节点在调用 `initialize` 之前，其他节点在把第一个带 `x-pg-ha-cluster-id` 头的 Raft RPC 交给 openraft 之前，所以有 Raft 状态的节点一定有 `cluster_id`。全新集群的首次引导只由所有节点 ID 中最小的节点调用一次 `initialize`，并且要求配置里的所有节点都应答 `GET /raft/identify`、都没有 `cluster_id` 和 Raft 状态、`self_addr` + `partner_addrs` 的地址集合相同、ID 互不相同；地址集合不同、ID 重复、`cluster_id` 冲突或集群已存在而本节点不在成员表里时，节点退出，不引导。目标 ID（`x-pg-ha-target-id`）与本节点 ID 不同的 Raft RPC 被拒绝（409），另一个 `cluster_id` 也被拒绝。身份写入失败属于 P4 的范围，进程退出。P6 与 P5 互补：P5 管谁能连，P6 管连上的是不是对的节点。 | 持有（首版，见第 9 节） |
 
 **P4 的 degraded 语义**（`crates/pg-ha-dcs/src/store.rs`）：
 
@@ -374,6 +375,7 @@
 | watchdog 超时从喂狗时刻起算 | W2 / L5 | 超时设为 `ttl − safety_margin`，从喂狗时刻起算；租约从续锁开始前的锚点起算，喂狗晚于锚点（最多一个 `retry_timeout`）。所以只有在「续锁耗时 + 墙钟偏差 < safety_margin」时，HA 循环卡死后的机器重置才保证早于其他节点可以抢锁。另外 `WDIOC_SETTIMEOUT` 的返回值和设备实际超时没有读回；装填后动态改小 `ttl` 不会更新超时。候选修法：每次喂狗按租约剩余时间重设超时 |
 | ~~动态修改 `ttl` 不改变写入锁的 TTL~~ | L5 / C1 | **已闭合（2026-10-30）**：`process_dynamic_config` 在应用 HA 参数后调用 `DcsAdapter::set_lock_timing`；`RaftDcs` 用原子值更新锁 TTL 与写超时，租约继续读 `dcs.ttl()` |
 | TTL 过期仍受 Raft leader 墙钟影响 | L5 | 写入日志前由 Raft leader 用自己的时钟覆盖 `now`（`stamp_leader_time`），发起节点的时钟不再决定锁是否过期。本地读取仍用读取节点的墙钟，所以时钟快的节点可能在本地视图里认为锁已过期，但抢锁要经过 leader 的 `now`，在 leader 认为锁还在时会失败。Raft leader 的时钟比锁持有者快超过 `safety_margin`（减去约 0.1 秒）时，新主仍可能在旧主围栏前出现 |
+| Raft RPC 缺少 `x-pg-ha-cluster-id` / `x-pg-ha-target-id` 头时仍被接受 | P6 | 当前只拒绝「头存在但不匹配」：目标 ID 不同、`cluster_id` 不同。缺头的请求不被拒绝，客户端也不看 HTTP 状态码，启动时也没有对端的 `cluster_id` 比对（拿着别的集群的数据目录启动的节点，要等到第一个带头的 RPC 才被发现）。后续版本改为缺头即拒绝 |
 | 停库一直失败时锁一直被占（switchover 与优雅关停） | L5 / S1 | 用可用性换安全：持锁节点每轮续锁、重试停库，集群不换主，没有可写主对外（`/primary` 503）。运维处理见运维指南「关停卡住」「switchover 卡住」 |
 | 主库正常关停期间写不可用 | H4 / S1 | drain（默认 30 秒，只等待，不看连接是否清零）+ CHECKPOINT + 停库期间 `/primary` 503 且锁被续着，别的节点不接管。先 switchover 再停主库，或把主库的 `drain_timeout_secs` 调短 |
 | `maximum_lag_on_failover` 已接入选举（已接入） | S5 / S2 | `is_healthiest_node` 读取该阈值：参照是当轮已通过资格/running/sync 闸门的候选集合（含自身）里最大的 `wal_position`，落后该最大值超过阈值的候选（含自身）不参选；`wal_position` 未知的候选保守排除；阈值为 `None`（默认）时功能关闭、行为与接入前一致。与同步侧的 `maximum_lag_on_syncnode` 一致，也用 `None` 作唯一 off-state |
@@ -385,6 +387,7 @@
 
 | 日期 | PR | 说明 |
 |------|----|------|
+| 2026-12-03 | #TBD | 新增 P6（节点身份）：`node_id` 随机生成、写进 `raft_log.wal` 后不再改变；有 Raft 状态却没有有效身份时拒绝启动；`cluster_id` 先落盘再被依赖；全新集群的首次引导由全体节点 ID 中最小的节点通过 `GET /raft/identify` 交换后调用一次 `initialize`，要求所有节点在线且地址集合一致；目标 ID 或 `cluster_id` 不匹配的 Raft RPC 被拒绝。P6 与 P5 互补：P5 管谁能连，P6 管连上的是不是对的节点。P5 正文不变。第 9 节登记缺头请求仍被接受 |
 | 2026-12-02 | #121 | S6（5）与 S7 的节点间读取（`GET /wal`、`POST /vote`）改为固定形状：`wal_position` 和 `timeline_history[].switchpoint` 是 LSN 字符串，两个端点键集相同，`timeline_history` 总是数组（没有历史文件时是 `[]`，读取方按没有祖先处理，前缀规则仍然 fail closed）。读取方不同时接受数字，旧版本的应答是坏响应、不计票，所以混合版本的集群无法进行 quorum 选举。投票规则本身不变 |
 | 2026-12-02 | #120 | S1 补充：`POST /switchover` 把当前 leader 自己指定为 candidate 时在降级之前拒绝（409），不写 `/failover`、不停库。此前它被接受并释放 leader 锁，而指定的接任者就是刚退下的节点 |
 | 2026-12-02 | #119 | H2 与稳态检查改用固定形状的 REST 响应体：`/patroni` 换成 `/node`，`replication_lag` 改为 `replication_lag_bytes`，`/replica` 的 503 原因由文本改为固定代码 `noloadbalance`、`leaderless_stuck`，lag 未知时为 `"replication_lag_bytes": null`。只改表述，检查本身不变 |

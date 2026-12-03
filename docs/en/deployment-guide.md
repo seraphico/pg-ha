@@ -173,7 +173,7 @@ raft:
   partner_addrs:
     - "10.0.1.2:2380"         # the other two
     - "10.0.1.3:2380"
-  data_dir: /var/lib/pg-ha/raft
+  data_dir: /var/lib/pg-ha/raft  # required: Raft state and the node identity (node_id, cluster_id) live here
   tls:                              # required. Raft RPC is always HTTPS + mTLS; without it validation fails and the node refuses to start
     cert: /etc/pg-ha/tls/node1.crt  # this node's member certificate (one per node, SAN only lists this node's host)
     key: /etc/pg-ha/tls/node1.key
@@ -316,11 +316,11 @@ restapi:
 # ─── Raft DCS configuration (required) ───
 raft:
   self_addr: <string>              # this node's Raft RPC address, host:port (required)
-  partner_addrs:                   # Raft addresses of the other nodes (required, at least 1)
+  partner_addrs:                   # Raft addresses of the other nodes (required, at least 1, must not contain self_addr)
     - <string>
-  data_dir: <path>                 # persistence directory (optional). When set, writes raft_log.wal,
+  data_dir: <path>                 # persistence directory (required). Holds raft_log.wal (with the node identity),
                                    # hard_state.json, state_machine.json, membership.json, and snapshot.json
-  node_id: <u64>                   # explicit node ID (optional; the default is the position after sorting the addresses, plus 1)
+  # node_id is no longer supported: setting it fails validation. The node ID is generated at random on the first start and stored in raft_log.wal
   allow_insecure_raft: <bool>      # default false. Takes effect only when there is no tls block: Raft RPC falls back to
                                    # unauthenticated plaintext HTTP and logs a WARN at startup. Development/testing only.
                                    # Ignored when a tls block exists (mTLS wins)
@@ -383,6 +383,18 @@ bootstrap:
 ```
 
 Tags related to synchronous replication: `tags.nosync` (exclude the node from synchronous standbys), `tags.sync_priority` (synchronous priority). Every node publishes its own `tags` in its DCS member record on each heartbeat, and `GET /node` reports them; peers use the published values for election, candidate validation, synchronous standby selection and the cascade topology. Synchronous replication can also be switched on or off at runtime with `PATCH /config`. See the [Operations Guide](operations-guide.md#synchronous-replication). For `synchronous_mode: "quorum"` (requirements, enabling, known limitation) see [Quorum synchronous replication](operations-guide.md#quorum-synchronous-replication).
+
+### Node identity and first bootstrap
+
+On its first start every node generates a random non-zero 64-bit `node_id` and writes it as the first record of `raft.data_dir/raft_log.wal`. It never changes afterwards. The configuration does not hold an ID, and there is no ID file to edit by hand. The startup log line `Raft node identity` shows `node_id` as 16 hex digits and `cluster_id` as 32 hex digits (`none` while the node has not joined a cluster).
+
+- **`raft.node_id` is no longer supported**: a configuration that sets it fails validation and the node does not start (`raft.node_id is no longer supported: ...`). `raft.data_dir` is required, and `raft.self_addr` must not appear in `raft.partner_addrs`.
+- **The first bootstrap of a new cluster needs every configured node online at the same time.** Each node asks all the others for the read-only `GET /raft/identify` (on the same mTLS port as the Raft RPCs). Once all have answered and none holds Raft state, the node with the smallest ID generates the `cluster_id`, writes it to its own `raft_log.wal` with an fsync, and only then calls `initialize` once. The other nodes wait, take the `cluster_id` from the leader's first Raft RPC, and write it to their own `raft_log.wal` before that RPC is processed. The smallest-ID node only bootstraps; it is not necessarily the leader. Each node waits up to 30 seconds; after that it logs ERROR `Raft cluster not ready after 30s` and keeps running, and a restart goes through the exchange again.
+- **Different address sets or a repeated ID stop the bootstrap**: if two nodes list a different set of `self_addr` + `partner_addrs` addresses, or two nodes have the same `node_id` (usually a data directory was copied to another machine), the process logs ERROR `Raft first bootstrap refused: ...` and exits with a non-zero code. No node bootstraps.
+- **Later restarts do not need every node online**: a node that holds Raft state recovers from local disk, and a majority is enough to elect a leader.
+- **Identity and Raft state must agree or the node does not start**: Raft state without a valid identity in `raft_log.wal` (the file was deleted or its `Header` is damaged), or Raft state without a `cluster_id` (`... has Raft state but raft_log.wal records no cluster_id; refusing to start`). A new `node_id` is never generated for such a directory.
+- **Do not copy data directories.** A data directory from v0.2.0 or earlier cannot be used with this version: a `raft_log.wal` in the old format is refused, nothing is migrated, and the cluster has to be rebuilt (Operations Guide scenario 5).
+- A node that lost its data directory cannot simply rejoin; see Operations Guide scenario 5a.
 
 ### Environment Variables
 

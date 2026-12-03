@@ -4,6 +4,7 @@
 //! Endpoints: POST /raft/vote, POST /raft/append, POST /raft/snapshot
 
 use std::future::Future;
+use std::sync::Arc;
 
 use openraft::error::Fatal;
 use openraft::error::{RPCError, RaftError, ReplicationClosed, StreamingError, Unreachable};
@@ -15,7 +16,17 @@ use openraft::raft::{
 use openraft::storage::Snapshot;
 use openraft::{BasicNode, RaftNetwork, RaftNetworkFactory};
 
-use crate::store::{NodeId, TypeConfig};
+use crate::store::{MemStore, NodeId, TypeConfig};
+
+/// Request header carrying the sender's cluster id (32 lowercase hex digits).
+/// A node without a cluster id sends none.
+pub const CLUSTER_ID_HEADER: &str = "x-pg-ha-cluster-id";
+
+/// Request header carrying the node id the sender believes it is talking to
+/// (16 lowercase hex digits). A node that has another id refuses the request,
+/// so a node that took over an address (lost or copied data directory) never
+/// receives the Raft traffic meant for the previous owner.
+pub const TARGET_ID_HEADER: &str = "x-pg-ha-target-id";
 
 // ─────────────────── Network Factory ───────────────────
 
@@ -24,6 +35,8 @@ use crate::store::{NodeId, TypeConfig};
 pub struct NetworkFactory {
     client: reqwest::Client,
     tls_enabled: bool,
+    /// Source of the cluster id sent with every RPC.
+    identity: Option<Arc<MemStore>>,
 }
 
 impl NetworkFactory {
@@ -36,6 +49,7 @@ impl NetworkFactory {
                 .build()
                 .unwrap_or_default(),
             tls_enabled: false,
+            identity: None,
         }
     }
 
@@ -49,7 +63,14 @@ impl NetworkFactory {
         Ok(Self {
             client,
             tls_enabled: true,
+            identity: None,
         })
+    }
+
+    /// Send the cluster id held by `store` with every RPC.
+    pub fn with_identity(mut self, store: Arc<MemStore>) -> Self {
+        self.identity = Some(store);
+        self
     }
 }
 
@@ -62,7 +83,7 @@ impl Default for NetworkFactory {
 impl RaftNetworkFactory<TypeConfig> for NetworkFactory {
     type Network = NetworkConnection;
 
-    async fn new_client(&mut self, _target: NodeId, node: &BasicNode) -> Self::Network {
+    async fn new_client(&mut self, target: NodeId, node: &BasicNode) -> Self::Network {
         let addr = if node.addr.starts_with("http") {
             node.addr.clone()
         } else if self.tls_enabled {
@@ -72,7 +93,9 @@ impl RaftNetworkFactory<TypeConfig> for NetworkFactory {
         };
         NetworkConnection {
             target_addr: addr,
+            target_id: target,
             client: self.client.clone(),
+            identity: self.identity.clone(),
         }
     }
 }
@@ -83,7 +106,24 @@ impl RaftNetworkFactory<TypeConfig> for NetworkFactory {
 #[derive(Debug, Clone)]
 pub struct NetworkConnection {
     target_addr: String,
+    target_id: NodeId,
     client: reqwest::Client,
+    identity: Option<Arc<MemStore>>,
+}
+
+impl NetworkConnection {
+    /// A POST request carrying the target id, and the cluster id header when
+    /// this node has one.
+    fn post(&self, url: &str) -> reqwest::RequestBuilder {
+        let req = self
+            .client
+            .post(url)
+            .header(TARGET_ID_HEADER, format!("{:016x}", self.target_id));
+        match self.identity.as_ref().and_then(|s| s.identity().cluster_id) {
+            Some(id) => req.header(CLUSTER_ID_HEADER, format!("{id:032x}")),
+            None => req,
+        }
+    }
 }
 
 impl RaftNetwork<TypeConfig> for NetworkConnection {
@@ -94,7 +134,6 @@ impl RaftNetwork<TypeConfig> for NetworkConnection {
     ) -> Result<AppendEntriesResponse<NodeId>, RPCError<NodeId, BasicNode, RaftError<NodeId>>> {
         let url = format!("{}/raft/append", self.target_addr);
         let resp = self
-            .client
             .post(&url)
             .json(&rpc)
             .send()
@@ -115,7 +154,6 @@ impl RaftNetwork<TypeConfig> for NetworkConnection {
     ) -> Result<VoteResponse<NodeId>, RPCError<NodeId, BasicNode, RaftError<NodeId>>> {
         let url = format!("{}/raft/vote", self.target_addr);
         let resp = self
-            .client
             .post(&url)
             .json(&rpc)
             .send()
@@ -139,7 +177,6 @@ impl RaftNetwork<TypeConfig> for NetworkConnection {
     > {
         let url = format!("{}/raft/install-snapshot", self.target_addr);
         let resp = self
-            .client
             .post(&url)
             .json(&rpc)
             .send()
@@ -185,7 +222,6 @@ impl RaftNetwork<TypeConfig> for NetworkConnection {
         };
 
         let resp = self
-            .client
             .post(&url)
             .json(&req)
             .send()
