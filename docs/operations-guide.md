@@ -1611,7 +1611,7 @@ sudo systemctl start pg-ha
 ERROR pg_ha: Raft first bootstrap refused: cluster <cluster_id> already exists and node <node_id> is not a member. Replacing a node whose data directory was lost is not supported yet; rebuild the cluster
 ```
 
-其余节点不受影响，继续服务。已知限制：RPC 目前不带目标 ID，如果 leader 的第一个 RPC 先于这次 identify 到达，这个节点会采纳集群的 `cluster_id`，并收到发给旧 ID 的 Raft 流量；RPC 的目标 ID 检查尚未实现（见不变量第 9 节）。所以丢了数据目录的节点要保持停止，不要启动。本版本没有在线替换节点的办法，也没有「把旧 ID 写回去」的办法：不要把别的节点的数据目录拷过来（ID 重复会被拒绝）。处理：
+其余节点不受影响，继续服务。leader 发给它的 RPC 带的是旧 ID，新节点用 409 拒绝，不会采纳集群的 `cluster_id`，leader 的 RPC 先于这次 identify 到达也一样；新节点每个对端每 30 秒最多记一条 ERROR `Rejected Raft RPC ... target node id mismatch`，发送方每次被拒记一条 WARN。这个节点退出前不会加入集群，也不会写入 `cluster_id`。本版本没有在线替换节点的办法，也没有「把旧 ID 写回去」的办法：不要把别的节点的数据目录拷过来（ID 重复会被拒绝）。处理：
 
 1. 其余节点仍有多数派时，集群继续服务；让这个节点保持停止。
 2. 要把它补回集群，只能按场景 5 重建所有节点的 Raft 数据。在线增删、替换节点和修改地址还没有做（见 [TODO.md](TODO.md)）。

@@ -7,12 +7,17 @@
 //! - POST /raft/client-write — a write forwarded to the leader
 //! - GET /raft/identify — read-only identity exchange for the first bootstrap
 
+use std::collections::HashMap;
 use std::io::Cursor;
+use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use axum::{
     Json, Router,
-    extract::{Request, State},
+    extract::{ConnectInfo, Request, State},
     http::StatusCode,
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -23,9 +28,65 @@ use tracing::error;
 
 use crate::bootstrap::{
     IDENTIFY_FORMAT_VERSION, IdentifyResponse, fmt_cluster_id, fmt_node_id, parse_cluster_id,
+    parse_node_id,
 };
-use crate::network::CLUSTER_ID_HEADER;
+use crate::network::{CLUSTER_ID_HEADER, TARGET_ID_HEADER};
 use crate::store::{AdoptError, MemStore, NodeId, Raft, TypeConfig};
+
+/// Shortest time between two server-side ERROR lines about the same peer.
+const REJECT_LOG_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Limits the ERROR line for rejected RPCs to one per peer per interval: a
+/// rejected leader retries every 500 ms and would flood the log.
+#[derive(Debug)]
+pub(crate) struct RejectLog {
+    interval: Duration,
+    last: Mutex<HashMap<String, Instant>>,
+    logged: AtomicU64,
+    suppressed: AtomicU64,
+}
+
+impl RejectLog {
+    pub(crate) fn new(interval: Duration) -> Self {
+        Self {
+            interval,
+            last: Mutex::new(HashMap::new()),
+            logged: AtomicU64::new(0),
+            suppressed: AtomicU64::new(0),
+        }
+    }
+
+    /// True when a rejection from `peer` at `now` may be logged. The caller
+    /// logs it; a rejection inside the interval is only counted.
+    pub(crate) fn should_log(&self, peer: &str, now: Instant) -> bool {
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        if last.len() > 1024 {
+            last.retain(|_, t| now.saturating_duration_since(*t) < self.interval);
+        }
+        let allowed = last
+            .get(peer)
+            .is_none_or(|t| now.saturating_duration_since(*t) >= self.interval);
+        if allowed {
+            last.insert(peer.to_string(), now);
+            self.logged.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.suppressed.fetch_add(1, Ordering::Relaxed);
+        }
+        allowed
+    }
+
+    /// ERROR lines allowed so far.
+    #[cfg(test)]
+    pub(crate) fn logged(&self) -> u64 {
+        self.logged.load(Ordering::Relaxed)
+    }
+
+    /// Rejections left out of the log so far.
+    #[cfg(test)]
+    pub(crate) fn suppressed(&self) -> u64 {
+        self.suppressed.load(Ordering::Relaxed)
+    }
+}
 
 /// Shared state for the Raft RPC server
 #[derive(Clone)]
@@ -34,17 +95,36 @@ pub struct RaftState {
     store: Arc<MemStore>,
     /// Configured Raft addresses (own included), sorted; reported by identify.
     addrs: Arc<Vec<String>>,
+    rejects: Arc<RejectLog>,
 }
 
 /// Build the axum router for Raft RPC endpoints.
 ///
 /// `store` is the node's store (identity and adoption of the cluster id) and
-/// `addrs` its configured Raft addresses, itself included, sorted.
+/// `addrs` its configured Raft addresses, itself included, sorted. Serve it
+/// with `into_make_service_with_connect_info::<SocketAddr>()` so rejections
+/// are rate-limited per peer address; without connection info they share one
+/// bucket.
 pub fn raft_router(raft: Arc<Raft>, store: Arc<MemStore>, addrs: Vec<String>) -> Router {
+    raft_router_with(
+        raft,
+        store,
+        addrs,
+        Arc::new(RejectLog::new(REJECT_LOG_INTERVAL)),
+    )
+}
+
+pub(crate) fn raft_router_with(
+    raft: Arc<Raft>,
+    store: Arc<MemStore>,
+    addrs: Vec<String>,
+    rejects: Arc<RejectLog>,
+) -> Router {
     let state = RaftState {
         raft,
         store,
         addrs: Arc::new(addrs),
+        rejects,
     };
     Router::new()
         .route("/raft/vote", post(handle_vote))
@@ -52,32 +132,108 @@ pub fn raft_router(raft: Arc<Raft>, store: Arc<MemStore>, addrs: Vec<String>) ->
         .route("/raft/snapshot", post(handle_snapshot))
         .route("/raft/client-write", post(handle_client_write))
         // Applies to the routes above only: identify is read-only and must
-        // answer before the node belongs to a cluster.
+        // answer before the node belongs to a cluster, and without headers.
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
-            adopt_cluster_id,
+            check_identity,
         ))
         .route("/raft/identify", get(handle_identify))
         .with_state(state)
 }
 
-/// Adopts the cluster id of a Raft RPC before openraft sees it.
+/// Why a request is refused.
+enum Refusal {
+    /// The request is malformed (400): no rate-limited ERROR.
+    Malformed(&'static str),
+    /// The request is for another node or cluster (409).
+    Conflict(String),
+}
+
+/// Checks the identity headers of a Raft RPC before openraft sees it.
 ///
-/// A node without a cluster id and without Raft state records the cluster id
-/// of the first RPC that carries one; the id is on disk (fsynced) before the
-/// request reaches openraft, so Raft state never exists without it. Requests
-/// without the header, and requests whose cluster id this node cannot adopt,
-/// pass unchanged: checking the id of a node that already has one belongs to
-/// the RPC header checks that follow.
-async fn adopt_cluster_id(State(state): State<RaftState>, req: Request, next: Next) -> Response {
-    let Some(value) = req.headers().get(CLUSTER_ID_HEADER) else {
-        return next.run(req).await;
+/// Order matters: the target id comes first, so a node that lost its data
+/// directory (new random id) never adopts the cluster id of a leader that
+/// still addresses its old id. Then the cluster id: a node holding one
+/// accepts only that one; a node with neither a cluster id nor Raft state
+/// adopts the first it is offered, fsynced before the request goes on; a node
+/// with Raft state but no cluster id refuses everything. A missing header is
+/// a refusal like a wrong one.
+async fn check_identity(State(state): State<RaftState>, req: Request, next: Next) -> Response {
+    let peer = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map_or_else(|| "unknown".to_string(), |c| c.0.ip().to_string());
+    // Copy the header values out: the request body is not `Sync` and must not
+    // be held across the awaits in `verify`.
+    let (target, cluster, path) = {
+        let header = |name: &str| {
+            req.headers()
+                .get(name)
+                .map(|v| v.to_str().ok().map(str::to_owned))
+        };
+        (
+            header(TARGET_ID_HEADER),
+            header(CLUSTER_ID_HEADER),
+            req.uri().path().to_owned(),
+        )
     };
-    let Some(offered) = value.to_str().ok().and_then(parse_cluster_id) else {
-        return (StatusCode::BAD_REQUEST, "invalid cluster id header").into_response();
-    };
-    match state.store.adopt_cluster_id(offered).await {
+    match verify(&state, target, cluster).await {
         Ok(()) => next.run(req).await,
+        Err(Refusal::Malformed(why)) => (StatusCode::BAD_REQUEST, why).into_response(),
+        Err(Refusal::Conflict(why)) => {
+            if state.rejects.should_log(&peer, Instant::now()) {
+                error!(
+                    %peer,
+                    "Rejected Raft RPC {} from {peer}: {why} (further rejections from this peer \
+                     are not logged for {:?})",
+                    path,
+                    state.rejects.interval
+                );
+            }
+            (StatusCode::CONFLICT, why).into_response()
+        }
+    }
+}
+
+/// `None`: header absent; `Some(None)`: present but not text.
+type HeaderValue = Option<Option<String>>;
+
+async fn verify(
+    state: &RaftState,
+    target: HeaderValue,
+    cluster: HeaderValue,
+) -> Result<(), Refusal> {
+    let own = state.store.identity().node_id;
+    let target =
+        target.ok_or_else(|| Refusal::Conflict(format!("missing {TARGET_ID_HEADER} header")))?;
+    let target = target
+        .as_deref()
+        .and_then(parse_node_id)
+        .ok_or(Refusal::Malformed("invalid target id header"))?;
+    if target != own {
+        return Err(Refusal::Conflict(format!(
+            "target node id mismatch: the request is for node {} but this node is {}",
+            fmt_node_id(target),
+            fmt_node_id(own)
+        )));
+    }
+    let offered =
+        cluster.ok_or_else(|| Refusal::Conflict(format!("missing {CLUSTER_ID_HEADER} header")))?;
+    let offered = offered
+        .as_deref()
+        .and_then(parse_cluster_id)
+        .ok_or(Refusal::Malformed("invalid cluster id header"))?;
+    match state.store.adopt_cluster_id(offered).await {
+        Ok(()) => Ok(()),
+        Err(AdoptError::Mismatch { have, offered }) => Err(Refusal::Conflict(format!(
+            "cluster id mismatch: this node belongs to cluster {} but the sender is in cluster {}",
+            fmt_cluster_id(have),
+            fmt_cluster_id(offered)
+        ))),
+        Err(AdoptError::NotPristine) => Err(Refusal::Conflict(
+            "this node has Raft state but no cluster id; it cannot adopt cluster ".to_string()
+                + &fmt_cluster_id(offered),
+        )),
         Err(e @ AdoptError::Io(_)) => {
             // A failed append may leave partial bytes in the WAL; the node
             // must not go on and append after them.
@@ -87,7 +243,6 @@ async fn adopt_cluster_id(State(state): State<RaftState>, req: Request, next: Ne
             );
             std::process::exit(1);
         }
-        Err(_) => next.run(req).await,
     }
 }
 

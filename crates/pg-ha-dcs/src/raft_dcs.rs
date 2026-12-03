@@ -290,6 +290,12 @@ impl RaftDcs {
     /// All members are initialized as voters from the start.
     /// `members`: list of (node_id, raft_rpc_address) pairs for all cluster nodes
     pub async fn bootstrap_cluster(&self, members: &[(NodeId, String)]) -> Result<()> {
+        // Every RPC of the new cluster carries the cluster id, and a receiver
+        // refuses an RPC without it: record it before the first RPC exists.
+        self.store
+            .ensure_cluster_id()
+            .await
+            .map_err(|e| Error::Dcs(format!("cannot record cluster_id: {e}")))?;
         let mut member_map = BTreeMap::new();
         for (id, addr) in members {
             member_map.insert(*id, BasicNode::new(addr));
@@ -406,6 +412,38 @@ impl RaftDcs {
         }
         Ok(())
     }
+    /// Startup check of a node with a cluster id: its own entry in the local
+    /// membership must carry `self_addr` (see
+    /// [`check_own_address`](crate::bootstrap::check_own_address)). The error is
+    /// the text to log; the caller exits.
+    pub async fn check_own_address(&self, self_addr: &str) -> std::result::Result<(), String> {
+        let identity = self.store.identity();
+        if identity.cluster_id.is_none() {
+            return Ok(());
+        }
+        let membership = self.store.stored_membership().await;
+        crate::bootstrap::check_own_address(identity.node_id, self_addr, &membership)
+    }
+
+    /// Startup check of a node with a cluster id: one identify round with the
+    /// partners, refused when a reachable partner reports another cluster id.
+    /// Unreachable partners do not matter, so restarting while the others are
+    /// down (a full-cluster restart) is not blocked. Nodes without a cluster
+    /// id are checked by the first bootstrap instead.
+    pub async fn check_peer_cluster_ids(
+        &self,
+        partner_addrs: &[String],
+    ) -> std::result::Result<(), String> {
+        let Some(local) = self.store.identity().cluster_id else {
+            return Ok(());
+        };
+        let mut partners = partner_addrs.to_vec();
+        partners.sort();
+        partners.dedup();
+        let answers = self.identify_all(&partners).await;
+        crate::bootstrap::check_cluster_id(local, &answers)
+    }
+
     /// `GET /raft/identify` on every address, concurrently. A peer that does
     /// not answer in time, or answers badly, is `None`.
     async fn identify_all(
@@ -668,7 +706,12 @@ impl RaftDcs {
         };
         // POST the request to leader's /raft/client-write endpoint
         let url = format!("{leader_addr}/raft/client-write");
-        let resp = match self.http_client.post(&url).json(request).send().await {
+        let req = crate::network::with_identity_headers(
+            self.http_client.post(&url),
+            Some(&self.store),
+            leader_id,
+        );
+        let resp = match req.json(request).send().await {
             Ok(resp) => resp,
             Err(e) => {
                 let err = Error::Dcs(format!("Forward to leader failed: {e}"));
@@ -689,7 +732,11 @@ impl RaftDcs {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
             let err = Error::Dcs(format!("Leader rejected write: {text}"));
-            if is_not_leader_rejection(status, &text) {
+            if status == reqwest::StatusCode::CONFLICT {
+                // Refused on identity before the write was looked at.
+                warn!("Forwarded write rejected by the Raft leader at {leader_addr} (409): {text}");
+                Attempt::NotApplied(err.to_string())
+            } else if is_not_leader_rejection(status, &text) {
                 Attempt::NotApplied(err.to_string())
             } else {
                 Attempt::Unknown(err)
