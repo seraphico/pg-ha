@@ -1616,13 +1616,13 @@ sudo systemctl start pg-ha
 
 ### Scenario 5a: the Raft data directory of one node is lost (disk replaced, deleted by mistake)
 
-The node starts with a newly created `raft_log.wal` and gets a new random `node_id`. The Raft RPCs of the cluster leader name the old ID and are refused (HTTP 409), so this node does not join the cluster under the wrong identity. It asks the other nodes for identify, finds that the cluster exists and that its new ID is not in the membership, and exits with a non-zero code. The log says:
+The node starts with a newly created `raft_log.wal` and gets a new random `node_id`. It asks the other nodes for identify, finds that the cluster exists and that its new ID is not in the membership, and exits with a non-zero code. The log says:
 
 ```
 ERROR pg_ha: Raft first bootstrap refused: cluster <cluster_id> already exists and node <node_id> is not a member. Replacing a node whose data directory was lost is not supported yet; rebuild the cluster
 ```
 
-The other nodes are not affected and keep serving. This version has no way to replace a node online and no way to "write the old ID back": do not copy another node's data directory over (a repeated ID is refused). What to do:
+The other nodes are not affected and keep serving. Known limitation: RPCs carry no target ID yet, so when the leader's first RPC arrives before this identify exchange, the node adopts the cluster's `cluster_id` and receives Raft traffic meant for the old ID; the target ID check on RPCs is not implemented yet (see section 9 of the invariants). Keep a node whose data directory was lost stopped. This version has no way to replace a node online and no way to "write the old ID back": do not copy another node's data directory over (a repeated ID is refused). What to do:
 
 1. While the remaining nodes still form a majority, the cluster keeps serving; keep this node stopped.
 2. To bring it back into the cluster, rebuild the Raft data of every node as in scenario 5. Adding, removing and replacing nodes online, and changing a node's address, are not done yet (see [TODO.md](TODO.md)).

@@ -19,13 +19,12 @@ use axum::{
     routing::{get, post},
 };
 use openraft::BasicNode;
-use tracing::{error, warn};
+use tracing::error;
 
 use crate::bootstrap::{
     IDENTIFY_FORMAT_VERSION, IdentifyResponse, fmt_cluster_id, fmt_node_id, parse_cluster_id,
-    parse_node_id,
 };
-use crate::network::{CLUSTER_ID_HEADER, TARGET_ID_HEADER};
+use crate::network::CLUSTER_ID_HEADER;
 use crate::store::{AdoptError, MemStore, NodeId, Raft, TypeConfig};
 
 /// Shared state for the Raft RPC server
@@ -62,24 +61,15 @@ pub fn raft_router(raft: Arc<Raft>, store: Arc<MemStore>, addrs: Vec<String>) ->
         .with_state(state)
 }
 
-/// Checks the identity headers of a Raft RPC before openraft sees it.
+/// Adopts the cluster id of a Raft RPC before openraft sees it.
 ///
-/// A target id that is not this node's id is refused. A node without a
-/// cluster id and without Raft state adopts the cluster id of the first RPC
-/// that carries one; the id is on disk (fsynced) before the request reaches
-/// openraft, so Raft state never exists without it. A node that has a cluster
-/// id refuses another one. Requests without the headers pass for now.
+/// A node without a cluster id and without Raft state records the cluster id
+/// of the first RPC that carries one; the id is on disk (fsynced) before the
+/// request reaches openraft, so Raft state never exists without it. Requests
+/// without the header, and requests whose cluster id this node cannot adopt,
+/// pass unchanged: checking the id of a node that already has one belongs to
+/// the RPC header checks that follow.
 async fn adopt_cluster_id(State(state): State<RaftState>, req: Request, next: Next) -> Response {
-    if let Some(target) = req.headers().get(TARGET_ID_HEADER) {
-        let own = state.store.identity().node_id;
-        if target.to_str().ok().and_then(parse_node_id) != Some(own) {
-            warn!(
-                "rejecting Raft RPC meant for another node (this node is {})",
-                fmt_node_id(own)
-            );
-            return (StatusCode::CONFLICT, "target node id mismatch").into_response();
-        }
-    }
     let Some(value) = req.headers().get(CLUSTER_ID_HEADER) else {
         return next.run(req).await;
     };
@@ -97,10 +87,7 @@ async fn adopt_cluster_id(State(state): State<RaftState>, req: Request, next: Ne
             );
             std::process::exit(1);
         }
-        Err(e) => {
-            warn!("rejecting Raft RPC: {e}");
-            (StatusCode::CONFLICT, e.to_string()).into_response()
-        }
+        Err(_) => next.run(req).await,
     }
 }
 

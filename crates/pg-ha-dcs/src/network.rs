@@ -22,12 +22,6 @@ use crate::store::{MemStore, NodeId, TypeConfig};
 /// A node without a cluster id sends none.
 pub const CLUSTER_ID_HEADER: &str = "x-pg-ha-cluster-id";
 
-/// Request header carrying the node id the sender believes it is talking to
-/// (16 lowercase hex digits). A node that has another id refuses the request,
-/// so a node that took over an address (lost or copied data directory) never
-/// receives the Raft traffic meant for the previous owner.
-pub const TARGET_ID_HEADER: &str = "x-pg-ha-target-id";
-
 // ─────────────────── Network Factory ───────────────────
 
 /// Creates network connections to other Raft nodes
@@ -83,7 +77,7 @@ impl Default for NetworkFactory {
 impl RaftNetworkFactory<TypeConfig> for NetworkFactory {
     type Network = NetworkConnection;
 
-    async fn new_client(&mut self, target: NodeId, node: &BasicNode) -> Self::Network {
+    async fn new_client(&mut self, _target: NodeId, node: &BasicNode) -> Self::Network {
         let addr = if node.addr.starts_with("http") {
             node.addr.clone()
         } else if self.tls_enabled {
@@ -93,7 +87,6 @@ impl RaftNetworkFactory<TypeConfig> for NetworkFactory {
         };
         NetworkConnection {
             target_addr: addr,
-            target_id: target,
             client: self.client.clone(),
             identity: self.identity.clone(),
         }
@@ -106,19 +99,14 @@ impl RaftNetworkFactory<TypeConfig> for NetworkFactory {
 #[derive(Debug, Clone)]
 pub struct NetworkConnection {
     target_addr: String,
-    target_id: NodeId,
     client: reqwest::Client,
     identity: Option<Arc<MemStore>>,
 }
 
 impl NetworkConnection {
-    /// A POST request carrying the target id, and the cluster id header when
-    /// this node has one.
+    /// A POST request carrying the cluster id header when this node has one.
     fn post(&self, url: &str) -> reqwest::RequestBuilder {
-        let req = self
-            .client
-            .post(url)
-            .header(TARGET_ID_HEADER, format!("{:016x}", self.target_id));
+        let req = self.client.post(url);
         match self.identity.as_ref().and_then(|s| s.identity().cluster_id) {
             Some(id) => req.header(CLUSTER_ID_HEADER, format!("{id:032x}")),
             None => req,

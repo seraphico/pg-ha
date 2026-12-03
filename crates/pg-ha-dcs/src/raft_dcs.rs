@@ -299,7 +299,10 @@ impl RaftDcs {
         self_addr: &str,
         partner_addrs: &[String],
     ) -> std::result::Result<BootstrapStep, BootstrapError> {
-        let mut addrs: Vec<String> = partner_addrs.to_vec();
+        let mut partner_addrs: Vec<String> = partner_addrs.to_vec();
+        partner_addrs.sort();
+        partner_addrs.dedup();
+        let mut addrs = partner_addrs.clone();
         addrs.push(self_addr.to_string());
         addrs.sort();
         addrs.dedup();
@@ -310,7 +313,7 @@ impl RaftDcs {
             self_addr: self_addr.to_string(),
             addrs,
         };
-        let answers = self.identify_all(partner_addrs).await;
+        let answers = self.identify_all(&partner_addrs).await;
         match decide(&local, &answers) {
             Decision::Wait(why) => Ok(BootstrapStep::Waiting(why)),
             Decision::Refuse(why) => Err(BootstrapError::Refused(why)),
