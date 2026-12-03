@@ -1410,6 +1410,7 @@ dependencies = [
  "axum-server",
  "bincode",
  "crc32fast",
+ "getrandom 0.4.3",
  "openraft",
  "pg-ha-core",
  "proptest",

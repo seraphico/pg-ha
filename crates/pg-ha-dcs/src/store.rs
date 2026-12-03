@@ -25,7 +25,10 @@ use tokio::sync::RwLock;
 use tracing::{error, info, warn};
 
 use crate::state_machine::{KvStateMachine, Request, Response};
-use crate::wal::{COMPACTION_THRESHOLD, PurgePayload, RecordType, TruncatePayload, WalWriter};
+pub use crate::wal::Identity;
+use crate::wal::{
+    COMPACTION_THRESHOLD, PurgePayload, RecordType, TruncatePayload, WalWriter, random_cluster_id,
+};
 
 // ─────────────────── Display impls required by openraft AppData ───────────────────
 
@@ -205,7 +208,40 @@ pub struct MemStore {
     data_dir: Option<PathBuf>,
     /// Present when disk persistence is enabled.
     wal: Option<Arc<Mutex<WalWriter>>>,
+    /// This node's identity. Readers take only this small lock, never the WAL
+    /// lock, which is held across fsync and compaction. The cluster id is
+    /// updated after its record is durable, inside the WAL lock.
+    identity: Arc<Mutex<Identity>>,
 }
+
+/// Why [`MemStore::adopt_cluster_id`] did not adopt.
+#[derive(Debug)]
+pub enum AdoptError {
+    /// The node already belongs to a different cluster.
+    Mismatch { have: u128, offered: u128 },
+    /// The node has Raft state but no cluster id.
+    NotPristine,
+    /// The `Identity` record could not be written. The WAL may hold partial
+    /// bytes, so the process must not continue.
+    Io(std::io::Error),
+}
+
+impl fmt::Display for AdoptError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Mismatch { have, offered } => write!(
+                f,
+                "cluster id mismatch: this node belongs to {have:032x}, peer offered {offered:032x}"
+            ),
+            Self::NotPristine => {
+                write!(f, "this node already has Raft state but no cluster id")
+            }
+            Self::Io(e) => write!(f, "cannot record the cluster id: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for AdoptError {}
 
 impl fmt::Debug for MemStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -244,14 +280,125 @@ impl Default for MemStore {
             inner: Arc::new(RwLock::new(MemStoreInner::default())),
             data_dir: None,
             wal: None,
+            identity: Arc::new(Mutex::new(Identity {
+                node_id: 0,
+                cluster_id: None,
+            })),
         }
     }
 }
 
 impl MemStore {
-    /// Create a new in-memory store (no persistence).
+    /// Create a new in-memory store (no persistence). Its node id is 0.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Create an in-memory store (no persistence) that reports `node_id`.
+    pub fn new_with_node_id(node_id: NodeId) -> Self {
+        Self {
+            identity: Arc::new(Mutex::new(Identity {
+                node_id,
+                cluster_id: None,
+            })),
+            ..Self::default()
+        }
+    }
+
+    /// This node's identity (does not wait for WAL writes or compaction).
+    pub fn identity(&self) -> Identity {
+        *self.identity.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// True when the node holds no Raft state: no vote, committed id, log,
+    /// purge point, applied entry or snapshot.
+    pub async fn is_pristine(&self) -> bool {
+        let inner = self.inner.read().await;
+        inner.vote.is_none()
+            && inner.committed.is_none()
+            && inner.log.is_empty()
+            && inner.last_purged.is_none()
+            && inner.last_applied_log.is_none()
+            && inner.snapshot.is_none()
+    }
+
+    /// Set the cluster id by writing `cluster_id` through the WAL (fsynced)
+    /// and then updating the in-memory identity. Nothing may depend on the id
+    /// before this returns `Ok`.
+    fn set_cluster_id_blocking(&self, cluster_id: u128) -> std::io::Result<()> {
+        match &self.wal {
+            Some(wal) => {
+                let mut w = wal
+                    .lock()
+                    .map_err(|_| std::io::Error::other("WAL mutex poisoned"))?;
+                w.set_cluster_id(cluster_id)?;
+                *self.identity.lock().unwrap_or_else(|e| e.into_inner()) = w.identity();
+            }
+            None => {
+                let mut id = self.identity.lock().unwrap_or_else(|e| e.into_inner());
+                match id.cluster_id {
+                    None => id.cluster_id = Some(cluster_id),
+                    Some(c) if c == cluster_id => {}
+                    Some(_) => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "cluster_id is already set",
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The cluster id, generating and recording one when there is none yet.
+    pub async fn ensure_cluster_id(self: &Arc<Self>) -> std::io::Result<u128> {
+        if let Some(id) = self.identity().cluster_id {
+            return Ok(id);
+        }
+        let store = self.clone();
+        let result = tokio::task::spawn_blocking(move || -> std::io::Result<u128> {
+            let id = random_cluster_id()?;
+            store.set_cluster_id_blocking(id)?;
+            // Another caller may have won; report the value in effect.
+            Ok(store.identity().cluster_id.unwrap_or(id))
+        })
+        .await;
+        match result {
+            Ok(r) => r,
+            Err(e) => Err(std::io::Error::other(format!(
+                "ensure_cluster_id task panicked: {e}"
+            ))),
+        }
+    }
+
+    /// Adopt `cluster_id` offered by a peer: recorded when this node has none
+    /// and no Raft state, accepted when it is the id already held, refused
+    /// otherwise.
+    pub async fn adopt_cluster_id(self: &Arc<Self>, cluster_id: u128) -> Result<(), AdoptError> {
+        match self.identity().cluster_id {
+            Some(c) if c == cluster_id => return Ok(()),
+            Some(c) => {
+                return Err(AdoptError::Mismatch {
+                    have: c,
+                    offered: cluster_id,
+                });
+            }
+            None => {}
+        }
+        if !self.is_pristine().await {
+            return Err(AdoptError::NotPristine);
+        }
+        let store = self.clone();
+        let result =
+            tokio::task::spawn_blocking(move || store.set_cluster_id_blocking(cluster_id)).await;
+        match result {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(AdoptError::Io(e)),
+            Err(e) => Err(AdoptError::Io(std::io::Error::other(format!(
+                "adopt_cluster_id task panicked: {e}"
+            )))),
+        }
     }
 
     /// Create a store with disk persistence. Loads existing state from `data_dir` if available.
@@ -262,6 +409,27 @@ impl MemStore {
     /// version newer than this build supports. Missing files are normal.
     #[allow(clippy::result_large_err)] // openraft's StorageError, as in the storage trait methods
     pub fn new_persistent(data_dir: PathBuf) -> Result<Self, StorageError<NodeId>> {
+        Self::open_persistent(data_dir, None, crate::wal::random_node_id)
+    }
+
+    /// Like [`new_persistent`](Self::new_persistent), but a new WAL gets
+    /// `node_id` instead of a random one, and an existing WAL must already
+    /// carry it. Used by tests and by the position-derived ids of today's
+    /// `main`; production code that wants a random id calls `new_persistent`.
+    #[allow(clippy::result_large_err)] // openraft's StorageError, as in the storage trait methods
+    pub fn new_persistent_with_node_id(
+        data_dir: PathBuf,
+        node_id: NodeId,
+    ) -> Result<Self, StorageError<NodeId>> {
+        Self::open_persistent(data_dir, Some(node_id), crate::wal::random_node_id)
+    }
+
+    #[allow(clippy::result_large_err)] // openraft's StorageError, as in the storage trait methods
+    fn open_persistent(
+        data_dir: PathBuf,
+        node_id: Option<NodeId>,
+        random_node_id: fn() -> std::io::Result<NodeId>,
+    ) -> Result<Self, StorageError<NodeId>> {
         // Ensure directory exists
         std::fs::create_dir_all(&data_dir).map_err(|e| {
             StorageError::from_io_error(
@@ -291,8 +459,45 @@ impl MemStore {
 
         // Load Raft log from WAL (append-only). Legacy log_entries.json is ignored.
         let wal_path = data_dir.join("raft_log.wal");
-        let wal = match WalWriter::open(wal_path) {
+        // A node id is created only for a node without Raft state: Raft state
+        // without a valid WAL header means the identity was lost, and a new id
+        // would make this node pass for another one.
+        let json_state = [
+            "hard_state.json",
+            "state_machine.json",
+            "membership.json",
+            "snapshot.json",
+        ]
+        .into_iter()
+        .find(|f| data_dir.join(f).exists());
+        let new_node_id = || match (json_state, node_id) {
+            (Some(file), _) => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "{file} exists but raft_log.wal holds no valid node identity; \
+                     refusing to start with a new node id (restore the data directory or rebuild the cluster)"
+                ),
+            )),
+            (None, Some(id)) => Ok(id),
+            (None, None) => random_node_id(),
+        };
+        let wal = match WalWriter::open_with(wal_path, new_node_id) {
             Ok((writer, replayed)) => {
+                if let Some(wanted) = node_id
+                    && writer.identity().node_id != wanted
+                {
+                    return Err(StorageError::from_io_error(
+                        ErrorSubject::Logs,
+                        ErrorVerb::Read,
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!(
+                                "raft_log.wal belongs to node {:016x}, not {wanted:016x}",
+                                writer.identity().node_id
+                            ),
+                        ),
+                    ));
+                }
                 info!(
                     "Loaded {} log entries from WAL (last_purged={:?}, valid_len={})",
                     replayed.log.len(),
@@ -335,10 +540,15 @@ impl MemStore {
             inner.snapshot = Some(snap);
         }
 
+        let identity = wal
+            .as_ref()
+            .map(|w| w.lock().unwrap_or_else(|e| e.into_inner()).identity())
+            .expect("persistent store has a WAL");
         Ok(Self {
             inner: Arc::new(RwLock::new(inner)),
             data_dir: Some(data_dir),
             wal,
+            identity: Arc::new(Mutex::new(identity)),
         })
     }
 

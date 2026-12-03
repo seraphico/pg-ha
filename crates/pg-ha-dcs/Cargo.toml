@@ -20,6 +20,7 @@ rustls-pemfile = { workspace = true }
 rustls-pki-types = { workspace = true }
 crc32fast = { workspace = true }
 bincode = { workspace = true }
+getrandom = { workspace = true }
  
 [dev-dependencies]
 axum-server = { workspace = true }

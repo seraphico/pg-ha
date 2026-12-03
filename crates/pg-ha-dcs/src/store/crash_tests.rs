@@ -14,6 +14,11 @@
 //! - recovery (re-applying the log after `last_applied`, as openraft does)
 //!   reaches the full committed state.
 //!
+//! Every scenario also runs on a node that already has a node id and a
+//! cluster id; both must be identical after every crash point. Dedicated
+//! tests cover creating the WAL, assigning the cluster id and compaction right
+//! after it.
+//!
 //! Run with `--nocapture` to print one line per point (`POINT|...`).
 
 #![allow(clippy::result_large_err)] // openraft's StorageError is the error type of every storage method
@@ -388,10 +393,22 @@ async fn check_usable(sc: Sc, point: &str, s: &mut Store) {
         .unwrap_or_else(|e| panic!("{sc:?} @ {point}: append after restart failed: {e}"));
 }
 
+const CLUSTER: u128 = 0x00c0_ffee_0000_0000_0000_0000_dead_beef;
+
+/// Open a new directory and give the node its cluster id (the state every
+/// scenario starts from).
+async fn open_with_identity(dir: &std::path::Path) -> (Store, Identity) {
+    let s = open(dir).unwrap();
+    s.adopt_cluster_id(CLUSTER).await.unwrap();
+    let identity = s.identity();
+    assert_eq!(identity.cluster_id, Some(CLUSTER));
+    (s, identity)
+}
+
 async fn run(sc: Sc) {
     // Control run: record the points, no crash.
     let dir = fresh_dir("rec");
-    let mut s = open(&dir).unwrap();
+    let (mut s, identity) = open_with_identity(&dir).await;
     setup(sc, &mut s).await;
     fault::record(&dir);
     op(sc, &mut s).await.expect("operation without a crash");
@@ -400,6 +417,7 @@ async fn run(sc: Sc) {
     drop(s);
     assert!(!trace.is_empty(), "{sc:?}: no persistence points recorded");
     let mut s = open(&dir).expect("reopen after a clean run");
+    assert_eq!(s.identity(), identity, "{sc:?}: identity after a clean run");
     let o = observe(&mut s).await;
     check_generic(sc, "no crash", &o);
     check_scenario(sc, "no crash", true, &o);
@@ -408,7 +426,7 @@ async fn run(sc: Sc) {
 
     for (n, point) in trace.iter().enumerate() {
         let dir = fresh_dir("crash");
-        let mut s = open(&dir).unwrap();
+        let (mut s, identity) = open_with_identity(&dir).await;
         setup(sc, &mut s).await;
         fault::crash_at(&dir, n);
         let result = op(sc, &mut s).await;
@@ -424,6 +442,7 @@ async fn run(sc: Sc) {
             Ok(s) => s,
             Err(e) => panic!("{sc:?} @ {point}: store failed to reopen: {e}"),
         };
+        assert_eq!(s.identity(), identity, "{sc:?} @ {point}: identity changed");
         let o = observe(&mut s).await;
         check_generic(sc, point, &o);
         check_scenario(sc, point, false, &o);
@@ -482,6 +501,128 @@ async fn crash_during_save_vote() {
 #[tokio::test]
 async fn crash_during_save_committed() {
     run(Sc::SaveCommitted).await;
+}
+
+/// Crash at every point of creating the WAL. The node id has not been
+/// published until `open` returns, so after a crash the node is either new
+/// (any id) or has the complete header it wrote; it never has Raft state
+/// without an identity.
+#[tokio::test]
+async fn crash_during_wal_creation() {
+    let dir = fresh_dir("create-rec");
+    fault::record(&dir);
+    let first = open(&dir).unwrap().identity();
+    let trace = fault::trace(&dir);
+    fault::reset(&dir);
+    assert!(
+        trace.iter().any(|p| p == "wal:post_create_dir_fsync"),
+        "directory fsync point missing: {trace:?}"
+    );
+    assert_eq!(open(&dir).unwrap().identity(), first);
+    for (n, point) in trace.iter().enumerate() {
+        let dir = fresh_dir("create-crash");
+        fault::crash_at(&dir, n);
+        let result = open(&dir);
+        assert!(
+            fault::crashed(&dir) && result.is_err(),
+            "{point}: injected crash did not surface"
+        );
+        fault::reset(&dir);
+        // A header that reached the file whole must keep its id.
+        let on_disk = std::fs::read(dir.join("raft_log.wal")).unwrap_or_default();
+        let written = (on_disk.len() >= 24
+            && crate::wal::replay_wal(&dir.join("raft_log.wal"))
+                .is_ok_and(|r| r.identity.is_some()))
+        .then(|| u64::from_le_bytes(on_disk[11..19].try_into().unwrap()));
+        let mut s = open(&dir).unwrap_or_else(|e| panic!("{point}: cannot reopen: {e}"));
+        let id = s.identity();
+        assert_ne!(id.node_id, 0, "{point}");
+        assert_eq!(id.cluster_id, None, "{point}");
+        if let Some(written) = written {
+            assert_eq!(id.node_id, written, "{point}: written id changed");
+        }
+        s.append_to_log([entry(1)]).await.unwrap();
+        drop(s);
+        assert_eq!(open(&dir).unwrap().identity(), id, "{point}: id not stable");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A header that was fully written and fsynced keeps its id across a crash
+/// after the fsync: record the id from a run that crashes at the last point.
+#[tokio::test]
+async fn crash_after_wal_creation_keeps_the_written_id() {
+    let dir = fresh_dir("create-last");
+    fault::crash_on(&dir, "wal:post_create_dir_fsync");
+    assert!(open(&dir).is_err());
+    fault::reset(&dir);
+    let bytes = std::fs::read(dir.join("raft_log.wal")).unwrap();
+    let written = u64::from_le_bytes(bytes[11..19].try_into().unwrap());
+    assert_ne!(written, 0);
+    assert_eq!(open(&dir).unwrap().identity().node_id, written);
+}
+
+/// Crash at every point of assigning the cluster id, alone and followed by a
+/// compaction. The node id never changes; the cluster id is absent or the new
+/// value, and the new value when the call returned `Ok`.
+#[tokio::test]
+async fn crash_during_cluster_id_assignment() {
+    for compact in [false, true] {
+        let dir = fresh_dir("cid-rec");
+        let s = open(&dir).unwrap();
+        fault::record(&dir);
+        s.adopt_cluster_id(CLUSTER).await.unwrap();
+        if compact {
+            s.rewrite_wal(&*s.inner.read().await).await;
+        }
+        let trace = fault::trace(&dir);
+        fault::reset(&dir);
+        drop(s);
+        assert!(!trace.is_empty());
+        if compact {
+            assert!(trace.iter().any(|p| p == "wal_compact:post_dir_fsync"));
+        }
+        for (n, point) in trace.iter().enumerate() {
+            let dir = fresh_dir("cid-crash");
+            let s = open(&dir).unwrap();
+            let node_id = s.identity().node_id;
+            fault::crash_at(&dir, n);
+            let result = s.adopt_cluster_id(CLUSTER).await;
+            if compact && result.is_ok() {
+                s.rewrite_wal(&*s.inner.read().await).await;
+            }
+            assert!(fault::crashed(&dir), "{point}: crash did not happen");
+            std::mem::forget(s);
+            fault::reset(&dir);
+            let mut s = open(&dir).unwrap_or_else(|e| panic!("{point}: cannot reopen: {e}"));
+            let id = s.identity();
+            assert_eq!(id.node_id, node_id, "{compact} {point}: node_id changed");
+            assert!(
+                id.cluster_id.is_none() || id.cluster_id == Some(CLUSTER),
+                "{compact} {point}: {id:?}"
+            );
+            if compact && result.is_ok() {
+                assert_eq!(
+                    id.cluster_id,
+                    Some(CLUSTER),
+                    "{compact} {point}: acked id lost"
+                );
+            }
+            // The store stays usable: assignment can be repeated, writes work.
+            s.adopt_cluster_id(CLUSTER).await.unwrap();
+            check_usable(Sc::Append, point, &mut s).await;
+            drop(s);
+            assert_eq!(
+                open(&dir).unwrap().identity(),
+                Identity {
+                    node_id,
+                    cluster_id: Some(CLUSTER)
+                },
+                "{compact} {point}"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
 }
 
 /// A crash can also tear the WAL tail. Cutting the file at every byte of the

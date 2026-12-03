@@ -68,7 +68,10 @@ impl RaftDcs {
     /// `ttl`: leader lock TTL in seconds
     /// `loop_wait`: HA loop interval in seconds
     /// `retry_timeout`: upper bound in seconds for every DCS write (at least 1)
-    /// `data_dir`: optional directory for persisting Raft state to disk
+    /// `data_dir`: optional directory for persisting Raft state to disk. A new
+    /// `raft_log.wal` there records `node_id`; an existing one must carry the
+    /// same id, otherwise startup fails. Production code uses
+    /// [`open_persistent`](Self::open_persistent) once ids are random.
     /// `tls`: optional TLS configuration for Raft RPC connections
     #[allow(clippy::too_many_arguments)]
     pub async fn new(
@@ -82,6 +85,72 @@ impl RaftDcs {
         data_dir: Option<PathBuf>,
         tls: Option<&pg_ha_core::config::RaftTlsConfig>,
     ) -> std::result::Result<Self, Box<dyn std::error::Error>> {
+        let store = match data_dir {
+            Some(dir) => {
+                info!(?dir, "Raft storage: persistent mode");
+                Arc::new(MemStore::new_persistent_with_node_id(dir, node_id)?)
+            }
+            None => {
+                info!("Raft storage: in-memory mode (no data_dir configured)");
+                Arc::new(MemStore::new_with_node_id(node_id))
+            }
+        };
+        Self::start(
+            store,
+            node_name,
+            scope,
+            namespace,
+            ttl,
+            loop_wait,
+            retry_timeout,
+            tls,
+        )
+        .await
+    }
+
+    /// Create a RaftDcs instance on a persistent store whose node id is the
+    /// one recorded in `raft_log.wal` (created at random on first start).
+    ///
+    /// Arguments are those of [`new`](Self::new) without `node_id` and with a
+    /// mandatory `data_dir`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn open_persistent(
+        node_name: String,
+        scope: String,
+        namespace: String,
+        ttl: u64,
+        loop_wait: u64,
+        retry_timeout: u64,
+        data_dir: PathBuf,
+        tls: Option<&pg_ha_core::config::RaftTlsConfig>,
+    ) -> std::result::Result<Self, Box<dyn std::error::Error>> {
+        info!(?data_dir, "Raft storage: persistent mode");
+        let store = Arc::new(MemStore::new_persistent(data_dir)?);
+        Self::start(
+            store,
+            node_name,
+            scope,
+            namespace,
+            ttl,
+            loop_wait,
+            retry_timeout,
+            tls,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn start(
+        store: Arc<MemStore>,
+        node_name: String,
+        scope: String,
+        namespace: String,
+        ttl: u64,
+        loop_wait: u64,
+        retry_timeout: u64,
+        tls: Option<&pg_ha_core::config::RaftTlsConfig>,
+    ) -> std::result::Result<Self, Box<dyn std::error::Error>> {
+        let node_id = store.identity().node_id;
         let config = RaftConfig {
             heartbeat_interval: 500,
             election_timeout_min: 1500,
@@ -89,17 +158,6 @@ impl RaftDcs {
             ..Default::default()
         };
         let config = Arc::new(config.validate()?);
-
-        let store = match data_dir {
-            Some(dir) => {
-                info!(?dir, "Raft storage: persistent mode");
-                Arc::new(MemStore::new_persistent(dir)?)
-            }
-            None => {
-                info!("Raft storage: in-memory mode (no data_dir configured)");
-                Arc::new(MemStore::new())
-            }
-        };
         let network = match tls {
             Some(tls_cfg) => NetworkFactory::with_tls(tls_cfg)?,
             None => NetworkFactory::default(),
@@ -155,6 +213,16 @@ impl RaftDcs {
                 .load(std::sync::atomic::Ordering::Relaxed)
                 .max(1),
         )
+    }
+
+    /// This node's identity (node id, and cluster id once assigned).
+    pub fn identity(&self) -> crate::store::Identity {
+        self.store.identity()
+    }
+
+    /// The store, for the identity operations (`ensure_cluster_id`, ...).
+    pub fn store(&self) -> &Arc<MemStore> {
+        &self.store
     }
 
     /// Get the Raft instance (for RPC server use)
