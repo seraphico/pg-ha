@@ -6,7 +6,13 @@
 #       others, and every node has the same cluster_id in its raft_log.wal;
 #   (b) exactly one node bootstrapped the cluster;
 #   (c) restarting nodes one by one, and stopping and starting all of them,
-#       keeps every node_id and the cluster_id, and bootstraps nothing again.
+#       keeps every node_id and the cluster_id, and bootstraps nothing again;
+#   (d) refusals (each with a precondition and a negative control, a normal
+#       restart that must pass): a node whose raft volume was wiped exits with
+#       the data-dir-lost message, records no cluster_id and the other nodes
+#       keep serving; a node holding another cluster's WAL exits with the
+#       cluster id mismatch; a node holding a copy of another node's raft
+#       directory exits because the membership lists that node's address.
 #
 # The identity is read from the first bytes of /var/lib/pg-ha/raft/raft_log.wal
 # in each container (Header v2: magic, type 4, length, version 2, node_id as a
@@ -67,8 +73,15 @@ le_hex() { echo "$1" | fold -w2 | awk '{a[NR]=$0} END{s=""; for(i=NR;i>=1;i--) s
 # "<node_id> <cluster_id>" (hex; cluster_id is "none" while there is none) from
 # the WAL of <container> at <path>, or "INVALID" when it is not a v2 WAL.
 wal_identity() { # <container> [path]
-    local hex tag node cluster
-    hex=$(docker exec "$1" od -An -v -tx1 -N 64 "${2:-$RAFT_WAL}" 2>/dev/null | tr -d ' \n')
+    decode_identity "$(docker exec "$1" od -An -v -tx1 -N 64 "${2:-$RAFT_WAL}" 2>/dev/null | tr -d ' \n')"
+}
+# Same for a raft volume while its container is stopped (a throw-away
+# container of the node's image reads it).
+vol_identity() { # <volume> <image>
+    decode_identity "$(docker run --rm --entrypoint od -v "$1:/raft:ro" "$2" -An -v -tx1 -N 64 /raft/raft_log.wal 2>/dev/null | tr -d ' \n')"
+}
+decode_identity() { # <first 64 bytes of the WAL as hex>
+    local hex="$1" tag node cluster
     # magic "RA", type 4 (Header), length 13 or 29, format version 2
     case "${hex:0:22}" in
         5241040d00000002000000|5241041d00000002000000) ;;
@@ -257,11 +270,197 @@ test_restarts() {
         "negative control: two nodes do not share a node_id, so 'unchanged' is a real check"
 }
 
+# ---- (d) refusals ----
+BAK_PREFIX=pg-ha-identity-e2e-bak
+raft_volume() { docker inspect -f '{{range .Mounts}}{{if eq .Destination "/var/lib/pg-ha/raft"}}{{.Name}}{{end}}{{end}}' "$(ident_c "$1")"; }
+node_image() { docker inspect -f '{{.Config.Image}}' "$(ident_c "$1")"; }
+# Run a shell command in a throw-away container of the node image, with the
+# raft volume at /raft and the backup volume at /bak.
+vol_sh() { # <image> <raft volume> <backup volume> <command>
+    docker run --rm --entrypoint sh -v "$2:/raft" -v "$3:/bak" "$1" -c "$4" > /dev/null
+}
+backup_raft() { # <node>: copy its raft volume (ownership kept) into its backup volume
+    local v="$BAK_PREFIX-$1"
+    docker volume create "$v" > /dev/null
+    vol_sh "$(node_image "$1")" "$(raft_volume "$1")" "$v" 'rm -rf /bak/* /bak/.[!.]* 2>/dev/null; cp -a /raft/. /bak/'
+}
+restore_raft() { # <node>
+    vol_sh "$(node_image "$1")" "$(raft_volume "$1")" "$BAK_PREFIX-$1" 'rm -rf /raft/* /raft/.[!.]* 2>/dev/null; cp -a /bak/. /raft/'
+}
+# Number of lines of one node's log containing the fixed text.
+node_log_count() { logs_of "$1" | grep -cF -- "$2"; }
+# A node that is up and answers /replica 200 (never the primary).
+pick_replica() {
+    local n
+    for n in "${NODES[@]}"; do
+        [ "$(ident_code "$n" replica)" = 200 ] && { echo "$n"; return 0; }
+    done
+    return 1
+}
+wait_exit() { # <node> <timeout seconds>
+    local start=$SECONDS
+    while [ "$(docker inspect -f '{{.State.Running}}' "$(ident_c "$1")" 2>/dev/null)" = true ]; do
+        [ $((SECONDS - start)) -ge "$2" ] && return 1
+        sleep 1
+    done
+    return 0
+}
+# The other nodes still serve: running, one primary among them, and the
+# others replicas (the cluster is ready minus the stopped node).
+others_serve() { # <excluded node>
+    local n primaries=0 replicas=0 want=$((IDENT_NODES - 2))
+    for n in "${NODES[@]}"; do
+        [ "$n" = "$1" ] && continue
+        [ "$(docker inspect -f '{{.State.Running}}' "$(ident_c "$n")" 2>/dev/null)" = true ] || return 1
+        [ "$(ident_code "$n" primary)" = 200 ] && primaries=$((primaries + 1))
+        [ "$(ident_code "$n" replica)" = 200 ] && replicas=$((replicas + 1))
+    done
+    [ "$primaries" = 1 ] && [ "$replicas" = "$want" ]
+}
+# Stop <victim>, run the <mutate> function (its raft volume is free), start it
+# and expect it to exit non-zero with <text> in its log. Then restore its
+# original raft volume and start it again: that normal restart must pass.
+refusal_case() { # <label> <victim> <mutate function> <fixed log text> [<check function run on the stopped node's volume>]
+    local label="$1" victim="$2" mutate="$3" text="$4" check="${5:-}" c code before_lines logged
+    c=$(ident_c "$victim")
+    log_info "(d) $label: $c"
+    # Preconditions: the cluster is healthy, the refusal text is not in the log yet.
+    if ! wait_ready 150; then invalid "$label: the cluster is not ready before the case"; return 1; fi
+    assert_eq "0" "$(node_log_count "$victim" "$text")" "$label: precondition, the refusal text is not in $c's log yet"
+    before_lines=$(identity_lines "$victim")
+    docker stop -t 20 "$c" > /dev/null
+    # Back up the stopped node's volume (the copy to restore afterwards).
+    backup_raft "$victim" || { invalid "$label: cannot back up the raft volume of $c"; docker start "$c" > /dev/null; return 1; }
+    if ! "$mutate" "$victim"; then
+        invalid "$label: the mutation of the raft volume failed"
+        restore_raft "$victim"; docker start "$c" > /dev/null
+        return 1
+    fi
+    docker start "$c" > /dev/null
+    if ! wait_exit "$victim" 120; then
+        invalid "$label: $c is still running 120 s after the start (it should refuse and exit)"
+        docker stop -t 20 "$c" > /dev/null
+    fi
+    code=$(docker inspect -f '{{.State.ExitCode}}' "$c")
+    assert_eq "false" "$(docker inspect -f '{{.State.Running}}' "$c")" "$label: $c exited"
+    assert_ne "0" "$code" "$label: $c exit code is not 0"
+    # The node really started again before it refused.
+    assert_eq "$((before_lines + 1))" "$(identity_lines "$victim")" "$label: $c started once more (new 'Raft node identity' line)"
+    logged=$(node_log_count "$victim" "$text")
+    # Once as the log line and, for a refusal that ends main with an error, once more as the process error.
+    assert_ne "0" "$logged" "$label: $c logged the refusal"
+    if [ -n "$check" ]; then "$check" "$victim"; fi
+    # The other nodes keep serving without it.
+    local deadline=$((SECONDS + 60)) serving=no
+    while [ $SECONDS -lt $deadline ]; do
+        others_serve "$victim" && { serving=yes; break; }
+        sleep 2
+    done
+    assert_eq "yes" "$serving" "$label: the other nodes keep serving"
+    # Negative control: with its own raft volume back, the same node starts and joins.
+    restore_raft "$victim"
+    docker start "$c" > /dev/null
+    if ! wait_ready 180; then invalid "$label: the cluster is not ready after restoring $c"; return 1; fi
+    assert_eq "$logged" "$(node_log_count "$victim" "$text")" "$label: negative control, the normal restart added no refusal"
+    assert_same_identities "after the $label case"
+}
+# After the wipe case: the node that refused made a new node_id and adopted no cluster id.
+check_wiped_volume() { # <node>
+    local got i
+    i=$(node_index "$1")
+    got=$(vol_identity "$(raft_volume "$1")" "$(node_image "$1")")
+    assert_ne "${ID0[$i]}" "${got%% *}" "lost data directory: the new WAL has a new node_id"
+    assert_eq "none" "${got#* }" "lost data directory: the node recorded no cluster_id (it adopted nothing)"
+}
+mutate_wipe() { # <node>
+    vol_sh "$(node_image "$1")" "$(raft_volume "$1")" "$BAK_PREFIX-$1" 'rm -rf /raft/* /raft/.[!.]*'
+}
+# The WAL with the cluster id changed (first byte inverted) and the CRC redone.
+mutate_foreign_cluster() { # <node>
+    local img vol tmp
+    img=$(node_image "$1"); vol=$(raft_volume "$1"); tmp=$(mktemp)
+    docker run --rm --entrypoint cat -v "$vol:/raft:ro" "$img" /raft/raft_log.wal > "$tmp" || return 1
+    python3 - "$tmp" <<'PY' || return 1
+import struct, sys, zlib
+path = sys.argv[1]
+b = bytearray(open(path, 'rb').read())
+def record(off):
+    assert b[off:off + 2] == b'RA', 'no record at %d' % off
+    rtype, length = b[off + 2], struct.unpack_from('<I', b, off + 3)[0]
+    return rtype, off + 7, length
+def redo(off):
+    rtype, start, length = record(off)
+    crc = zlib.crc32(bytes([rtype]) + struct.pack('<I', length) + bytes(b[start:start + length]))
+    struct.pack_into('<I', b, start + length, crc)
+    return start + length + 4
+rtype, start, length = record(0)
+assert rtype == 4
+if b[start + 12] == 1:            # the Header holds the cluster id
+    b[start + 13] ^= 0xFF
+    redo(0)
+else:                             # an Identity record follows the Header
+    nxt = redo(0)
+    rtype, start, length = record(nxt)
+    assert rtype == 5 and length == 16
+    b[start] ^= 0xFF
+    redo(nxt)
+open(path, 'wb').write(b)
+PY
+    docker run --rm -i --entrypoint sh -v "$vol:/raft" "$img" -c 'cat > /raft/raft_log.wal' < "$tmp" || return 1
+    rm -f "$tmp"
+    # Precondition of the case: the volume now holds the same node id and a different cluster id.
+    local got
+    got=$(vol_identity "$vol" "$img")
+    [ "${got%% *}" = "${ID0[$(node_index "$1")]}" ] && [ "${got#* }" != "${CL0[$(node_index "$1")]}" ] && [ "${got#* }" != INVALID ]
+}
+node_index() { local i; for i in $(seq 0 $((IDENT_NODES - 1))); do [ "${NODES[$i]}" = "$1" ] && echo "$i"; done; }
+# Another node's raft directory copied over this node's volume (cp -a keeps the owner).
+COPY_SOURCE=""
+mutate_copy_of_other_node() { # <node>
+    vol_sh "$(node_image "$1")" "$(raft_volume "$1")" "$BAK_PREFIX-$COPY_SOURCE" 'rm -rf /raft/* /raft/.[!.]*; cp -a /bak/. /raft/'
+}
+test_refusals() {
+    log_info "(d) refusals: lost data directory, another cluster's WAL, a copied directory"
+    if ! command -v python3 > /dev/null; then invalid "python3 is needed on the host to build the foreign-cluster WAL"; return 1; fi
+    # Negative control of the helpers: the volume reader sees the identity the running node has.
+    local v n
+    n=$(pick_replica) || { invalid "no replica to use as the victim"; return 1; }
+    docker stop -t 20 "$(ident_c "$n")" > /dev/null
+    assert_eq "${ID0[$(node_index "$n")]} ${CL0[$(node_index "$n")]}" "$(vol_identity "$(raft_volume "$n")" "$(node_image "$n")")" \
+        "negative control: the volume reader returns the identity the node had"
+    docker start "$(ident_c "$n")" > /dev/null
+    if ! wait_ready 180; then invalid "the cluster is not ready after the reader check"; return 1; fi
+
+    # 1. data directory lost
+    n=$(pick_replica) || { invalid "no replica to use as the victim"; return 1; }
+    refusal_case "lost data directory" "$n" mutate_wipe \
+        "is not a member. Replacing a node whose data directory was lost is not supported yet; rebuild the cluster" \
+        check_wiped_volume || return 1
+
+    # 2. another cluster's WAL
+    n=$(pick_replica) || { invalid "no replica to use as the victim"; return 1; }
+    refusal_case "another cluster's raft volume" "$n" mutate_foreign_cluster \
+        "refusing to start. Point raft.data_dir at the right directory or rebuild this node" || return 1
+
+    # 3. a copy of another node's raft directory
+    n=$(pick_replica) || { invalid "no replica to use as the victim"; return 1; }
+    for v in "${NODES[@]}"; do [ "$v" != "$n" ] && { COPY_SOURCE="$v"; break; }; done
+    backup_raft "$COPY_SOURCE" || { invalid "cannot back up the source node's raft volume"; return 1; }
+    refusal_case "a copy of another node's raft directory" "$n" mutate_copy_of_other_node \
+        "membership lists node ${ID0[$(node_index "$COPY_SOURCE")]} at " || return 1
+    assert_ne "0" "$(node_log_count "$n" "changing a node's address is not supported yet")" \
+        "the copied-directory refusal is the address check"
+    return 0
+}
+cleanup_refusals() { for n in "${NODES[@]}"; do docker volume rm -f "$BAK_PREFIX-$n" > /dev/null 2>&1; done; }
+
 log_section "TEST: node identity ($IDENT_NODES nodes)"
 if test_preconditions; then
     test_identities
     if test_one_bootstrap; then
         test_restarts
+        test_refusals
+        cleanup_refusals
     fi
 fi
 print_results
