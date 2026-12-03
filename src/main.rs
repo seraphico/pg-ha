@@ -24,7 +24,6 @@ use pg_ha_core::ha::{Ha, ShutdownOutcome};
 use pg_ha_core::peer_http::align_api_scheme;
 use pg_ha_core::postgresql::Postgresql;
 use pg_ha_dcs::RaftDcs;
-use pg_ha_dcs::raft_dcs::BootstrapStep;
 use pg_ha_proxy::{PgBackend, PgProxy};
 
 /// pg-ha: PostgreSQL High Availability Agent
@@ -189,51 +188,40 @@ async fn main() -> anyhow::Result<()> {
     // A node with Raft state restarts into its cluster. A pristine node polls
     // /raft/identify on its partners; the node with the smallest id initializes
     // the cluster once all of them answered, the others are contacted by the
-    // leader (see pg_ha_dcs::bootstrap).
+    // leader (see pg_ha_dcs::bootstrap). The polling goes on in the background
+    // until the node has Raft state, so a node that starts late still makes the
+    // cluster form; startup itself only waits for the first 30 seconds.
     info!("Waiting for Raft leader election...");
-
-    let bootstrap_timeout = std::time::Duration::from_secs(30);
-    let deadline = tokio::time::Instant::now() + bootstrap_timeout;
-
-    let mut last_waiting = String::new();
+    let timing = pg_ha_dcs::raft_dcs::FirstBootstrapTiming::default();
+    {
+        let dcs = dcs.clone();
+        let self_addr = config.raft.self_addr.clone();
+        let partners = config.raft.partner_addrs.clone();
+        tokio::spawn(async move {
+            if let Err(e) = dcs
+                .drive_first_bootstrap(&self_addr, &partners, timing)
+                .await
+            {
+                error!("Raft first bootstrap refused: {e}");
+                std::process::exit(1);
+            }
+        });
+    }
+    let deadline = tokio::time::Instant::now() + timing.window;
     loop {
         if let Ok(()) = dcs.wait_for_leader(2).await {
             info!("Raft cluster ready");
             break;
         }
-
         if tokio::time::Instant::now() >= deadline {
-            error!("Raft cluster not ready after {bootstrap_timeout:?}");
+            error!(
+                "Raft cluster not ready after {:?}; the first bootstrap keeps polling in the background",
+                timing.window
+            );
             break;
-        }
-
-        if dcs.store().is_pristine().await {
-            match dcs
-                .first_bootstrap_step(&config.raft.self_addr, &config.raft.partner_addrs)
-                .await
-            {
-                Ok(BootstrapStep::Initialized {
-                    cluster_id,
-                    members,
-                }) => info!(
-                    cluster_id = %format!("{cluster_id:032x}"),
-                    "Raft cluster bootstrapped with {members} members"
-                ),
-                Ok(BootstrapStep::Waiting(why)) => {
-                    if why != last_waiting {
-                        info!("Raft first bootstrap: {why}");
-                        last_waiting = why;
-                    }
-                }
-                Err(e) => {
-                    error!("Raft first bootstrap refused: {e}");
-                    anyhow::bail!("Raft first bootstrap refused: {e}");
-                }
-            }
         }
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     }
-
     // ─── Initialize PostgreSQL manager ───
     let postgresql = Postgresql::new(config.postgresql.clone());
 

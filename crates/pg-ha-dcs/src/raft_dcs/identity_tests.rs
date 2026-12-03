@@ -423,6 +423,109 @@ async fn differing_address_lists_refuse_and_nobody_bootstraps() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// Short timing so the tests pass the window in well under a second.
+fn quick() -> crate::raft_dcs::FirstBootstrapTiming {
+    crate::raft_dcs::FirstBootstrapTiming {
+        poll: Duration::from_millis(100),
+        window: Duration::from_millis(400),
+        reminder: Duration::from_millis(200),
+    }
+}
+
+fn drive(n: &TestNode) -> tokio::task::JoinHandle<std::result::Result<(), BootstrapError>> {
+    let (dcs, addr, partners) = (n.dcs.clone(), n.addr.clone(), n.partners());
+    tokio::spawn(async move { dcs.drive_first_bootstrap(&addr, &partners, quick()).await })
+}
+
+/// Two nodes poll past the window while the third is down: nothing forms and
+/// nothing stops. When the third node starts later, the cluster forms.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn node_arriving_after_the_window_makes_the_cluster_form() {
+    let _serial = ONE_AT_A_TIME.lock().await;
+    let base = test_dir("late");
+    let addrs = free_addrs(3).await;
+    let mut nodes = Vec::new();
+    let mut drives = Vec::new();
+    for (i, addr) in addrs.iter().take(2).enumerate() {
+        let n = TestNode::start(
+            &format!("node{i}"),
+            &base.join(format!("n{i}")),
+            addr,
+            addrs.clone(),
+        )
+        .await;
+        drives.push(drive(&n));
+        nodes.push(n);
+    }
+    tokio::time::sleep(quick().window + Duration::from_millis(600)).await;
+    assert!(drives.iter().all(|d| !d.is_finished()), "polling stopped");
+    assert!(nodes.iter().all(|n| leader_of(n).is_none()));
+    assert!(nodes.iter().all(|n| n.dcs.identity().cluster_id.is_none()));
+    let late = TestNode::start("node2", &base.join("n2"), &addrs[2], addrs.clone()).await;
+    drives.push(drive(&late));
+    nodes.push(late);
+    for d in drives {
+        let r = tokio::time::timeout(Duration::from_secs(60), d)
+            .await
+            .expect("drive did not finish")
+            .unwrap();
+        assert!(r.is_ok(), "{r:?}");
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let leaders: Vec<_> = nodes.iter().map(leader_of).collect();
+        if leaders[0].is_some() && leaders.iter().all(|l| *l == leaders[0]) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "cluster did not form: {leaders:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    put(&nodes[0], "late").await;
+    for n in &nodes {
+        wait_value(n, "late").await;
+    }
+    for n in nodes {
+        let _ = n.stop().await;
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A refusal that appears only after the window, when a late node with a
+/// different address list shows up, still ends the polling with an error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refusal_during_background_polling_still_refuses() {
+    let _serial = ONE_AT_A_TIME.lock().await;
+    let base = test_dir("late-refuse");
+    let live = free_addrs(2).await;
+    let a_list = vec![live[0].clone(), live[1].clone(), "127.0.0.1:1".to_string()];
+    let b_list = vec![live[0].clone(), live[1].clone(), "127.0.0.1:2".to_string()];
+    let a = TestNode::start("a", &base.join("a"), &live[0], a_list).await;
+    let a_drive = drive(&a);
+    tokio::time::sleep(quick().window + Duration::from_millis(600)).await;
+    assert!(
+        !a_drive.is_finished(),
+        "polling stopped before the late node"
+    );
+    let b = TestNode::start("b", &base.join("b"), &live[1], b_list).await;
+    let r = tokio::time::timeout(Duration::from_secs(30), a_drive)
+        .await
+        .expect("refusal did not come")
+        .unwrap();
+    match r {
+        Err(BootstrapError::Refused(why)) => {
+            assert!(why.contains("address lists differ"), "{why}")
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    assert!(a.dcs.store().is_pristine().await);
+    let _ = a.stop().await;
+    let _ = b.stop().await;
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// A data directory copied to a second node gives it the first node's id;
 /// identify reports the collision and neither node bootstraps.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

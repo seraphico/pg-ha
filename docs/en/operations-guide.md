@@ -1608,8 +1608,9 @@ sudo rm -rf /var/lib/pg-ha/raft/*
 
 # 4. Start the nodes (the Raft data of every node is gone, which makes this a brand-new cluster: each node generates a
 #    new random node_id, and the node with the smallest ID generates a new cluster_id and bootstraps.
-#    The first bootstrap needs every node online within 30 seconds, otherwise the process logs an ERROR
-#    and keeps running, and a restart goes through the exchange again)
+#    The first bootstrap needs every node online;
+#    if no cluster has formed after 30 seconds the process logs an ERROR and keeps running and keeps polling in the
+#    background, so a node that starts later still makes the cluster form and no restart is needed)
 #    The start order does not matter. With the Raft data gone, the `/timeline` record is gone too, and the election waits until the nodes have reported their timelines (see scenario 4a, "the latest timeline is unknown")
 sudo systemctl start pg-ha
 ```

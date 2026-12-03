@@ -1597,8 +1597,8 @@ sudo -u pgha /usr/lib/postgresql/16/bin/pg_controldata \
 sudo rm -rf /var/lib/pg-ha/raft/*
 
 # 4. 启动节点（所有节点的 Raft 数据都清空了，等同全新集群：每个节点生成新的随机 node_id，
-#    ID 最小的节点生成新的 cluster_id 并 bootstrap。首次引导需要所有节点在 30 秒内都在线，
-#    否则进程记 ERROR 后继续运行，重启后再来一遍）
+#    ID 最小的节点生成新的 cluster_id 并 bootstrap。首次引导需要所有节点都在线；
+#    30 秒内没有建成集群时进程记 ERROR 并继续运行，后台继续轮询，晚到的节点启动后集群照常建成，不需要重启）
 #    启动顺序无关。Raft 数据清空后 `/timeline` 记录也没了，选举要等各节点报告 timeline 之后才能决定（见场景 4a 里「the latest timeline is unknown」）
 sudo systemctl start pg-ha
 ```
