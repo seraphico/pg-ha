@@ -39,6 +39,15 @@ tokio-postgres = "0.7"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 clap = { version = "4", features = ["derive"] }
 libc = "0.2"
+# SHA-256 of the recovery digest (already in the lock through rustls).
+ring = "0.17"
+base64 = "0.22"
+futures = "0.3"
+crc32fast = "1"
+bincode = "1"
+# Test-only
+proptest = "1"
+tower = { version = "0.5", features = ["util"] }
 
 [dependencies]
 pg-ha-core = { path = "crates/pg-ha-core" }
@@ -57,5 +66,5 @@ rustls-pemfile = { workspace = true }
 rustls-pki-types = { workspace = true }
 
 [dev-dependencies]
-proptest = "1"
+proptest = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

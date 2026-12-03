@@ -18,10 +18,10 @@ axum = { workspace = true }
 rustls = { workspace = true }
 rustls-pemfile = { workspace = true }
 rustls-pki-types = { workspace = true }
-crc32fast = "1"
-bincode = "1"
+crc32fast = { workspace = true }
+bincode = { workspace = true }
  
 [dev-dependencies]
 axum-server = { workspace = true }
-proptest = "1"
+proptest = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
