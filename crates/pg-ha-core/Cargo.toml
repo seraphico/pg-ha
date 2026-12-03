@@ -16,9 +16,8 @@ async-trait = { workspace = true }
 tokio-postgres = { workspace = true }
 libc = { workspace = true }
 reqwest = { workspace = true }
-# SHA-256 of the recovery digest (already in the lock through rustls).
-ring = "0.17"
+ring = { workspace = true }
 
 [dev-dependencies]
-proptest = "1"
+proptest = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
