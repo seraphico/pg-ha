@@ -388,7 +388,7 @@ bootstrap:
 每个节点首次启动时随机生成一个非零的 64 位 `node_id`，写进 `raft.data_dir/raft_log.wal` 的第一条记录，之后不再改变。配置里不写 ID，也没有可以手改的 ID 文件。启动日志 `Raft node identity` 以 16 位十六进制显示 `node_id`，以及 `cluster_id`（32 位十六进制，节点还没有加入集群时是 `none`）。
 
 - **`raft.node_id` 已不再支持**：配置里写了它，校验失败、拒绝启动（`raft.node_id is no longer supported: ...`）。`raft.data_dir` 必填，`raft.self_addr` 不能出现在 `raft.partner_addrs` 里。
-- **全新集群的首次引导需要配置里的所有节点同时在线**：每个节点向其他所有节点请求只读的 `GET /raft/identify`（和 Raft RPC 同一个 mTLS 端口）。全部应答、都没有 Raft 状态之后，ID 最小的节点生成 `cluster_id`、写进自己的 `raft_log.wal` 并 fsync，再只调用一次 `initialize`。其他节点等待，从 leader 的第一个 Raft RPC 里取得 `cluster_id`，写进自己的 `raft_log.wal` 之后才处理这个 RPC。ID 最小的节点只负责引导，不一定是 leader。每个节点最多等 30 秒，超时记 ERROR `Raft cluster not ready after 30s` 并继续运行；重启后重新走一遍。
+- **全新集群的首次引导需要配置里的所有节点同时在线**：每个节点向其他所有节点请求只读的 `GET /raft/identify`（和 Raft RPC 同一个 mTLS 端口）。全部应答、都没有 Raft 状态之后，ID 最小的节点生成 `cluster_id`、写进自己的 `raft_log.wal` 并 fsync，再只调用一次 `initialize`。其他节点等待，从 leader 的第一个 Raft RPC 里取得 `cluster_id`，写进自己的 `raft_log.wal` 之后才处理这个 RPC。ID 最小的节点只负责引导，不一定是 leader。启动流程最多等 30 秒，超时记 ERROR `Raft cluster not ready after 30s` 并继续运行，identify 轮询在后台继续（先记一条 WARN，之后每分钟一条），直到节点有了 Raft 状态。晚到的节点启动后集群照常建成，不需要重启其他节点；被拒绝（地址列表不一致、ID 冲突等）时进程退出。
 - **地址集合不一致或 ID 重复时拒绝引导**：任意两个节点的 `self_addr` + `partner_addrs` 地址集合不同，或两个节点的 `node_id` 相同（通常是把数据目录拷到了另一台机器），进程记 ERROR `Raft first bootstrap refused: ...` 并以非零退出码退出，没有任何节点引导。
 - **之后的重启不需要全部节点在线**：已有 Raft 状态的节点直接从本地恢复，多数派起来即可选出 leader。
 - **身份与 Raft 状态不一致时拒绝启动**：有 Raft 状态但 `raft_log.wal` 里没有有效身份（文件被删或 `Header` 损坏），或有 Raft 状态却没有 `cluster_id`（`... has Raft state but raft_log.wal records no cluster_id; refusing to start`）。不会生成新的 `node_id`。

@@ -34,6 +34,25 @@ pub enum BootstrapStep {
     Initialized { cluster_id: u128, members: usize },
 }
 
+/// Timing of [`RaftDcs::drive_first_bootstrap`].
+#[derive(Debug, Clone, Copy)]
+pub struct FirstBootstrapTiming {
+    /// Pause between two identify rounds.
+    pub poll: std::time::Duration,
+    /// After this long without a cluster the loop logs a WARN; it keeps going.
+    pub window: std::time::Duration,
+    /// Minimum time between the WARN reminders after the window.
+    pub reminder: std::time::Duration,
+}
+impl Default for FirstBootstrapTiming {
+    fn default() -> Self {
+        Self {
+            poll: std::time::Duration::from_secs(1),
+            window: std::time::Duration::from_secs(30),
+            reminder: std::time::Duration::from_secs(60),
+        }
+    }
+}
 /// Why the first bootstrap cannot go on.
 #[derive(Debug)]
 pub enum BootstrapError {
@@ -334,6 +353,59 @@ impl RaftDcs {
         }
     }
 
+    /// Run [`first_bootstrap_step`](Self::first_bootstrap_step) every
+    /// `timing.poll` until this node holds Raft state (it formed the cluster or
+    /// was adopted into it), however long that takes: a node that starts after
+    /// `timing.window` still makes the cluster form. Returns `Err` on a refusal,
+    /// which the caller must treat as fatal.
+    ///
+    /// Logging: a changed waiting reason is logged at INFO; when `window` has
+    /// passed without a cluster, one WARN, then a WARN every `timing.reminder`.
+    pub async fn drive_first_bootstrap(
+        &self,
+        self_addr: &str,
+        partner_addrs: &[String],
+        timing: FirstBootstrapTiming,
+    ) -> std::result::Result<(), BootstrapError> {
+        let start = tokio::time::Instant::now();
+        let mut last_waiting = String::new();
+        let mut window_warned = false;
+        let mut last_reminder = start;
+        while self.store.is_pristine().await {
+            match self.first_bootstrap_step(self_addr, partner_addrs).await? {
+                BootstrapStep::Initialized {
+                    cluster_id,
+                    members,
+                } => info!(
+                    cluster_id = %format!("{cluster_id:032x}"),
+                    "Raft cluster bootstrapped with {members} members"
+                ),
+                BootstrapStep::Waiting(why) => {
+                    if why != last_waiting {
+                        info!("Raft first bootstrap: {why}");
+                        last_waiting = why;
+                    }
+                }
+            }
+            let now = tokio::time::Instant::now();
+            if now.duration_since(start) >= timing.window && self.store.is_pristine().await {
+                if !window_warned {
+                    window_warned = true;
+                    last_reminder = now;
+                    warn!(
+                        "Raft first bootstrap not finished after {:?}: still polling the partners ({last_waiting}); \
+                         start the missing nodes, no restart is needed",
+                        timing.window
+                    );
+                } else if now.duration_since(last_reminder) >= timing.reminder {
+                    last_reminder = now;
+                    warn!("Raft first bootstrap still waiting: {last_waiting}");
+                }
+            }
+            tokio::time::sleep(timing.poll).await;
+        }
+        Ok(())
+    }
     /// `GET /raft/identify` on every address, concurrently. A peer that does
     /// not answer in time, or answers badly, is `None`.
     async fn identify_all(
