@@ -268,6 +268,17 @@ struct MemStoreInner {
     snapshot: Option<StoredSnapshot>,
 }
 
+impl MemStoreInner {
+    fn is_pristine(&self) -> bool {
+        self.vote.is_none()
+            && self.committed.is_none()
+            && self.log.is_empty()
+            && self.last_purged.is_none()
+            && self.last_applied_log.is_none()
+            && self.snapshot.is_none()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoredSnapshot {
     meta: SnapshotMeta<NodeId, BasicNode>,
@@ -313,13 +324,7 @@ impl MemStore {
     /// True when the node holds no Raft state: no vote, committed id, log,
     /// purge point, applied entry or snapshot.
     pub async fn is_pristine(&self) -> bool {
-        let inner = self.inner.read().await;
-        inner.vote.is_none()
-            && inner.committed.is_none()
-            && inner.log.is_empty()
-            && inner.last_purged.is_none()
-            && inner.last_applied_log.is_none()
-            && inner.snapshot.is_none()
+        self.inner.read().await.is_pristine()
     }
 
     /// Set the cluster id by writing `cluster_id` through the WAL (fsynced)
@@ -544,6 +549,21 @@ impl MemStore {
             .as_ref()
             .map(|w| w.lock().unwrap_or_else(|e| e.into_inner()).identity())
             .expect("persistent store has a WAL");
+        // The cluster id is recorded before the first Raft write (bootstrap or
+        // adoption), so Raft state without one cannot come from a correct run.
+        if identity.cluster_id.is_none() && (json_state.is_some() || !inner.is_pristine()) {
+            return Err(StorageError::from_io_error(
+                ErrorSubject::Store,
+                ErrorVerb::Read,
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "{} has Raft state but raft_log.wal records no cluster_id; refusing to start",
+                        data_dir.display()
+                    ),
+                ),
+            ));
+        }
         Ok(Self {
             inner: Arc::new(RwLock::new(inner)),
             data_dir: Some(data_dir),
@@ -1088,6 +1108,16 @@ mod tests {
     use std::collections::BTreeSet;
     use std::time::{Duration, Instant};
 
+    /// Open a persistent store that already belongs to a cluster, as every
+    /// node with Raft state does.
+    fn open_store(dir: PathBuf) -> MemStore {
+        let store = MemStore::new_persistent(dir).expect("open store");
+        if store.identity().cluster_id.is_none() {
+            store.set_cluster_id_blocking(0xc1u128 << 64 | 7).unwrap();
+        }
+        store
+    }
+
     // ─── Bug Condition Exploration Tests (Task 17) ───
 
     /// **Validates: Requirements 1.2**
@@ -1246,7 +1276,7 @@ mod tests {
             std::env::temp_dir().join(format!("raft_blocking_test_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&tmp_dir);
 
-        let store = MemStore::new_persistent(tmp_dir.clone()).expect("open store");
+        let store = open_store(tmp_dir.clone());
 
         // Populate the store with entries to make persist_log do real work
         {
@@ -1408,7 +1438,7 @@ mod tests {
                 let tmp_dir = tempdir();
 
                 // Create a store with given hard state and persist it
-                let store = MemStore::new_persistent(tmp_dir.clone()).expect("open store");
+                let store = open_store(tmp_dir.clone());
                 {
                     let mut inner = store.inner.write().await;
                     inner.vote = vote;
@@ -1419,7 +1449,7 @@ mod tests {
                 // Wait briefly for spawn_blocking to complete
 
                 // Reload from disk
-                let reloaded = MemStore::new_persistent(tmp_dir).expect("open store");
+                let reloaded = open_store(tmp_dir);
                 let reloaded_inner = reloaded.inner.read().await;
 
                 prop_assert_eq!(reloaded_inner.vote, vote,
@@ -1447,7 +1477,7 @@ mod tests {
                 };
 
                 // Create store, insert entries, rewrite WAL from memory snapshot
-                let store = MemStore::new_persistent(tmp_dir.clone()).expect("open store");
+                let store = open_store(tmp_dir.clone());
                 {
                     let mut inner = store.inner.write().await;
                     inner.last_purged = last_purged;
@@ -1458,7 +1488,7 @@ mod tests {
                 }
 
                 // Reload from disk
-                let reloaded = MemStore::new_persistent(tmp_dir).expect("open store");
+                let reloaded = open_store(tmp_dir);
                 let reloaded_inner = reloaded.inner.read().await;
 
                 prop_assert_eq!(reloaded_inner.last_purged, last_purged,
@@ -1488,7 +1518,7 @@ mod tests {
                 let tmp_dir = tempdir();
 
                 // Create store, apply some entries to build state machine, persist
-                let store = MemStore::new_persistent(tmp_dir.clone()).expect("open store");
+                let store = open_store(tmp_dir.clone());
                 {
                     let mut inner = store.inner.write().await;
                     for (idx, (key, value)) in keys.iter().enumerate() {
@@ -1509,7 +1539,7 @@ mod tests {
                 // Wait for spawn_blocking
 
                 // Reload from disk
-                let reloaded = MemStore::new_persistent(tmp_dir).expect("open store");
+                let reloaded = open_store(tmp_dir);
                 let reloaded_inner = reloaded.inner.read().await;
 
                 // Verify state machine preserves keys (note: later sets to same key overwrite)
@@ -1563,7 +1593,7 @@ mod tests {
                 let stored_membership = StoredMembership::new(last_applied_log, membership);
 
                 // Create store, set membership, persist
-                let store = MemStore::new_persistent(tmp_dir.clone()).expect("open store");
+                let store = open_store(tmp_dir.clone());
                 {
                     let mut inner = store.inner.write().await;
                     inner.last_applied_log = last_applied_log;
@@ -1574,7 +1604,7 @@ mod tests {
                 // Wait for spawn_blocking
 
                 // Reload from disk
-                let reloaded = MemStore::new_persistent(tmp_dir).expect("open store");
+                let reloaded = open_store(tmp_dir);
                 let reloaded_inner = reloaded.inner.read().await;
 
                 prop_assert_eq!(reloaded_inner.last_applied_log, last_applied_log,
@@ -1602,7 +1632,7 @@ mod tests {
                 let tmp_dir = tempdir();
 
                 // Create and populate store
-                let store = MemStore::new_persistent(tmp_dir.clone()).expect("open store");
+                let store = open_store(tmp_dir.clone());
                 {
                     let mut inner = store.inner.write().await;
                     inner.vote = vote;
@@ -1636,7 +1666,7 @@ mod tests {
                 // Wait for all spawn_blocking tasks
 
                 // Reload everything from disk
-                let reloaded = MemStore::new_persistent(tmp_dir).expect("open store");
+                let reloaded = open_store(tmp_dir);
                 let reloaded_inner = reloaded.inner.read().await;
 
                 // Verify hard state
@@ -1678,7 +1708,7 @@ mod tests {
     #[tokio::test]
     async fn save_vote_returns_error_when_hard_state_write_fails() {
         let dir = tempdir();
-        let mut store = Arc::new(MemStore::new_persistent(dir.clone()).expect("open store"));
+        let mut store = Arc::new(open_store(dir.clone()));
         block_json_file(&dir, "hard_state.json");
 
         let result = store.save_vote(&Vote::new(3, 1)).await;
@@ -1693,7 +1723,7 @@ mod tests {
     #[tokio::test]
     async fn save_committed_returns_error_when_hard_state_write_fails() {
         let dir = tempdir();
-        let mut store = Arc::new(MemStore::new_persistent(dir.clone()).expect("open store"));
+        let mut store = Arc::new(open_store(dir.clone()));
         block_json_file(&dir, "hard_state.json");
 
         let committed = Some(LogId::new(openraft::CommittedLeaderId::new(1, 1), 5));
@@ -1709,7 +1739,7 @@ mod tests {
     #[tokio::test]
     async fn append_to_log_returns_error_when_wal_write_fails() {
         let dir = tempdir();
-        let mut store = Arc::new(MemStore::new_persistent(dir.clone()).expect("open store"));
+        let mut store = Arc::new(open_store(dir.clone()));
 
         // Sanity check: with a healthy WAL the append succeeds.
         store
@@ -1785,7 +1815,7 @@ mod tests {
         let built_meta;
         let built_bytes;
         {
-            let mut store = Arc::new(MemStore::new_persistent(dir.clone()).expect("open store"));
+            let mut store = Arc::new(open_store(dir.clone()));
             store
                 .apply_to_state_machine(&[blank_entry(1), blank_entry(2)])
                 .await
@@ -1803,7 +1833,7 @@ mod tests {
         }
 
         // Restart: recreate the store from the same data_dir.
-        let mut reloaded = Arc::new(MemStore::new_persistent(dir.clone()).expect("open store"));
+        let mut reloaded = Arc::new(open_store(dir.clone()));
 
         {
             let inner = reloaded.inner.read().await;

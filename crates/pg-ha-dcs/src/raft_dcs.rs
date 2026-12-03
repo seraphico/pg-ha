@@ -20,9 +20,43 @@ use pg_ha_core::dcs::DcsAdapter;
 use pg_ha_core::error::{Error, Result};
 use pg_ha_core::history::{History, HistoryEntry};
 
+use crate::bootstrap::{Decision, LocalView, decide};
 use crate::network::NetworkFactory;
 use crate::state_machine::{Request, Response, current_millis, stamp_leader_time};
 use crate::store::{MemStore, NodeId, TypeConfig};
+
+/// Result of one [`RaftDcs::first_bootstrap_step`] that did not fail.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BootstrapStep {
+    /// Not this node's turn or not everyone is ready; the text says why.
+    Waiting(String),
+    /// This node recorded the cluster id and initialized the cluster.
+    Initialized { cluster_id: u128, members: usize },
+}
+
+/// Why the first bootstrap cannot go on.
+#[derive(Debug)]
+pub enum BootstrapError {
+    /// The configuration or a data directory is wrong; nothing was changed.
+    Refused(String),
+    /// The cluster id could not be written to `raft_log.wal`.
+    Storage(std::io::Error),
+}
+
+impl std::fmt::Display for BootstrapError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused(why) => f.write_str(why),
+            Self::Storage(e) => write!(
+                f,
+                "cannot record cluster_id in raft_log.wal: {e}; exiting (the WAL may end in a \
+                 partial record that is discarded on the next start)"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for BootstrapError {}
 
 /// DCS adapter built on top of embedded Raft
 pub struct RaftDcs {
@@ -161,7 +195,8 @@ impl RaftDcs {
         let network = match tls {
             Some(tls_cfg) => NetworkFactory::with_tls(tls_cfg)?,
             None => NetworkFactory::default(),
-        };
+        }
+        .with_identity(store.clone());
 
         let (log_store, state_machine) = Adaptor::new(store.clone());
         let raft = Raft::new(node_id, config, network, log_store, state_machine).await?;
@@ -241,7 +276,7 @@ impl RaftDcs {
             member_map.insert(*id, BasicNode::new(addr));
         }
         info!(
-            members = ?members.iter().map(|(id, addr)| format!("{id}@{addr}")).collect::<Vec<_>>(),
+            members = ?members.iter().map(|(id, addr)| format!("{id:016x}@{addr}")).collect::<Vec<_>>(),
             "Bootstrapping Raft cluster"
         );
         self.raft
@@ -249,6 +284,92 @@ impl RaftDcs {
             .await
             .map_err(|e| Error::Dcs(format!("Raft cluster bootstrap failed: {e}")))?;
         Ok(())
+    }
+
+    /// One round of the first bootstrap of a new cluster; call it about once a
+    /// second while the node holds no Raft state.
+    ///
+    /// Asks every partner for `/raft/identify` and applies
+    /// [`decide`](crate::bootstrap::decide). When this node has the smallest id
+    /// and everyone is present and pristine, it records the cluster id
+    /// (fsynced) and only then calls `initialize` with all members. Other
+    /// nodes get the cluster id from the leader's first Raft RPC.
+    pub async fn first_bootstrap_step(
+        &self,
+        self_addr: &str,
+        partner_addrs: &[String],
+    ) -> std::result::Result<BootstrapStep, BootstrapError> {
+        let mut partner_addrs: Vec<String> = partner_addrs.to_vec();
+        partner_addrs.sort();
+        partner_addrs.dedup();
+        let mut addrs = partner_addrs.clone();
+        addrs.push(self_addr.to_string());
+        addrs.sort();
+        addrs.dedup();
+        let identity = self.store.identity();
+        let local = LocalView {
+            node_id: identity.node_id,
+            cluster_id: identity.cluster_id,
+            self_addr: self_addr.to_string(),
+            addrs,
+        };
+        let answers = self.identify_all(&partner_addrs).await;
+        match decide(&local, &answers) {
+            Decision::Wait(why) => Ok(BootstrapStep::Waiting(why)),
+            Decision::Refuse(why) => Err(BootstrapError::Refused(why)),
+            Decision::Initialize(members) => {
+                let cluster_id = self
+                    .store
+                    .ensure_cluster_id()
+                    .await
+                    .map_err(BootstrapError::Storage)?;
+                match self.bootstrap_cluster(&members).await {
+                    Ok(()) => Ok(BootstrapStep::Initialized {
+                        cluster_id,
+                        members: members.len(),
+                    }),
+                    Err(e) => Ok(BootstrapStep::Waiting(format!("initialize failed: {e}"))),
+                }
+            }
+        }
+    }
+
+    /// `GET /raft/identify` on every address, concurrently. A peer that does
+    /// not answer in time, or answers badly, is `None`.
+    async fn identify_all(
+        &self,
+        addrs: &[String],
+    ) -> Vec<(String, Option<crate::bootstrap::IdentifyResponse>)> {
+        let mut tasks = tokio::task::JoinSet::new();
+        for (i, addr) in addrs.iter().enumerate() {
+            let client = self.http_client.clone();
+            let scheme = if self.tls_enabled { "https" } else { "http" };
+            let url = format!("{scheme}://{addr}/raft/identify");
+            tasks.spawn(async move {
+                let answer = async {
+                    client
+                        .get(&url)
+                        .timeout(std::time::Duration::from_secs(2))
+                        .send()
+                        .await
+                        .ok()?
+                        .error_for_status()
+                        .ok()?
+                        .json::<crate::bootstrap::IdentifyResponse>()
+                        .await
+                        .ok()
+                }
+                .await;
+                (i, answer)
+            });
+        }
+        let mut answers: Vec<_> = addrs.iter().map(|a| (a.clone(), None)).collect();
+        while let Some(done) = tasks.join_next().await {
+            if let Ok((i, answer)) = done {
+                answers[i].1 = answer;
+            }
+        }
+        answers
     }
 
     /// Check if this Raft node has been initialized (has a current leader or committed logs)
@@ -590,6 +711,7 @@ impl DcsAdapter for RaftDcs {
                     rewind_check: false,
                     lineage: None,
                     watchdog_failed: false,
+                    node_id: None,
                 });
             }
         }
@@ -734,7 +856,14 @@ impl DcsAdapter for RaftDcs {
     }
 
     async fn touch_member(&self, data: &serde_json::Value) -> Result<bool> {
-        let value = serde_json::to_string(data)
+        let mut data = data.clone();
+        if let Some(obj) = data.as_object_mut() {
+            obj.insert(
+                "node_id".into(),
+                crate::bootstrap::fmt_node_id(self.store.identity().node_id).into(),
+            );
+        }
+        let value = serde_json::to_string(&data)
             .map_err(|e| Error::Dcs(format!("Serialize member data: {e}")))?;
 
         let request = Request::Set {
@@ -1244,7 +1373,7 @@ mod tests {
             )
             .await
             .unwrap();
-            let router = crate::raft_router(dcs.raft().clone());
+            let router = crate::raft_router(dcs.raft().clone(), dcs.store().clone(), Vec::new());
             servers.push(tokio::spawn(async move {
                 let _ = axum::serve(listener, router).await;
             }));
@@ -1380,7 +1509,7 @@ mod tests {
             )
             .await
             .unwrap();
-            let router = crate::raft_router(dcs.raft().clone());
+            let router = crate::raft_router(dcs.raft().clone(), dcs.store().clone(), Vec::new());
             servers.push(tokio::spawn(async move {
                 let _ = axum::serve(listener, router).await;
             }));
@@ -1737,3 +1866,5 @@ mod tests {
 
 #[cfg(test)]
 mod crash_cluster_tests;
+#[cfg(test)]
+mod identity_tests;

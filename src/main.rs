@@ -24,6 +24,7 @@ use pg_ha_core::ha::{Ha, ShutdownOutcome};
 use pg_ha_core::peer_http::align_api_scheme;
 use pg_ha_core::postgresql::Postgresql;
 use pg_ha_dcs::RaftDcs;
+use pg_ha_dcs::raft_dcs::BootstrapStep;
 use pg_ha_proxy::{PgBackend, PgProxy};
 
 /// pg-ha: PostgreSQL High Availability Agent
@@ -90,40 +91,48 @@ async fn main() -> anyhow::Result<()> {
     info!(name = %config.name, scope = %config.scope, "Starting pg-ha agent");
 
     // ─── Initialize Raft DCS ───
-    // Derive node_id: use explicit config or hash from self_addr
+    // The node id is generated at random on the first start and lives in
+    // `<raft.data_dir>/raft_log.wal`. Configuration validation guarantees a
+    // data_dir, a self_addr not listed in partner_addrs, and no raft.node_id.
     let all_addrs = {
         let mut addrs = vec![config.raft.self_addr.clone()];
         addrs.extend(config.raft.partner_addrs.clone());
         addrs.sort();
+        addrs.dedup();
         addrs
     };
-    let node_id: u64 = config.raft.node_id.unwrap_or_else(|| {
-        // Deterministic ID: position in sorted address list + 1
-        all_addrs
-            .iter()
-            .position(|a| a == &config.raft.self_addr)
-            .unwrap_or(0) as u64
-            + 1
-    });
-    info!(node_id, self_addr = %config.raft.self_addr, "Raft node identity");
+    let data_dir = config
+        .raft
+        .data_dir
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!("raft.data_dir is required"))?;
 
-    let dcs = RaftDcs::new(
-        node_id,
+    let dcs = RaftDcs::open_persistent(
         config.name.clone(),
         config.scope.clone(),
         config.namespace.clone(),
         config.ttl,
         config.loop_wait,
         config.retry_timeout,
-        config.raft.data_dir.clone(),
+        data_dir,
         config.raft.tls.as_ref(),
     )
     .await
     .map_err(|e| anyhow::anyhow!("Failed to initialize Raft: {e}"))?;
     let dcs = Arc::new(dcs);
+    {
+        let identity = dcs.identity();
+        info!(
+            node_id = %format!("{:016x}", identity.node_id),
+            cluster_id = %identity.cluster_id.map_or_else(|| "none".to_string(), |c| format!("{c:032x}")),
+            self_addr = %config.raft.self_addr,
+            "Raft node identity"
+        );
+    }
 
     // ─── Initialize Raft RPC server (must start BEFORE bootstrap) ───
-    let raft_router = pg_ha_dcs::raft_router(dcs.raft().clone());
+    let raft_router =
+        pg_ha_dcs::raft_router(dcs.raft().clone(), dcs.store().clone(), all_addrs.clone());
     let raft_addr: SocketAddr = match resolve_addr(&config.raft.self_addr).await {
         Some(addr) => addr,
         None => {
@@ -177,23 +186,16 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // ─── Bootstrap Raft cluster ───
-    // Build the full member list: (node_id, addr)
-    let members: Vec<(u64, String)> = all_addrs
-        .iter()
-        .enumerate()
-        .map(|(i, addr)| ((i + 1) as u64, addr.clone()))
-        .collect();
-
+    // A node with Raft state restarts into its cluster. A pristine node polls
+    // /raft/identify on its partners; the node with the smallest id initializes
+    // the cluster once all of them answered, the others are contacted by the
+    // leader (see pg_ha_dcs::bootstrap).
     info!("Waiting for Raft leader election...");
 
     let bootstrap_timeout = std::time::Duration::from_secs(30);
     let deadline = tokio::time::Instant::now() + bootstrap_timeout;
 
-    // Small staggered dely on node_id to reduce simultaneous attempts
-    let stagger = std::time::Duration::from_millis(500 * node_id);
-    tokio::time::sleep(stagger).await;
-
-    let mut bootstrapped = false;
+    let mut last_waiting = String::new();
     loop {
         if let Ok(()) = dcs.wait_for_leader(2).await {
             info!("Raft cluster ready");
@@ -205,16 +207,27 @@ async fn main() -> anyhow::Result<()> {
             break;
         }
 
-        if !bootstrapped {
-            match dcs.bootstrap_cluster(&members).await {
-                Ok(()) => {
-                    info!("Raft cluster bootstrapped with {} member", members.len());
-                    bootstrapped = true;
+        if dcs.store().is_pristine().await {
+            match dcs
+                .first_bootstrap_step(&config.raft.self_addr, &config.raft.partner_addrs)
+                .await
+            {
+                Ok(BootstrapStep::Initialized {
+                    cluster_id,
+                    members,
+                }) => info!(
+                    cluster_id = %format!("{cluster_id:032x}"),
+                    "Raft cluster bootstrapped with {members} members"
+                ),
+                Ok(BootstrapStep::Waiting(why)) => {
+                    if why != last_waiting {
+                        info!("Raft first bootstrap: {why}");
+                        last_waiting = why;
+                    }
                 }
                 Err(e) => {
-                    tracing::debug!("Bootstrap attempts: {e} (expected if cluster exists)");
-                    // Ignored: likely already bootstrapped
-                    bootstrapped = true;
+                    error!("Raft first bootstrap refused: {e}");
+                    anyhow::bail!("Raft first bootstrap refused: {e}");
                 }
             }
         }
@@ -1261,6 +1274,7 @@ mod tests {
             rewind_check: false,
             lineage: None,
             watchdog_failed: false,
+            node_id: None,
         }]);
         drop(tx);
         tokio::time::timeout(std::time::Duration::from_secs(5), task)
@@ -1298,6 +1312,7 @@ mod tests {
             rewind_check: false,
             lineage: None,
             watchdog_failed: false,
+            node_id: None,
         }]);
         drop(tx);
         tokio::time::timeout(std::time::Duration::from_secs(5), task)

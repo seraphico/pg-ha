@@ -475,6 +475,7 @@ fn running_member(name: &str, wal: u64) -> Member {
         rewind_check: false,
         lineage: Some(test_lineage(1)),
         watchdog_failed: false,
+        node_id: None,
     }
 }
 

@@ -566,6 +566,7 @@ mod tests {
                 generation: 0,
             }),
             watchdog_failed: false,
+            node_id: None,
         }
     }
 

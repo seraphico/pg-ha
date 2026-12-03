@@ -541,6 +541,9 @@ async fn crash_during_wal_creation() {
         if let Some(written) = written {
             assert_eq!(id.node_id, written, "{point}: written id changed");
         }
+        // The cluster id precedes the first Raft write.
+        s.adopt_cluster_id(CLUSTER).await.unwrap();
+        let id = s.identity();
         s.append_to_log([entry(1)]).await.unwrap();
         drop(s);
         assert_eq!(open(&dir).unwrap().identity(), id, "{point}: id not stable");
@@ -633,7 +636,7 @@ async fn torn_wal_tail_at_every_byte_keeps_earlier_entries() {
     let wal_path = dir.join("raft_log.wal");
     let before_last;
     {
-        let mut s = open(&dir).unwrap();
+        let (mut s, _) = open_with_identity(&dir).await;
         s.append_to_log((1..=3).map(entry)).await.unwrap();
         before_last = std::fs::metadata(&wal_path).unwrap().len();
         s.append_to_log([entry(4)]).await.unwrap();

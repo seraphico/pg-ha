@@ -228,11 +228,15 @@ pub struct RaftConfig {
     /// Other nodes' Raft RPC addresses
     pub partner_addrs: Vec<String>,
 
-    /// Directory for Raft state persistence (logs, snapshots)
+    /// Directory for Raft state persistence (logs, snapshots) and the node
+    /// identity. Required (checked by `validate`); `Option` so that a missing
+    /// value is reported by name instead of by serde.
     #[serde(default)]
     pub data_dir: Option<PathBuf>,
 
-    /// Explicit node ID (if not set, derived from position in cluster)
+    /// Removed: node ids are generated at first start and stored in
+    /// `<data_dir>/raft_log.wal`. Kept only so that a config that still sets it
+    /// fails validation instead of being ignored.
     #[serde(default)]
     pub node_id: Option<u64>,
 
@@ -654,10 +658,28 @@ impl Config {
         if self.raft.self_addr.is_empty() {
             return Err(crate::Error::Config("raft.self_addr is required".into()));
         }
+        if self.raft.node_id.is_some() {
+            return Err(crate::Error::Config(
+                "raft.node_id is no longer supported: node ids are generated at first start and \
+                 stored in <raft.data_dir>/raft_log.wal. Remove it from the configuration"
+                    .into(),
+            ));
+        }
+        if self.raft.data_dir.is_none() {
+            return Err(crate::Error::Config(
+                "raft.data_dir is required: the node id and the Raft state are stored there".into(),
+            ));
+        }
         if self.raft.partner_addrs.is_empty() {
             return Err(crate::Error::Config(
                 "raft.partner_addrs must contain at least one peer address".into(),
             ));
+        }
+        if self.raft.partner_addrs.contains(&self.raft.self_addr) {
+            return Err(crate::Error::Config(format!(
+                "raft.partner_addrs must not contain raft.self_addr ({}): list only the other nodes",
+                self.raft.self_addr
+            )));
         }
         match &self.raft.tls {
             None if !self.raft.allow_insecure_raft => {
@@ -812,6 +834,7 @@ restapi:
   port: 8008
 raft:
   self_addr: "127.0.0.1:2380"
+  data_dir: /tmp/pg-ha-raft
   allow_insecure_raft: true
   partner_addrs:
     - "127.0.0.2:2380"
@@ -979,6 +1002,37 @@ proxy:
                 .validate()
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn test_validation_rejects_raft_node_id() {
+        let yaml = MINIMAL_YAML.replace(
+            "  data_dir: /tmp/pg-ha-raft\n",
+            "  data_dir: /tmp/pg-ha-raft\n  node_id: 5\n",
+        );
+        let err = Config::from_yaml(&yaml).unwrap_err().to_string();
+        assert!(err.contains("raft.node_id is no longer supported"), "{err}");
+        assert!(err.contains("raft_log.wal"), "{err}");
+    }
+
+    #[test]
+    fn test_validation_requires_raft_data_dir() {
+        let yaml = MINIMAL_YAML.replace("  data_dir: /tmp/pg-ha-raft\n", "");
+        let err = Config::from_yaml(&yaml).unwrap_err().to_string();
+        assert!(err.contains("raft.data_dir is required"), "{err}");
+    }
+
+    #[test]
+    fn test_validation_rejects_self_addr_among_partners() {
+        let yaml = MINIMAL_YAML.replace("    - \"127.0.0.2:2380\"", "    - \"127.0.0.1:2380\"");
+        let err = Config::from_yaml(&yaml).unwrap_err().to_string();
+        assert!(err.contains("must not contain raft.self_addr"), "{err}");
+    }
+
+    #[test]
+    fn test_validation_accepts_duplicate_partner_addrs() {
+        let yaml = MINIMAL_YAML.replace("    - \"127.0.0.3:2380\"", "    - \"127.0.0.2:2380\"");
+        assert!(Config::from_yaml(&yaml).is_ok());
     }
 
     #[test]

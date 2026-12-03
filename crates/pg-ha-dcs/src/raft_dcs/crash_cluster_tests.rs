@@ -14,6 +14,7 @@ use std::time::Duration;
 use tokio::task::JoinHandle;
 
 const PREFIX: &str = "/crash/";
+const CLUSTER_ID: u128 = 0xc1a5_7e12;
 
 struct Node {
     id: NodeId,
@@ -47,6 +48,12 @@ impl Node {
         )
         .await
         .expect("start node from its data dir");
+        // Every node belongs to one cluster before it writes Raft state. A
+        // restarted node already holds this id.
+        dcs.store()
+            .adopt_cluster_id(CLUSTER_ID)
+            .await
+            .expect("record the cluster id");
         let listener = match listener {
             Some(l) => l,
             None => {
@@ -65,7 +72,7 @@ impl Node {
                 }
             }
         };
-        let router = crate::raft_router(dcs.raft().clone());
+        let router = crate::raft_router(dcs.raft().clone(), dcs.store().clone(), Vec::new());
         let server = tokio::spawn(async move {
             let _ = axum::serve(listener, router).await;
         });

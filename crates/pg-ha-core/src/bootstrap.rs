@@ -468,6 +468,7 @@ mod tests {
             rewind_check: false,
             lineage: None,
             watchdog_failed: false,
+            node_id: None,
         }
     }
 

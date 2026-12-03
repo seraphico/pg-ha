@@ -396,6 +396,10 @@ pub struct Member {
     /// will not take the leader role. Older versions do not publish it.
     #[serde(default)]
     pub watchdog_failed: bool,
+    /// The node's Raft id as 16 lowercase hex digits, written by `touch_member`
+    /// of the Raft DCS. None from older versions and non-Raft adapters.
+    #[serde(default)]
+    pub node_id: Option<String>,
 }
 
 impl Member {
@@ -822,6 +826,7 @@ mod tests {
             rewind_check: false,
             lineage: None,
             watchdog_failed: false,
+            node_id: None,
         };
         assert!(member.is_nofailover());
         assert_eq!(member.failover_priority(), 0);
@@ -849,6 +854,7 @@ mod tests {
                     rewind_check: false,
                     lineage: None,
                     watchdog_failed: false,
+                    node_id: None,
                 },
                 Member {
                     name: "node2".to_string(),
@@ -863,6 +869,7 @@ mod tests {
                     rewind_check: false,
                     lineage: None,
                     watchdog_failed: false,
+                    node_id: None,
                 },
             ],
             ..Default::default()
@@ -891,6 +898,7 @@ mod tests {
             rewind_check: false,
             lineage: None,
             watchdog_failed: false,
+            node_id: None,
         };
         let cluster = Cluster {
             leader: Some(Leader {

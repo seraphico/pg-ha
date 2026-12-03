@@ -1565,6 +1565,7 @@ async fn test_peer_with_failed_watchdog_is_not_deferred_to() {
     let (mut ha, dir) = identity_test_ha("node2", "w2-peer", dcs, Some(true), true);
     let failed = Member {
         watchdog_failed: true,
+        node_id: None,
         ..member_with_tl("node1", 900, 1)
     };
     ha.cluster = unlocked(

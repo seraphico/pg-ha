@@ -4,6 +4,7 @@
 //! Endpoints: POST /raft/vote, POST /raft/append, POST /raft/snapshot
 
 use std::future::Future;
+use std::sync::Arc;
 
 use openraft::error::Fatal;
 use openraft::error::{RPCError, RaftError, ReplicationClosed, StreamingError, Unreachable};
@@ -15,7 +16,11 @@ use openraft::raft::{
 use openraft::storage::Snapshot;
 use openraft::{BasicNode, RaftNetwork, RaftNetworkFactory};
 
-use crate::store::{NodeId, TypeConfig};
+use crate::store::{MemStore, NodeId, TypeConfig};
+
+/// Request header carrying the sender's cluster id (32 lowercase hex digits).
+/// A node without a cluster id sends none.
+pub const CLUSTER_ID_HEADER: &str = "x-pg-ha-cluster-id";
 
 // ─────────────────── Network Factory ───────────────────
 
@@ -24,6 +29,8 @@ use crate::store::{NodeId, TypeConfig};
 pub struct NetworkFactory {
     client: reqwest::Client,
     tls_enabled: bool,
+    /// Source of the cluster id sent with every RPC.
+    identity: Option<Arc<MemStore>>,
 }
 
 impl NetworkFactory {
@@ -36,6 +43,7 @@ impl NetworkFactory {
                 .build()
                 .unwrap_or_default(),
             tls_enabled: false,
+            identity: None,
         }
     }
 
@@ -49,7 +57,14 @@ impl NetworkFactory {
         Ok(Self {
             client,
             tls_enabled: true,
+            identity: None,
         })
+    }
+
+    /// Send the cluster id held by `store` with every RPC.
+    pub fn with_identity(mut self, store: Arc<MemStore>) -> Self {
+        self.identity = Some(store);
+        self
     }
 }
 
@@ -73,6 +88,7 @@ impl RaftNetworkFactory<TypeConfig> for NetworkFactory {
         NetworkConnection {
             target_addr: addr,
             client: self.client.clone(),
+            identity: self.identity.clone(),
         }
     }
 }
@@ -84,6 +100,18 @@ impl RaftNetworkFactory<TypeConfig> for NetworkFactory {
 pub struct NetworkConnection {
     target_addr: String,
     client: reqwest::Client,
+    identity: Option<Arc<MemStore>>,
+}
+
+impl NetworkConnection {
+    /// A POST request carrying the cluster id header when this node has one.
+    fn post(&self, url: &str) -> reqwest::RequestBuilder {
+        let req = self.client.post(url);
+        match self.identity.as_ref().and_then(|s| s.identity().cluster_id) {
+            Some(id) => req.header(CLUSTER_ID_HEADER, format!("{id:032x}")),
+            None => req,
+        }
+    }
 }
 
 impl RaftNetwork<TypeConfig> for NetworkConnection {
@@ -94,7 +122,6 @@ impl RaftNetwork<TypeConfig> for NetworkConnection {
     ) -> Result<AppendEntriesResponse<NodeId>, RPCError<NodeId, BasicNode, RaftError<NodeId>>> {
         let url = format!("{}/raft/append", self.target_addr);
         let resp = self
-            .client
             .post(&url)
             .json(&rpc)
             .send()
@@ -115,7 +142,6 @@ impl RaftNetwork<TypeConfig> for NetworkConnection {
     ) -> Result<VoteResponse<NodeId>, RPCError<NodeId, BasicNode, RaftError<NodeId>>> {
         let url = format!("{}/raft/vote", self.target_addr);
         let resp = self
-            .client
             .post(&url)
             .json(&rpc)
             .send()
@@ -139,7 +165,6 @@ impl RaftNetwork<TypeConfig> for NetworkConnection {
     > {
         let url = format!("{}/raft/install-snapshot", self.target_addr);
         let resp = self
-            .client
             .post(&url)
             .json(&rpc)
             .send()
@@ -185,7 +210,6 @@ impl RaftNetwork<TypeConfig> for NetworkConnection {
         };
 
         let resp = self
-            .client
             .post(&url)
             .json(&req)
             .send()

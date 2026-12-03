@@ -1334,9 +1334,11 @@ sudo systemctl start pg-ha
 ### 场景 4：所有节点同时崩溃（全集群恢复）
 
 ```bash
-# 1. 启动所有节点（顺序无关：node_id 由排序后的 Raft 地址得出，每个节点错开启动时间尝试 bootstrap；
-#    每个节点最多等 30 秒让 Raft 选出 leader，所以要在这段时间内启动多数节点）
-sudo systemctl start pg-ha  # 在 node1 (node_id=1)
+# 1. 启动所有节点（顺序无关：每个节点的 node_id 和 cluster_id 都在自己 Raft 数据目录的 raft_log.wal 里，
+#    重启后不变，所以不需要全部在线，多数派起来就能选出 leader；
+#    每个节点最多等 30 秒让 Raft 选出 leader，所以要在这段时间内启动多数节点。
+#    全新集群的第一次启动不同：需要配置里的所有节点都在线，见部署指南「节点身份与首次引导」）
+sudo systemctl start pg-ha  # 在 node1
 sleep 5
 sudo systemctl start pg-ha  # 在 node2
 sudo systemctl start pg-ha  # 在 node3
@@ -1594,10 +1596,25 @@ sudo -u pgha /usr/lib/postgresql/16/bin/pg_controldata \
 #    没有 log_entries.json
 sudo rm -rf /var/lib/pg-ha/raft/*
 
-# 4. 启动节点（Raft 会重新 bootstrap）
+# 4. 启动节点（所有节点的 Raft 数据都清空了，等同全新集群：每个节点生成新的随机 node_id，
+#    ID 最小的节点生成新的 cluster_id 并 bootstrap。首次引导需要所有节点在 30 秒内都在线，
+#    否则进程记 ERROR 后继续运行，重启后再来一遍）
 #    启动顺序无关。Raft 数据清空后 `/timeline` 记录也没了，选举要等各节点报告 timeline 之后才能决定（见场景 4a 里「the latest timeline is unknown」）
 sudo systemctl start pg-ha
 ```
+
+### 场景 5a：单个节点的 Raft 数据目录丢失（换盘、误删）
+
+该节点启动时 `raft_log.wal` 是新建的，得到一个新的随机 `node_id`。它向其他节点请求 identify，发现集群已经存在而新 ID 不在成员表里，退出（非零退出码），日志：
+
+```
+ERROR pg_ha: Raft first bootstrap refused: cluster <cluster_id> already exists and node <node_id> is not a member. Replacing a node whose data directory was lost is not supported yet; rebuild the cluster
+```
+
+其余节点不受影响，继续服务。已知限制：RPC 目前不带目标 ID，如果 leader 的第一个 RPC 先于这次 identify 到达，这个节点会采纳集群的 `cluster_id`，并收到发给旧 ID 的 Raft 流量；RPC 的目标 ID 检查尚未实现（见不变量第 9 节）。所以丢了数据目录的节点要保持停止，不要启动。本版本没有在线替换节点的办法，也没有「把旧 ID 写回去」的办法：不要把别的节点的数据目录拷过来（ID 重复会被拒绝）。处理：
+
+1. 其余节点仍有多数派时，集群继续服务；让这个节点保持停止。
+2. 要把它补回集群，只能按场景 5 重建所有节点的 Raft 数据。在线增删、替换节点和修改地址还没有做（见 [TODO.md](TODO.md)）。
 
 ### 场景 6：Raft 数据目录写失败（磁盘满 / IO 错误）
 
