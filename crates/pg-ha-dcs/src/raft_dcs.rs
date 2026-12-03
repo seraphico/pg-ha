@@ -1737,3 +1737,5 @@ mod tests {
 
 #[cfg(test)]
 mod crash_cluster_tests;
+#[cfg(test)]
+mod identity_tests;
