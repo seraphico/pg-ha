@@ -2,64 +2,64 @@
 """Generate docs/assets/demo.svg, the animated terminal demo shown in the README.
 
 The SVG is plain text with CSS animations, so GitHub renders it inside an
-<img> tag without any video or JavaScript. The command output below was
-recorded from a real 3-node dev cluster (`make up`, PostgreSQL 18, pg-ha 0.2.2)
-during a switchover from node2 to node1. To refresh the demo, record new
-output, edit SCENES, and run:
+<img> tag without any video or JavaScript.
+
+Every command and every output line comes from scripts/demo-recording.json,
+which was recorded from a real 3-node dev cluster (`make up`, PostgreSQL 18,
+pg-ha 0.2.2): quorum replication enabled, scripts/demo-writer.py writing
+through the RW proxy, and `kill -9` on the primary's postmaster. Only the
+timing of the animation is synthetic (waits are shortened). To refresh the
+demo, record the same commands again, update the JSON, and run:
 
     python3 scripts/gen-readme-demo.py > docs/assets/demo.svg
 """
+import json
+import os
 from xml.sax.saxutils import escape
 
-TOTAL = 32.0  # seconds per loop
+REC = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "demo-recording.json")))
 CHAR_W, LINE_H, PAD_X, TOP = 8.4, 21, 24, 62
-WIDTH, HEIGHT = 800, 360
+WIDTH, HEIGHT = 800, 384
 
-# Each scene is a "screen": it is cleared when the next one starts.
-# Items: ("note", text) comment; ("cmd", text) typed command;
-#        ("out", text) output line; ("gap",) blank line.
-SCENES = [
-    (0.0, 10.0, [
-        ("note", "# 1. A 3-node cluster. node2 holds the leader lock."),
-        ("cmd", "pg-ha-ctl list"),
-        ("out", "+ Cluster: test-cluster"),
-        ("out", "  Name       Role       State      Node ID"),
-        ("out", "  node2      primary    running    8b1f24265ce0f7e4"),
-        ("gap",),
-        ("cmd", "curl -s localhost:8008/cluster | jq -c '.members[]'"),
-        ("out", '{"name":"node3","role":"replica","upstream":"node2"}'),
-        ("out", '{"name":"node2","role":"primary","upstream":null}'),
-        ("out", '{"name":"node1","role":"replica","upstream":"node2"}'),
-    ]),
-    (10.0, 22.0, [
-        ("note", "# 2. Planned switchover to node1."),
-        ("cmd", "pg-ha-ctl switchover --leader node2 --candidate node1"),
-        ("out", "[202] Switchover initiated, leader lock released"),
-        ("gap",),
-        ("note", "# A few seconds later, node1 is the primary."),
-        ("cmd", "pg-ha-ctl list"),
-        ("out", "+ Cluster: test-cluster"),
-        ("out", "  Name       Role       State      Node ID"),
-        ("out", "  node1      primary    running    5b6781024a4a26c4"),
-    ]),
-    (22.0, 32.0, [
-        ("note", "# 3. Every leader change is recorded in the cluster history."),
-        ("cmd", "curl -s localhost:8008/history | jq '.[-1]'"),
-        ("out", "{"),
-        ("out", '  "event_type": "switchover",'),
-        ("out", '  "lsn": "0/3C07DB20",'),
-        ("out", '  "new_leader": "node1",'),
-        ("out", '  "old_leader": "node2",'),
-        ("out", '  "reason": "switchover requested from node2 to node1",'),
-        ("out", '  "timeline": 12,'),
-        ("out", '  "timestamp": "2026-12-04T15:44:21Z"'),
-        ("out", "}"),
-    ]),
-]
-
-TYPE_SPEED = 0.045  # seconds per typed character
-LINE_DELAY = 0.35   # pause before an output line or note appears
+TYPE_SPEED = 0.022  # seconds per typed character
+LINE_DELAY = 0.3    # pause before an output line or note appears
 CMD_PAUSE = 0.5     # pause before typing a command
+
+
+def delay(item):
+    """Pause before a note or output line. Progress and result lines of the
+    writer come slowly so a reader can follow them."""
+    text = item[1] if len(item) > 1 else ""
+    if text.startswith("t+"):
+        return 0.9
+    if text.startswith("done:"):
+        return 1.5
+    return LINE_DELAY
+
+
+HOLD = 4.0          # seconds a finished screen stays visible
+
+
+def duration(items):
+    """Seconds one screen needs: typing, pauses, then HOLD."""
+    t = 0.4
+    for item in items:
+        if item[0] == "cmd":
+            for k, line in enumerate(item[1].split("\n")):
+                t += (CMD_PAUSE if k == 0 else 0.15) + len(line) * TYPE_SPEED
+        else:
+            t += delay(item)
+    return t + HOLD
+
+
+# Each screen is cleared when the next one starts. Items: ["note", text]
+# comment, ["cmd", text] typed command (may span lines), ["out", text] output.
+SCENES, TOTAL, _at = [], 0.0, 0.0
+for _sc in REC["screens"]:
+    _d = duration(_sc["items"])
+    SCENES.append((_at, _at + _d, [tuple(i) for i in _sc["items"]]))
+    _at += _d
+TOTAL = _at
 
 
 def pct(t):
@@ -78,39 +78,45 @@ def main():
                 t += LINE_DELAY
                 continue
             text = item[1]
+            if kind == "cmd":
+                # A command may span lines (trailing backslash). Each line is
+                # typed in turn; only the first one gets the "$ " prompt.
+                for k, line in enumerate(text.split("\n")):
+                    y = TOP + row * LINE_H
+                    name = f"a{n}"
+                    n += 1
+                    t += CMD_PAUSE if k == 0 else 0.15
+                    t_end = t + len(line) * TYPE_SPEED
+                    # Hidden, typed in len(line) steps, held, then hidden again.
+                    css.append(
+                        f"@keyframes {name}{{0%{{clip-path:inset(0 100% 0 0)}}"
+                        f"{pct(t)}{{clip-path:inset(0 100% 0 0);animation-timing-function:steps({len(line) + 1},end)}}"
+                        f"{pct(t_end)}{{clip-path:inset(0 0 0 0)}}"
+                        f"{pct(end - 0.2)}{{clip-path:inset(0 0 0 0)}}"
+                        f"{pct(end - 0.1)}{{clip-path:inset(0 100% 0 0)}}"
+                        f"100%{{clip-path:inset(0 100% 0 0)}}}}"
+                    )
+                    prompt = "$ " if k == 0 else "  "
+                    body.append(
+                        f'<g class="{name}"><text x="{PAD_X}" y="{y}" class="p" xml:space="preserve">{prompt}</text>'
+                        f'<text x="{PAD_X + 2 * CHAR_W:.1f}" y="{y}" class="c" xml:space="preserve">{escape(line)}</text></g>'
+                    )
+                    t = t_end
+                    row += 1
+                continue
             y = TOP + row * LINE_H
             name = f"a{n}"
             n += 1
-            if kind == "cmd":
-                t += CMD_PAUSE
-                t_end = t + len(text) * TYPE_SPEED
-                w = (len(text) + 2) * CHAR_W
-                # Hidden, typed in len(text) steps, held, then hidden again.
-                css.append(
-                    f"@keyframes {name}{{0%{{clip-path:inset(0 100% 0 0)}}"
-                    f"{pct(t)}{{clip-path:inset(0 100% 0 0);animation-timing-function:steps({len(text) + 1},end)}}"
-                    f"{pct(t_end)}{{clip-path:inset(0 0 0 0)}}"
-                    f"{pct(end - 0.2)}{{clip-path:inset(0 0 0 0)}}"
-                    f"{pct(end - 0.1)}{{clip-path:inset(0 100% 0 0)}}"
-                    f"100%{{clip-path:inset(0 100% 0 0)}}}}"
-                )
-                body.append(
-                    f'<g class="{name}"><text x="{PAD_X}" y="{y}" class="p">$ </text>'
-                    f'<text x="{PAD_X + 2 * CHAR_W:.1f}" y="{y}" class="c">{escape(text)}</text></g>'
-                )
-                t = t_end
-                del w
-            else:
-                t += LINE_DELAY
-                css.append(
-                    f"@keyframes {name}{{0%{{opacity:0}}{pct(t)}{{opacity:0}}"
-                    f"{pct(t + 0.05)}{{opacity:1}}{pct(end - 0.2)}{{opacity:1}}"
-                    f"{pct(end - 0.1)}{{opacity:0}}100%{{opacity:0}}}}"
-                )
-                cls = "n" if kind == "note" else "o"
-                body.append(
-                    f'<text x="{PAD_X}" y="{y}" class="{cls} {name}" xml:space="preserve">{escape(text)}</text>'
-                )
+            t += delay(item)
+            css.append(
+                f"@keyframes {name}{{0%{{opacity:0}}{pct(t)}{{opacity:0}}"
+                f"{pct(t + 0.05)}{{opacity:1}}{pct(end - 0.2)}{{opacity:1}}"
+                f"{pct(end - 0.1)}{{opacity:0}}100%{{opacity:0}}}}"
+            )
+            cls = "n" if kind == "note" else "o"
+            body.append(
+                f'<text x="{PAD_X}" y="{y}" class="{cls} {name}" xml:space="preserve">{escape(text)}</text>'
+            )
             row += 1
     anim = "".join(
         f".a{i}{{animation:a{i} {TOTAL}s linear infinite;opacity:1}}" for i in range(n)
@@ -118,7 +124,7 @@ def main():
     print(
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{WIDTH}" height="{HEIGHT}" '
         f'viewBox="0 0 {WIDTH} {HEIGHT}" role="img" '
-        f'aria-label="pg-ha-ctl demo: list the cluster, switch over from node2 to node1, read the history">'
+        f'aria-label="pg-ha demo: quorum replication, writes through the proxy, kill -9 on the primary, automatic failover with no acknowledged write lost">'
     )
     print("<style>")
     print(

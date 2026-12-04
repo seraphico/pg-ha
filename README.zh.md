@@ -15,7 +15,7 @@ pg-ha 是用 Rust 写的 PostgreSQL 高可用方案，对标 [Patroni](https://g
 - **优雅关停** — 排空期间续锁，CHECKPOINT 和停库受 leader 租约限制，PostgreSQL 停掉之后才释放锁
 
 ## 演示
-![pg-ha-ctl 演示：查看集群、从 node2 切换到 node1、查看历史](docs/assets/demo.svg)
+![pg-ha 演示：quorum 同步复制、经代理写入、kill -9 主库、自动故障转移且已确认写入不丢](docs/assets/demo.svg)
 ## 文档
 
 | 文档 | 中文 | English |

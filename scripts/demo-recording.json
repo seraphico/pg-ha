@@ -1,0 +1,156 @@
+{
+ "screens": [
+  {
+   "items": [
+    [
+     "note",
+     "# 1. A 3-node cluster, quorum replication: a commit waits for 1 of 2 replicas."
+    ],
+    [
+     "cmd",
+     "curl -s -u admin:secret localhost:8008/cluster | jq -c '.members[]|{name,role,upstream}'"
+    ],
+    [
+     "out",
+     "{\"name\":\"node3\",\"role\":\"replica\",\"upstream\":\"node2\"}"
+    ],
+    [
+     "out",
+     "{\"name\":\"node1\",\"role\":\"replica\",\"upstream\":\"node2\"}"
+    ],
+    [
+     "out",
+     "{\"name\":\"node2\",\"role\":\"primary\",\"upstream\":null}"
+    ],
+    [
+     "cmd",
+     "curl -s -u admin:secret -X PATCH -H 'content-type: application/json' \\\n  -d '{\"synchronous_mode\":\"quorum\",\"synchronous_node_count\":1}' \\\n  localhost:8008/config | jq -c '{synchronous_mode,synchronous_node_count}'"
+    ],
+    [
+     "out",
+     "{\"synchronous_mode\":\"quorum\",\"synchronous_node_count\":1}"
+    ],
+    [
+     "cmd",
+     "docker exec pg-ha-node2 psql -U postgres -Atc \"show synchronous_standby_names\""
+    ],
+    [
+     "out",
+     "ANY 1 (\"node1\",\"node3\")"
+    ]
+   ]
+  },
+  {
+   "items": [
+    [
+     "note",
+     "# 2. Write through the proxy (6432). 15 s in, kill -9 the primary's postmaster."
+    ],
+    [
+     "cmd",
+     "python3 scripts/demo-writer.py --seconds 40"
+    ],
+    [
+     "out",
+     "t+   5s  acknowledged=  4702  errors=0"
+    ],
+    [
+     "out",
+     "t+  10s  acknowledged=  9437  errors=0"
+    ],
+    [
+     "out",
+     "t+  15s  acknowledged= 12962  errors=0"
+    ],
+    [
+     "note",
+     "# in a second terminal:"
+    ],
+    [
+     "cmd",
+     "docker exec pg-ha-node2 sh -c 'kill -9 $(head -1 $PGDATA/postmaster.pid)'"
+    ],
+    [
+     "out",
+     "t+  20s  acknowledged= 12962  errors=0"
+    ],
+    [
+     "out",
+     "t+  25s  acknowledged= 12962  errors=8"
+    ],
+    [
+     "out",
+     "t+  30s  acknowledged= 12962  errors=8"
+    ],
+    [
+     "out",
+     "t+  35s  acknowledged= 17383  errors=16"
+    ],
+    [
+     "out",
+     "t+  40s  acknowledged= 22668  errors=16"
+    ],
+    [
+     "out",
+     "done: acknowledged=22668  stored=22681  acknowledged but missing=0"
+    ],
+    [
+     "note",
+     "# stored > acknowledged: INSERTs that committed but whose reply was lost (16 errors)."
+    ]
+   ]
+  },
+  {
+   "items": [
+    [
+     "note",
+     "# 3. The cluster elected a new primary on its own."
+    ],
+    [
+     "cmd",
+     "curl -s -u admin:secret localhost:8008/history \\\n  | jq '.[-1]|{event_type,old_leader,new_leader,timeline}'"
+    ],
+    [
+     "out",
+     "{"
+    ],
+    [
+     "out",
+     "  \"event_type\": \"failover\","
+    ],
+    [
+     "out",
+     "  \"old_leader\": \"node2\","
+    ],
+    [
+     "out",
+     "  \"new_leader\": \"node1\","
+    ],
+    [
+     "out",
+     "  \"timeline\": 14"
+    ],
+    [
+     "out",
+     "}"
+    ],
+    [
+     "cmd",
+     "curl -s -u admin:secret localhost:8008/cluster | jq -c '.members[]|{name,role,upstream}'"
+    ],
+    [
+     "out",
+     "{\"name\":\"node2\",\"role\":\"replica\",\"upstream\":\"node1\"}"
+    ],
+    [
+     "out",
+     "{\"name\":\"node3\",\"role\":\"replica\",\"upstream\":\"node1\"}"
+    ],
+    [
+     "out",
+     "{\"name\":\"node1\",\"role\":\"primary\",\"upstream\":null}"
+    ]
+   ]
+  }
+ ]
+}
