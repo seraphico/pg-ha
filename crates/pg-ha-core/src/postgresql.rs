@@ -1213,18 +1213,6 @@ impl Postgresql {
         parts
     }
 
-    /// Build a replication connection string
-    pub fn replication_connection_string(&self, host: &str, port: u16) -> String {
-        let mut parts = format!(
-            "host={host} port={port} dbname={} user={}",
-            self.config.replication.dbname, self.config.replication.username,
-        );
-        if let Some(ref password) = self.config.replication.password {
-            parts.push_str(&format!(" password={password}"));
-        }
-        parts
-    }
-
     /// Simple health check: connect and run SELECT 1
     pub async fn health_check(&self) -> Result<()> {
         let connstr = self.connection_string();
@@ -1942,15 +1930,6 @@ mod tests {
         assert!(connstr.contains("user=postgres"));
         assert!(connstr.contains("password=secret"));
         assert!(connstr.contains("dbname=postgres"));
-    }
-
-    #[test]
-    fn test_replication_connection_string() {
-        let pg = Postgresql::new(test_config());
-        let connstr = pg.replication_connection_string("10.0.0.1", 5432);
-        assert!(connstr.contains("host=10.0.0.1"));
-        assert!(connstr.contains("user=replicator"));
-        assert!(connstr.contains("password=replpass"));
     }
 
     #[test]

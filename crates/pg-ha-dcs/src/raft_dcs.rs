@@ -1809,16 +1809,12 @@ mod tests {
         // The Raft leader's periodic expiry, far in the future, keeps it.
         sm.apply(&Request::ExpireKeys { now: u64::MAX / 2 }, 11);
         assert_eq!(stored(&sm).record(), Some(&record(3)));
-        // Persisted with the state machine (P1) and read back unchanged.
-        let path = std::env::temp_dir().join(format!(
-            "pg-ha-dcs-timeline-{}/state_machine.json",
-            std::process::id()
-        ));
-        sm.save_to_disk(&path);
-        let loaded = KvStateMachine::load_from_disk(&path);
+        // Persisted with the state machine (P1) and read back unchanged. The
+        // store persists it as serde JSON, so round-trip through that.
+        let loaded: KvStateMachine =
+            serde_json::from_str(&serde_json::to_string(&sm).unwrap()).unwrap();
         assert_eq!(stored(&loaded).record(), Some(&record(3)));
         assert_eq!(loaded.get(KEY).unwrap().expire_at, None);
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     const FAILOVER_KEY: &str = "/service/test/failover";

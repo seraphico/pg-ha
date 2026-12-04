@@ -6,7 +6,6 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::Path;
 
 /// A key-value entry with metadata and optional TTL
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -248,59 +247,6 @@ impl KvStateMachine {
     /// Check if the state machine has no keys
     pub fn is_empty(&self) -> bool {
         self.data.is_empty()
-    }
-
-    // ─────────────────────── Persistence ───────────────────────
-
-    /// Save the full state machine to a JSON file on disk.
-    pub fn save_to_disk(&self, path: &Path) {
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        match serde_json::to_string_pretty(self) {
-            Ok(json) => {
-                if let Err(e) = std::fs::write(path, json) {
-                    tracing::warn!("Failed to persist state machine to {}: {e}", path.display());
-                }
-            }
-            Err(e) => {
-                tracing::warn!("Failed to serialize state machine: {e}");
-            }
-        }
-    }
-
-    /// Load the state machine from a JSON file on disk.
-    /// Returns a default (empty) state machine if the file doesn't exist or can't be parsed.
-    pub fn load_from_disk(path: &Path) -> Self {
-        match std::fs::read_to_string(path) {
-            Ok(json) => match serde_json::from_str(&json) {
-                Ok(sm) => {
-                    tracing::info!("Loaded state machine from {}", path.display());
-                    sm
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        "Failed to parse state machine from {}: {e} — starting fresh",
-                        path.display()
-                    );
-                    Self::default()
-                }
-            },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                tracing::info!(
-                    "No persisted state machine at {} — starting fresh",
-                    path.display()
-                );
-                Self::default()
-            }
-            Err(e) => {
-                tracing::warn!(
-                    "Failed to read state machine from {}: {e} — starting fresh",
-                    path.display()
-                );
-                Self::default()
-            }
-        }
     }
 }
 

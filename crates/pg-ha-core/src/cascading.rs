@@ -93,30 +93,6 @@ impl CascadeManager {
         Self::get_primary_member(cluster)
     }
 
-    /// Build a primary_conninfo string pointing to the selected upstream node.
-    ///
-    /// This connection string is used in PostgreSQL recovery configuration
-    /// to establish streaming replication from the upstream.
-    pub fn build_primary_conninfo(
-        upstream: &Member,
-        replication_user: &str,
-        replication_password: Option<&str>,
-        application_name: &str,
-    ) -> String {
-        // Extract host and port from the member's conn_url
-        // conn_url format: "host=X port=Y dbname=Z user=W"
-        let (host, port) = Self::parse_host_port_from_conn_url(&upstream.conn_url);
-
-        let mut conninfo = format!(
-            "host={} port={} user={} application_name={}",
-            host, port, replication_user, application_name
-        );
-        if let Some(password) = replication_password {
-            conninfo.push_str(&format!(" password={password}"));
-        }
-        conninfo
-    }
-
     /// Check if a cascade source member is healthy and suitable for streaming.
     ///
     /// A cascade source is considered healthy if:
@@ -193,23 +169,6 @@ impl CascadeManager {
             .leader
             .as_ref()
             .and_then(|leader| cluster.get_member(&leader.name))
-    }
-
-    /// Parse host and port from a PostgreSQL connection string.
-    /// Expected format: "host=X port=Y ..."
-    fn parse_host_port_from_conn_url(conn_url: &str) -> (String, u16) {
-        let mut host = "127.0.0.1".to_string();
-        let mut port: u16 = 5432;
-
-        for part in conn_url.split_whitespace() {
-            if let Some(val) = part.strip_prefix("host=") {
-                host = val.to_string();
-            } else if let Some(val) = part.strip_prefix("port=") {
-                port = val.parse().unwrap_or(5432);
-            }
-        }
-
-        (host, port)
     }
 }
 
@@ -351,43 +310,6 @@ mod tests {
     }
 
     #[test]
-    fn test_build_primary_conninfo() {
-        let member = make_member(
-            "node2",
-            MemberState::Running,
-            MemberRole::Replica,
-            HashMap::new(),
-        );
-
-        let conninfo =
-            CascadeManager::build_primary_conninfo(&member, "replicator", Some("secret"), "node3");
-
-        assert!(conninfo.contains("host=node2"));
-        assert!(conninfo.contains("port=5432"));
-        assert!(conninfo.contains("user=replicator"));
-        assert!(conninfo.contains("password=secret"));
-        assert!(conninfo.contains("application_name=node3"));
-    }
-
-    #[test]
-    fn test_build_primary_conninfo_no_password() {
-        let member = make_member(
-            "node1",
-            MemberState::Running,
-            MemberRole::Primary,
-            HashMap::new(),
-        );
-
-        let conninfo = CascadeManager::build_primary_conninfo(&member, "replicator", None, "node2");
-
-        assert!(conninfo.contains("host=node1"));
-        assert!(conninfo.contains("port=5432"));
-        assert!(conninfo.contains("user=replicator"));
-        assert!(!conninfo.contains("password="));
-        assert!(conninfo.contains("application_name=node2"));
-    }
-
-    #[test]
     fn test_is_cascade_source_healthy_running() {
         let cluster = make_cluster_3_nodes();
         assert!(CascadeManager::is_cascade_source_healthy("node2", &cluster));
@@ -448,22 +370,6 @@ mod tests {
         let node3 = topology.iter().find(|n| n.name == "node3").unwrap();
         assert_eq!(node3.upstream, Some("node1".to_string()));
         assert_eq!(node3.replicatefrom, Some("node2".to_string()));
-    }
-
-    #[test]
-    fn test_parse_host_port_from_conn_url() {
-        let (host, port) = CascadeManager::parse_host_port_from_conn_url(
-            "host=10.0.0.5 port=5433 dbname=postgres user=postgres",
-        );
-        assert_eq!(host, "10.0.0.5");
-        assert_eq!(port, 5433);
-    }
-
-    #[test]
-    fn test_parse_host_port_from_conn_url_defaults() {
-        let (host, port) = CascadeManager::parse_host_port_from_conn_url("dbname=postgres");
-        assert_eq!(host, "127.0.0.1");
-        assert_eq!(port, 5432);
     }
 
     #[test]

@@ -98,11 +98,6 @@ impl Watchdog {
         self.is_active
     }
 
-    /// Whether the watchdog is required by configuration
-    pub fn is_required(&self) -> bool {
-        self.config.mode == WatchdogMode::Required
-    }
-
     /// W2: may this node take the leader role as far as the watchdog is
     /// concerned? Only `required` mode can say no: true when the watchdog is
     /// already armed, or the device exists and is writable (checked without
@@ -212,7 +207,6 @@ mod tests {
         let mut wd = Watchdog::new(config);
         assert!(wd.activate(25)); // always succeeds when off
         assert!(!wd.is_active());
-        assert!(!wd.is_required());
     }
 
     #[test]
@@ -238,7 +232,6 @@ mod tests {
         let mut wd = Watchdog::new(config);
         // On non-Linux, required mode fails
         assert!(!wd.activate(25));
-        assert!(wd.is_required());
     }
 
     #[test]

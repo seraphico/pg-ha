@@ -10,8 +10,6 @@ use std::fmt;
 use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 
-use crate::sync::SyncMode;
-
 /// How the leader replicates to its standbys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -58,15 +56,6 @@ impl SynchronousMode {
     /// True for `sync` and `quorum`.
     pub fn is_synchronous(self) -> bool {
         self != SynchronousMode::Async
-    }
-
-    /// The matching `SyncManager` mode.
-    pub fn manager_mode(self) -> SyncMode {
-        match self {
-            SynchronousMode::Async => SyncMode::Off,
-            SynchronousMode::Sync => SyncMode::Priority,
-            SynchronousMode::Quorum => SyncMode::Quorum,
-        }
     }
 }
 
@@ -217,10 +206,7 @@ mod tests {
     }
 
     #[test]
-    fn manager_mode_and_is_synchronous() {
-        assert_eq!(SynchronousMode::Async.manager_mode(), SyncMode::Off);
-        assert_eq!(SynchronousMode::Sync.manager_mode(), SyncMode::Priority);
-        assert_eq!(SynchronousMode::Quorum.manager_mode(), SyncMode::Quorum);
+    fn is_synchronous_is_true_for_sync_and_quorum() {
         assert!(!SynchronousMode::Async.is_synchronous());
         assert!(SynchronousMode::Sync.is_synchronous());
         assert!(SynchronousMode::Quorum.is_synchronous());
