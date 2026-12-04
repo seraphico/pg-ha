@@ -14,6 +14,8 @@ pg-ha is a Rust-based PostgreSQL HA solution aimed at the same job as [Patroni](
 - **TLS encrypted** — Raft RPC (2380) is always mutual TLS: `raft.tls` (`cert` + `key` + `ca_cert`) is required, and only certificates whose SAN matches a cluster member host are accepted (plaintext needs an explicit `allow_insecure_raft: true`, development only). The REST API is optional: set `restapi.tls` `cert` + `key` for HTTPS and add `ca_cert` + `require_client_cert: true` for mutual TLS; omitting it leaves REST as plaintext (default). Basic Auth credentials on the REST API are only protected once REST TLS is enabled.
 - **Graceful shutdown** — drain (renewing the leader lock), CHECKPOINT + stop bounded by the leader lease, lock release only after PostgreSQL stopped
 
+## Demo
+![pg-ha-ctl demo: list the cluster, switch over from node2 to node1, read the history](docs/assets/demo.svg)
 ## Documentation
 
 | Document | 中文 | English |

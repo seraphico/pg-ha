@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="360" viewBox="0 0 800 360" role="img" aria-label="pg-ha-ctl demo: list the cluster, switch over from node2 to node1, read the history">
+<style>
+text{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,'Liberation Mono',monospace;font-size:14px;white-space:pre}.p{fill:#7ee787}.c{fill:#e6edf3}.o{fill:#adbac7}.n{fill:#768390}
+.a0{animation:a0 32.0s linear infinite;opacity:1}.a1{animation:a1 32.0s linear infinite;opacity:1}.a2{animation:a2 32.0s linear infinite;opacity:1}.a3{animation:a3 32.0s linear infinite;opacity:1}.a4{animation:a4 32.0s linear infinite;opacity:1}.a5{animation:a5 32.0s linear infinite;opacity:1}.a6{animation:a6 32.0s linear infinite;opacity:1}.a7{animation:a7 32.0s linear infinite;opacity:1}.a8{animation:a8 32.0s linear infinite;opacity:1}.a9{animation:a9 32.0s linear infinite;opacity:1}.a10{animation:a10 32.0s linear infinite;opacity:1}.a11{animation:a11 32.0s linear infinite;opacity:1}.a12{animation:a12 32.0s linear infinite;opacity:1}.a13{animation:a13 32.0s linear infinite;opacity:1}.a14{animation:a14 32.0s linear infinite;opacity:1}.a15{animation:a15 32.0s linear infinite;opacity:1}.a16{animation:a16 32.0s linear infinite;opacity:1}.a17{animation:a17 32.0s linear infinite;opacity:1}.a18{animation:a18 32.0s linear infinite;opacity:1}.a19{animation:a19 32.0s linear infinite;opacity:1}.a20{animation:a20 32.0s linear infinite;opacity:1}.a21{animation:a21 32.0s linear infinite;opacity:1}.a22{animation:a22 32.0s linear infinite;opacity:1}.a23{animation:a23 32.0s linear infinite;opacity:1}.a24{animation:a24 32.0s linear infinite;opacity:1}.a25{animation:a25 32.0s linear infinite;opacity:1}.a26{animation:a26 32.0s linear infinite;opacity:1}.a27{animation:a27 32.0s linear infinite;opacity:1}
+@keyframes a0{0%{opacity:0}2.344%{opacity:0}2.500%{opacity:1}30.625%{opacity:1}30.938%{opacity:0}100%{opacity:0}}
+@keyframes a1{0%{clip-path:inset(0 100% 0 0)}3.906%{clip-path:inset(0 100% 0 0);animation-timing-function:steps(15,end)}5.875%{clip-path:inset(0 0 0 0)}30.625%{clip-path:inset(0 0 0 0)}30.938%{clip-path:inset(0 100% 0 0)}100%{clip-path:inset(0 100% 0 0)}}
+@keyframes a2{0%{opacity:0}6.969%{opacity:0}7.125%{opacity:1}30.625%{opacity:1}30.938%{opacity:0}100%{opacity:0}}
+@keyframes a3{0%{opacity:0}8.062%{opacity:0}8.219%{opacity:1}30.625%{opacity:1}30.938%{opacity:0}100%{opacity:0}}
+@keyframes a4{0%{opacity:0}9.156%{opacity:0}9.312%{opacity:1}30.625%{opacity:1}30.938%{opacity:0}100%{opacity:0}}
+@keyframes a5{0%{clip-path:inset(0 100% 0 0)}11.812%{clip-path:inset(0 100% 0 0);animation-timing-function:steps(52,end)}18.984%{clip-path:inset(0 0 0 0)}30.625%{clip-path:inset(0 0 0 0)}30.938%{clip-path:inset(0 100% 0 0)}100%{clip-path:inset(0 100% 0 0)}}
+@keyframes a6{0%{opacity:0}20.078%{opacity:0}20.234%{opacity:1}30.625%{opacity:1}30.938%{opacity:0}100%{opacity:0}}
+@keyframes a7{0%{opacity:0}21.172%{opacity:0}21.328%{opacity:1}30.625%{opacity:1}30.938%{opacity:0}100%{opacity:0}}
+@keyframes a8{0%{opacity:0}22.266%{opacity:0}22.422%{opacity:1}30.625%{opacity:1}30.938%{opacity:0}100%{opacity:0}}
+@keyframes a9{0%{opacity:0}33.594%{opacity:0}33.750%{opacity:1}68.125%{opacity:1}68.438%{opacity:0}100%{opacity:0}}
+@keyframes a10{0%{clip-path:inset(0 100% 0 0)}35.156%{clip-path:inset(0 100% 0 0);animation-timing-function:steps(54,end)}42.609%{clip-path:inset(0 0 0 0)}68.125%{clip-path:inset(0 0 0 0)}68.438%{clip-path:inset(0 100% 0 0)}100%{clip-path:inset(0 100% 0 0)}}
+@keyframes a11{0%{opacity:0}43.703%{opacity:0}43.859%{opacity:1}68.125%{opacity:1}68.438%{opacity:0}100%{opacity:0}}
+@keyframes a12{0%{opacity:0}45.891%{opacity:0}46.047%{opacity:1}68.125%{opacity:1}68.438%{opacity:0}100%{opacity:0}}
+@keyframes a13{0%{clip-path:inset(0 100% 0 0)}47.453%{clip-path:inset(0 100% 0 0);animation-timing-function:steps(15,end)}49.422%{clip-path:inset(0 0 0 0)}68.125%{clip-path:inset(0 0 0 0)}68.438%{clip-path:inset(0 100% 0 0)}100%{clip-path:inset(0 100% 0 0)}}
+@keyframes a14{0%{opacity:0}50.516%{opacity:0}50.672%{opacity:1}68.125%{opacity:1}68.438%{opacity:0}100%{opacity:0}}
+@keyframes a15{0%{opacity:0}51.609%{opacity:0}51.766%{opacity:1}68.125%{opacity:1}68.438%{opacity:0}100%{opacity:0}}
+@keyframes a16{0%{opacity:0}52.703%{opacity:0}52.859%{opacity:1}68.125%{opacity:1}68.438%{opacity:0}100%{opacity:0}}
+@keyframes a17{0%{opacity:0}71.094%{opacity:0}71.250%{opacity:1}99.375%{opacity:1}99.688%{opacity:0}100%{opacity:0}}
+@keyframes a18{0%{clip-path:inset(0 100% 0 0)}72.656%{clip-path:inset(0 100% 0 0);animation-timing-function:steps(44,end)}78.703%{clip-path:inset(0 0 0 0)}99.375%{clip-path:inset(0 0 0 0)}99.688%{clip-path:inset(0 100% 0 0)}100%{clip-path:inset(0 100% 0 0)}}
+@keyframes a19{0%{opacity:0}79.797%{opacity:0}79.953%{opacity:1}99.375%{opacity:1}99.688%{opacity:0}100%{opacity:0}}
+@keyframes a20{0%{opacity:0}80.891%{opacity:0}81.047%{opacity:1}99.375%{opacity:1}99.688%{opacity:0}100%{opacity:0}}
+@keyframes a21{0%{opacity:0}81.984%{opacity:0}82.141%{opacity:1}99.375%{opacity:1}99.688%{opacity:0}100%{opacity:0}}
+@keyframes a22{0%{opacity:0}83.078%{opacity:0}83.234%{opacity:1}99.375%{opacity:1}99.688%{opacity:0}100%{opacity:0}}
+@keyframes a23{0%{opacity:0}84.172%{opacity:0}84.328%{opacity:1}99.375%{opacity:1}99.688%{opacity:0}100%{opacity:0}}
+@keyframes a24{0%{opacity:0}85.266%{opacity:0}85.422%{opacity:1}99.375%{opacity:1}99.688%{opacity:0}100%{opacity:0}}
+@keyframes a25{0%{opacity:0}86.359%{opacity:0}86.516%{opacity:1}99.375%{opacity:1}99.688%{opacity:0}100%{opacity:0}}
+@keyframes a26{0%{opacity:0}87.453%{opacity:0}87.609%{opacity:1}99.375%{opacity:1}99.688%{opacity:0}100%{opacity:0}}
+@keyframes a27{0%{opacity:0}88.547%{opacity:0}88.703%{opacity:1}99.375%{opacity:1}99.688%{opacity:0}100%{opacity:0}}
+</style>
+<rect width="800" height="360" rx="10" fill="#22272e"/>
+<rect width="800" height="34" rx="10" fill="#2d333b"/><rect y="24" width="800" height="10" fill="#2d333b"/>
+<circle cx="20" cy="17" r="6" fill="#ff5f56"/><circle cx="40" cy="17" r="6" fill="#ffbd2e"/><circle cx="60" cy="17" r="6" fill="#27c93f"/>
+<text x="400" y="22" text-anchor="middle" style="fill:#768390;font-size:12px">pg-ha</text>
+<text x="24" y="62" class="n a0" xml:space="preserve"># 1. A 3-node cluster. node2 holds the leader lock.</text>
+<g class="a1"><text x="24" y="83" class="p">$ </text><text x="40.8" y="83" class="c">pg-ha-ctl list</text></g>
+<text x="24" y="104" class="o a2" xml:space="preserve">+ Cluster: test-cluster</text>
+<text x="24" y="125" class="o a3" xml:space="preserve">  Name       Role       State      Node ID</text>
+<text x="24" y="146" class="o a4" xml:space="preserve">  node2      primary    running    8b1f24265ce0f7e4</text>
+<g class="a5"><text x="24" y="188" class="p">$ </text><text x="40.8" y="188" class="c">curl -s localhost:8008/cluster | jq -c '.members[]'</text></g>
+<text x="24" y="209" class="o a6" xml:space="preserve">{"name":"node3","role":"replica","upstream":"node2"}</text>
+<text x="24" y="230" class="o a7" xml:space="preserve">{"name":"node2","role":"primary","upstream":null}</text>
+<text x="24" y="251" class="o a8" xml:space="preserve">{"name":"node1","role":"replica","upstream":"node2"}</text>
+<text x="24" y="62" class="n a9" xml:space="preserve"># 2. Planned switchover to node1.</text>
+<g class="a10"><text x="24" y="83" class="p">$ </text><text x="40.8" y="83" class="c">pg-ha-ctl switchover --leader node2 --candidate node1</text></g>
+<text x="24" y="104" class="o a11" xml:space="preserve">[202] Switchover initiated, leader lock released</text>
+<text x="24" y="146" class="n a12" xml:space="preserve"># A few seconds later, node1 is the primary.</text>
+<g class="a13"><text x="24" y="167" class="p">$ </text><text x="40.8" y="167" class="c">pg-ha-ctl list</text></g>
+<text x="24" y="188" class="o a14" xml:space="preserve">+ Cluster: test-cluster</text>
+<text x="24" y="209" class="o a15" xml:space="preserve">  Name       Role       State      Node ID</text>
+<text x="24" y="230" class="o a16" xml:space="preserve">  node1      primary    running    5b6781024a4a26c4</text>
+<text x="24" y="62" class="n a17" xml:space="preserve"># 3. Every leader change is recorded in the cluster history.</text>
+<g class="a18"><text x="24" y="83" class="p">$ </text><text x="40.8" y="83" class="c">curl -s localhost:8008/history | jq '.[-1]'</text></g>
+<text x="24" y="104" class="o a19" xml:space="preserve">{</text>
+<text x="24" y="125" class="o a20" xml:space="preserve">  "event_type": "switchover",</text>
+<text x="24" y="146" class="o a21" xml:space="preserve">  "lsn": "0/3C07DB20",</text>
+<text x="24" y="167" class="o a22" xml:space="preserve">  "new_leader": "node1",</text>
+<text x="24" y="188" class="o a23" xml:space="preserve">  "old_leader": "node2",</text>
+<text x="24" y="209" class="o a24" xml:space="preserve">  "reason": "switchover requested from node2 to node1",</text>
+<text x="24" y="230" class="o a25" xml:space="preserve">  "timeline": 12,</text>
+<text x="24" y="251" class="o a26" xml:space="preserve">  "timestamp": "2026-12-04T15:44:21Z"</text>
+<text x="24" y="272" class="o a27" xml:space="preserve">}</text>
+</svg>
