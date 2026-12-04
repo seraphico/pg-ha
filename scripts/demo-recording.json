@@ -4,7 +4,7 @@
    "items": [
     [
      "note",
-     "# 1. A 3-node cluster, quorum replication: a commit waits for 1 of 2 replicas."
+     "# 1. A 3-node cluster: one primary, two replicas."
     ],
     [
      "cmd",
@@ -12,15 +12,131 @@
     ],
     [
      "out",
-     "{\"name\":\"node3\",\"role\":\"replica\",\"upstream\":\"node2\"}"
+     "{\"name\":\"node3\",\"role\":\"replica\",\"upstream\":\"node1\"}"
     ],
     [
      "out",
-     "{\"name\":\"node1\",\"role\":\"replica\",\"upstream\":\"node2\"}"
+     "{\"name\":\"node1\",\"role\":\"primary\",\"upstream\":null}"
     ],
     [
      "out",
-     "{\"name\":\"node2\",\"role\":\"primary\",\"upstream\":null}"
+     "{\"name\":\"node2\",\"role\":\"replica\",\"upstream\":\"node1\"}"
+    ]
+   ]
+  },
+  {
+   "items": [
+    [
+     "note",
+     "# 2. Port 6432 reaches the primary (read/write), 6433 the replicas (read-only)."
+    ],
+    [
+     "cmd",
+     "export PGPASSWORD=secret"
+    ],
+    [
+     "cmd",
+     "psql -h localhost -p 6432 -U postgres \\\n  -c \"create table demo (id int primary key, note text)\""
+    ],
+    [
+     "out",
+     "CREATE TABLE"
+    ],
+    [
+     "cmd",
+     "psql -h localhost -p 6432 -U postgres -c \"insert into demo values (1, 'hello')\""
+    ],
+    [
+     "out",
+     "INSERT 0 1"
+    ],
+    [
+     "cmd",
+     "psql -h localhost -p 6432 -U postgres -Atc \"select pg_is_in_recovery()\""
+    ],
+    [
+     "out",
+     "f"
+    ],
+    [
+     "cmd",
+     "psql -h localhost -p 6433 -U postgres -Atc \"select pg_is_in_recovery()\""
+    ],
+    [
+     "out",
+     "t"
+    ],
+    [
+     "cmd",
+     "psql -h localhost -p 6433 -U postgres -Atc \"select * from demo\""
+    ],
+    [
+     "out",
+     "1|hello"
+    ],
+    [
+     "cmd",
+     "psql -h localhost -p 6433 -U postgres -c \"insert into demo values (2, 'x')\""
+    ],
+    [
+     "out",
+     "ERROR:  cannot execute INSERT in a read-only transaction"
+    ],
+    [
+     "note",
+     "# f = primary, t = replica. A replica refuses writes."
+    ]
+   ]
+  },
+  {
+   "items": [
+    [
+     "note",
+     "# 3. Planned switchover: node1 hands the primary role to node2."
+    ],
+    [
+     "cmd",
+     "docker exec pg-ha-node1 pg-ha-ctl --username admin --password secret \\\n  switchover --leader node1 --candidate node2"
+    ],
+    [
+     "out",
+     "[202] Switchover initiated, leader lock released"
+    ],
+    [
+     "cmd",
+     "curl -s -u admin:secret localhost:8008/history \\\n  | jq '.[-1]|{event_type,old_leader,new_leader,timeline}'"
+    ],
+    [
+     "out",
+     "{"
+    ],
+    [
+     "out",
+     "  \"event_type\": \"switchover\","
+    ],
+    [
+     "out",
+     "  \"old_leader\": \"node1\","
+    ],
+    [
+     "out",
+     "  \"new_leader\": \"node2\","
+    ],
+    [
+     "out",
+     "  \"timeline\": 15"
+    ],
+    [
+     "out",
+     "}"
+    ]
+   ]
+  },
+  {
+   "items": [
+    [
+     "note",
+     "# 4. Quorum replication: a commit is acknowledged only after 1 of the 2 replicas has it."
     ],
     [
      "cmd",
@@ -44,7 +160,7 @@
    "items": [
     [
      "note",
-     "# 2. Write through the proxy (6432). 15 s in, kill -9 the primary's postmaster."
+     "# 5. Write through the proxy (6432). 15 s in, kill -9 the primary's postmaster."
     ],
     [
      "cmd",
@@ -52,15 +168,15 @@
     ],
     [
      "out",
-     "t+   5s  acknowledged=  4702  errors=0"
+     "t+   5s  acknowledged=  4748  errors=0"
     ],
     [
      "out",
-     "t+  10s  acknowledged=  9437  errors=0"
+     "t+  10s  acknowledged=  9117  errors=0"
     ],
     [
      "out",
-     "t+  15s  acknowledged= 12962  errors=0"
+     "t+  15s  acknowledged= 12786  errors=0"
     ],
     [
      "note",
@@ -72,27 +188,27 @@
     ],
     [
      "out",
-     "t+  20s  acknowledged= 12962  errors=0"
+     "t+  20s  acknowledged= 12786  errors=0"
     ],
     [
      "out",
-     "t+  25s  acknowledged= 12962  errors=8"
+     "t+  25s  acknowledged= 12786  errors=8"
     ],
     [
      "out",
-     "t+  30s  acknowledged= 12962  errors=8"
+     "t+  30s  acknowledged= 17316  errors=16"
     ],
     [
      "out",
-     "t+  35s  acknowledged= 17383  errors=16"
+     "t+  35s  acknowledged= 22269  errors=16"
     ],
     [
      "out",
-     "t+  40s  acknowledged= 22668  errors=16"
+     "t+  40s  acknowledged= 26809  errors=16"
     ],
     [
      "out",
-     "done: acknowledged=22668  stored=22681  acknowledged but missing=0"
+     "done: acknowledged=26813  stored=26827  acknowledged but missing=0"
     ],
     [
      "note",
@@ -104,7 +220,7 @@
    "items": [
     [
      "note",
-     "# 3. The cluster elected a new primary on its own."
+     "# 6. The cluster elected a new primary on its own. No acknowledged write was lost."
     ],
     [
      "cmd",
@@ -124,11 +240,11 @@
     ],
     [
      "out",
-     "  \"new_leader\": \"node1\","
+     "  \"new_leader\": \"node3\","
     ],
     [
      "out",
-     "  \"timeline\": 14"
+     "  \"timeline\": 16"
     ],
     [
      "out",
@@ -140,15 +256,15 @@
     ],
     [
      "out",
-     "{\"name\":\"node2\",\"role\":\"replica\",\"upstream\":\"node1\"}"
+     "{\"name\":\"node3\",\"role\":\"primary\",\"upstream\":null}"
     ],
     [
      "out",
-     "{\"name\":\"node3\",\"role\":\"replica\",\"upstream\":\"node1\"}"
+     "{\"name\":\"node2\",\"role\":\"replica\",\"upstream\":\"node3\"}"
     ],
     [
      "out",
-     "{\"name\":\"node1\",\"role\":\"primary\",\"upstream\":null}"
+     "{\"name\":\"node1\",\"role\":\"replica\",\"upstream\":\"node3\"}"
     ]
    ]
   }

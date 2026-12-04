@@ -15,7 +15,9 @@ pg-ha is a Rust-based PostgreSQL HA solution aimed at the same job as [Patroni](
 - **Graceful shutdown** — drain (renewing the leader lock), CHECKPOINT + stop bounded by the leader lease, lock release only after PostgreSQL stopped
 
 ## Demo
-![pg-ha demo: quorum replication, writes through the proxy, kill -9 on the primary, automatic failover with no acknowledged write lost](docs/assets/demo.svg)
+![pg-ha overview: three nodes, each with PostgreSQL and one pg-ha process; clients connect to any proxy; the cluster elects a new primary when the primary stops](docs/assets/architecture.svg)
+
+![pg-ha terminal demo: cluster, read/write split, switchover, quorum replication, kill -9 on the primary, automatic failover with no acknowledged write lost](docs/assets/demo.svg)
 ## Documentation
 
 | Document | 中文 | English |

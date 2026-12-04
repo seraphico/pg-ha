@@ -1,86 +1,144 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="800" height="384" viewBox="0 0 800 384" role="img" aria-label="pg-ha demo: quorum replication, writes through the proxy, kill -9 on the primary, automatic failover with no acknowledged write lost">
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="420" viewBox="0 0 800 420" role="img" aria-label="pg-ha demo: quorum replication, writes through the proxy, kill -9 on the primary, automatic failover with no acknowledged write lost">
 <style>
 text{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,'Liberation Mono',monospace;font-size:14px;white-space:pre}.p{fill:#7ee787}.c{fill:#e6edf3}.o{fill:#adbac7}.n{fill:#768390}
-.a0{animation:a0 46.641999999999996s linear infinite;opacity:1}.a1{animation:a1 46.641999999999996s linear infinite;opacity:1}.a2{animation:a2 46.641999999999996s linear infinite;opacity:1}.a3{animation:a3 46.641999999999996s linear infinite;opacity:1}.a4{animation:a4 46.641999999999996s linear infinite;opacity:1}.a5{animation:a5 46.641999999999996s linear infinite;opacity:1}.a6{animation:a6 46.641999999999996s linear infinite;opacity:1}.a7{animation:a7 46.641999999999996s linear infinite;opacity:1}.a8{animation:a8 46.641999999999996s linear infinite;opacity:1}.a9{animation:a9 46.641999999999996s linear infinite;opacity:1}.a10{animation:a10 46.641999999999996s linear infinite;opacity:1}.a11{animation:a11 46.641999999999996s linear infinite;opacity:1}.a12{animation:a12 46.641999999999996s linear infinite;opacity:1}.a13{animation:a13 46.641999999999996s linear infinite;opacity:1}.a14{animation:a14 46.641999999999996s linear infinite;opacity:1}.a15{animation:a15 46.641999999999996s linear infinite;opacity:1}.a16{animation:a16 46.641999999999996s linear infinite;opacity:1}.a17{animation:a17 46.641999999999996s linear infinite;opacity:1}.a18{animation:a18 46.641999999999996s linear infinite;opacity:1}.a19{animation:a19 46.641999999999996s linear infinite;opacity:1}.a20{animation:a20 46.641999999999996s linear infinite;opacity:1}.a21{animation:a21 46.641999999999996s linear infinite;opacity:1}.a22{animation:a22 46.641999999999996s linear infinite;opacity:1}.a23{animation:a23 46.641999999999996s linear infinite;opacity:1}.a24{animation:a24 46.641999999999996s linear infinite;opacity:1}.a25{animation:a25 46.641999999999996s linear infinite;opacity:1}.a26{animation:a26 46.641999999999996s linear infinite;opacity:1}.a27{animation:a27 46.641999999999996s linear infinite;opacity:1}.a28{animation:a28 46.641999999999996s linear infinite;opacity:1}.a29{animation:a29 46.641999999999996s linear infinite;opacity:1}.a30{animation:a30 46.641999999999996s linear infinite;opacity:1}.a31{animation:a31 46.641999999999996s linear infinite;opacity:1}.a32{animation:a32 46.641999999999996s linear infinite;opacity:1}.a33{animation:a33 46.641999999999996s linear infinite;opacity:1}.a34{animation:a34 46.641999999999996s linear infinite;opacity:1}.a35{animation:a35 46.641999999999996s linear infinite;opacity:1}.a36{animation:a36 46.641999999999996s linear infinite;opacity:1}.a37{animation:a37 46.641999999999996s linear infinite;opacity:1}
-@keyframes a0{0%{opacity:0}1.501%{opacity:0}1.608%{opacity:1}34.458%{opacity:1}34.673%{opacity:0}100%{opacity:0}}
-@keyframes a1{0%{clip-path:inset(0 100% 0 0)}2.573%{clip-path:inset(0 100% 0 0);animation-timing-function:steps(89,end)}6.724%{clip-path:inset(0 0 0 0)}34.458%{clip-path:inset(0 0 0 0)}34.673%{clip-path:inset(0 100% 0 0)}100%{clip-path:inset(0 100% 0 0)}}
-@keyframes a2{0%{opacity:0}7.367%{opacity:0}7.474%{opacity:1}34.458%{opacity:1}34.673%{opacity:0}100%{opacity:0}}
-@keyframes a3{0%{opacity:0}8.010%{opacity:0}8.117%{opacity:1}34.458%{opacity:1}34.673%{opacity:0}100%{opacity:0}}
-@keyframes a4{0%{opacity:0}8.653%{opacity:0}8.760%{opacity:1}34.458%{opacity:1}34.673%{opacity:0}100%{opacity:0}}
-@keyframes a5{0%{clip-path:inset(0 100% 0 0)}9.725%{clip-path:inset(0 100% 0 0);animation-timing-function:steps(71,end)}13.027%{clip-path:inset(0 0 0 0)}34.458%{clip-path:inset(0 0 0 0)}34.673%{clip-path:inset(0 100% 0 0)}100%{clip-path:inset(0 100% 0 0)}}
-@keyframes a6{0%{clip-path:inset(0 100% 0 0)}13.348%{clip-path:inset(0 100% 0 0);animation-timing-function:steps(66,end)}16.414%{clip-path:inset(0 0 0 0)}34.458%{clip-path:inset(0 0 0 0)}34.673%{clip-path:inset(0 100% 0 0)}100%{clip-path:inset(0 100% 0 0)}}
-@keyframes a7{0%{clip-path:inset(0 100% 0 0)}16.736%{clip-path:inset(0 100% 0 0);animation-timing-function:steps(76,end)}20.274%{clip-path:inset(0 0 0 0)}34.458%{clip-path:inset(0 0 0 0)}34.673%{clip-path:inset(0 100% 0 0)}100%{clip-path:inset(0 100% 0 0)}}
-@keyframes a8{0%{opacity:0}20.917%{opacity:0}21.024%{opacity:1}34.458%{opacity:1}34.673%{opacity:0}100%{opacity:0}}
-@keyframes a9{0%{clip-path:inset(0 100% 0 0)}21.989%{clip-path:inset(0 100% 0 0);animation-timing-function:steps(79,end)}25.668%{clip-path:inset(0 0 0 0)}34.458%{clip-path:inset(0 0 0 0)}34.673%{clip-path:inset(0 100% 0 0)}100%{clip-path:inset(0 100% 0 0)}}
-@keyframes a10{0%{opacity:0}26.311%{opacity:0}26.418%{opacity:1}34.458%{opacity:1}34.673%{opacity:0}100%{opacity:0}}
-@keyframes a11{0%{opacity:0}36.388%{opacity:0}36.495%{opacity:1}72.090%{opacity:1}72.304%{opacity:0}100%{opacity:0}}
-@keyframes a12{0%{clip-path:inset(0 100% 0 0)}37.460%{clip-path:inset(0 100% 0 0);animation-timing-function:steps(44,end)}39.488%{clip-path:inset(0 0 0 0)}72.090%{clip-path:inset(0 0 0 0)}72.304%{clip-path:inset(0 100% 0 0)}100%{clip-path:inset(0 100% 0 0)}}
-@keyframes a13{0%{opacity:0}41.418%{opacity:0}41.525%{opacity:1}72.090%{opacity:1}72.304%{opacity:0}100%{opacity:0}}
-@keyframes a14{0%{opacity:0}43.347%{opacity:0}43.454%{opacity:1}72.090%{opacity:1}72.304%{opacity:0}100%{opacity:0}}
-@keyframes a15{0%{opacity:0}45.277%{opacity:0}45.384%{opacity:1}72.090%{opacity:1}72.304%{opacity:0}100%{opacity:0}}
-@keyframes a16{0%{opacity:0}45.920%{opacity:0}46.027%{opacity:1}72.090%{opacity:1}72.304%{opacity:0}100%{opacity:0}}
-@keyframes a17{0%{clip-path:inset(0 100% 0 0)}46.992%{clip-path:inset(0 100% 0 0);animation-timing-function:steps(74,end)}50.435%{clip-path:inset(0 0 0 0)}72.090%{clip-path:inset(0 0 0 0)}72.304%{clip-path:inset(0 100% 0 0)}100%{clip-path:inset(0 100% 0 0)}}
-@keyframes a18{0%{opacity:0}52.365%{opacity:0}52.472%{opacity:1}72.090%{opacity:1}72.304%{opacity:0}100%{opacity:0}}
-@keyframes a19{0%{opacity:0}54.294%{opacity:0}54.402%{opacity:1}72.090%{opacity:1}72.304%{opacity:0}100%{opacity:0}}
-@keyframes a20{0%{opacity:0}56.224%{opacity:0}56.331%{opacity:1}72.090%{opacity:1}72.304%{opacity:0}100%{opacity:0}}
-@keyframes a21{0%{opacity:0}58.154%{opacity:0}58.261%{opacity:1}72.090%{opacity:1}72.304%{opacity:0}100%{opacity:0}}
-@keyframes a22{0%{opacity:0}60.083%{opacity:0}60.190%{opacity:1}72.090%{opacity:1}72.304%{opacity:0}100%{opacity:0}}
-@keyframes a23{0%{opacity:0}63.299%{opacity:0}63.406%{opacity:1}72.090%{opacity:1}72.304%{opacity:0}100%{opacity:0}}
-@keyframes a24{0%{opacity:0}63.942%{opacity:0}64.050%{opacity:1}72.090%{opacity:1}72.304%{opacity:0}100%{opacity:0}}
-@keyframes a25{0%{opacity:0}74.019%{opacity:0}74.126%{opacity:1}99.571%{opacity:1}99.786%{opacity:0}100%{opacity:0}}
-@keyframes a26{0%{clip-path:inset(0 100% 0 0)}75.091%{clip-path:inset(0 100% 0 0);animation-timing-function:steps(49,end)}77.355%{clip-path:inset(0 0 0 0)}99.571%{clip-path:inset(0 0 0 0)}99.786%{clip-path:inset(0 100% 0 0)}100%{clip-path:inset(0 100% 0 0)}}
-@keyframes a27{0%{clip-path:inset(0 100% 0 0)}77.677%{clip-path:inset(0 100% 0 0);animation-timing-function:steps(59,end)}80.413%{clip-path:inset(0 0 0 0)}99.571%{clip-path:inset(0 0 0 0)}99.786%{clip-path:inset(0 100% 0 0)}100%{clip-path:inset(0 100% 0 0)}}
-@keyframes a28{0%{opacity:0}81.056%{opacity:0}81.163%{opacity:1}99.571%{opacity:1}99.786%{opacity:0}100%{opacity:0}}
-@keyframes a29{0%{opacity:0}81.699%{opacity:0}81.806%{opacity:1}99.571%{opacity:1}99.786%{opacity:0}100%{opacity:0}}
-@keyframes a30{0%{opacity:0}82.342%{opacity:0}82.449%{opacity:1}99.571%{opacity:1}99.786%{opacity:0}100%{opacity:0}}
-@keyframes a31{0%{opacity:0}82.985%{opacity:0}83.092%{opacity:1}99.571%{opacity:1}99.786%{opacity:0}100%{opacity:0}}
-@keyframes a32{0%{opacity:0}83.628%{opacity:0}83.736%{opacity:1}99.571%{opacity:1}99.786%{opacity:0}100%{opacity:0}}
-@keyframes a33{0%{opacity:0}84.272%{opacity:0}84.379%{opacity:1}99.571%{opacity:1}99.786%{opacity:0}100%{opacity:0}}
-@keyframes a34{0%{clip-path:inset(0 100% 0 0)}85.344%{clip-path:inset(0 100% 0 0);animation-timing-function:steps(89,end)}89.494%{clip-path:inset(0 0 0 0)}99.571%{clip-path:inset(0 0 0 0)}99.786%{clip-path:inset(0 100% 0 0)}100%{clip-path:inset(0 100% 0 0)}}
-@keyframes a35{0%{opacity:0}90.138%{opacity:0}90.245%{opacity:1}99.571%{opacity:1}99.786%{opacity:0}100%{opacity:0}}
-@keyframes a36{0%{opacity:0}90.781%{opacity:0}90.888%{opacity:1}99.571%{opacity:1}99.786%{opacity:0}100%{opacity:0}}
-@keyframes a37{0%{opacity:0}91.424%{opacity:0}91.531%{opacity:1}99.571%{opacity:1}99.786%{opacity:0}100%{opacity:0}}
+.a0{animation:a0 85.27s linear infinite;opacity:1}.a1{animation:a1 85.27s linear infinite;opacity:1}.a2{animation:a2 85.27s linear infinite;opacity:1}.a3{animation:a3 85.27s linear infinite;opacity:1}.a4{animation:a4 85.27s linear infinite;opacity:1}.a5{animation:a5 85.27s linear infinite;opacity:1}.a6{animation:a6 85.27s linear infinite;opacity:1}.a7{animation:a7 85.27s linear infinite;opacity:1}.a8{animation:a8 85.27s linear infinite;opacity:1}.a9{animation:a9 85.27s linear infinite;opacity:1}.a10{animation:a10 85.27s linear infinite;opacity:1}.a11{animation:a11 85.27s linear infinite;opacity:1}.a12{animation:a12 85.27s linear infinite;opacity:1}.a13{animation:a13 85.27s linear infinite;opacity:1}.a14{animation:a14 85.27s linear infinite;opacity:1}.a15{animation:a15 85.27s linear infinite;opacity:1}.a16{animation:a16 85.27s linear infinite;opacity:1}.a17{animation:a17 85.27s linear infinite;opacity:1}.a18{animation:a18 85.27s linear infinite;opacity:1}.a19{animation:a19 85.27s linear infinite;opacity:1}.a20{animation:a20 85.27s linear infinite;opacity:1}.a21{animation:a21 85.27s linear infinite;opacity:1}.a22{animation:a22 85.27s linear infinite;opacity:1}.a23{animation:a23 85.27s linear infinite;opacity:1}.a24{animation:a24 85.27s linear infinite;opacity:1}.a25{animation:a25 85.27s linear infinite;opacity:1}.a26{animation:a26 85.27s linear infinite;opacity:1}.a27{animation:a27 85.27s linear infinite;opacity:1}.a28{animation:a28 85.27s linear infinite;opacity:1}.a29{animation:a29 85.27s linear infinite;opacity:1}.a30{animation:a30 85.27s linear infinite;opacity:1}.a31{animation:a31 85.27s linear infinite;opacity:1}.a32{animation:a32 85.27s linear infinite;opacity:1}.a33{animation:a33 85.27s linear infinite;opacity:1}.a34{animation:a34 85.27s linear infinite;opacity:1}.a35{animation:a35 85.27s linear infinite;opacity:1}.a36{animation:a36 85.27s linear infinite;opacity:1}.a37{animation:a37 85.27s linear infinite;opacity:1}.a38{animation:a38 85.27s linear infinite;opacity:1}.a39{animation:a39 85.27s linear infinite;opacity:1}.a40{animation:a40 85.27s linear infinite;opacity:1}.a41{animation:a41 85.27s linear infinite;opacity:1}.a42{animation:a42 85.27s linear infinite;opacity:1}.a43{animation:a43 85.27s linear infinite;opacity:1}.a44{animation:a44 85.27s linear infinite;opacity:1}.a45{animation:a45 85.27s linear infinite;opacity:1}.a46{animation:a46 85.27s linear infinite;opacity:1}.a47{animation:a47 85.27s linear infinite;opacity:1}.a48{animation:a48 85.27s linear infinite;opacity:1}.a49{animation:a49 85.27s linear infinite;opacity:1}.a50{animation:a50 85.27s linear infinite;opacity:1}.a51{animation:a51 85.27s linear infinite;opacity:1}.a52{animation:a52 85.27s linear infinite;opacity:1}.a53{animation:a53 85.27s linear infinite;opacity:1}.a54{animation:a54 85.27s linear infinite;opacity:1}.a55{animation:a55 85.27s linear infinite;opacity:1}.a56{animation:a56 85.27s linear infinite;opacity:1}.a57{animation:a57 85.27s linear infinite;opacity:1}.a58{animation:a58 85.27s linear infinite;opacity:1}.a59{animation:a59 85.27s linear infinite;opacity:1}.a60{animation:a60 85.27s linear infinite;opacity:1}.a61{animation:a61 85.27s linear infinite;opacity:1}.a62{animation:a62 85.27s linear infinite;opacity:1}.a63{animation:a63 85.27s linear infinite;opacity:1}.a64{animation:a64 85.27s linear infinite;opacity:1}.a65{animation:a65 85.27s linear infinite;opacity:1}.a66{animation:a66 85.27s linear infinite;opacity:1}
+@keyframes a0{0%{opacity:0}0.821%{opacity:0}0.880%{opacity:1}9.190%{opacity:1}9.307%{opacity:0}100%{opacity:0}}
+@keyframes a1{0%{clip-path:inset(0 100% 0 0)}1.407%{clip-path:inset(0 100% 0 0);animation-timing-function:steps(89,end)}3.678%{clip-path:inset(0 0 0 0)}9.190%{clip-path:inset(0 0 0 0)}9.307%{clip-path:inset(0 100% 0 0)}100%{clip-path:inset(0 100% 0 0)}}
+@keyframes a2{0%{opacity:0}4.030%{opacity:0}4.088%{opacity:1}9.190%{opacity:1}9.307%{opacity:0}100%{opacity:0}}
+@keyframes a3{0%{opacity:0}4.381%{opacity:0}4.440%{opacity:1}9.190%{opacity:1}9.307%{opacity:0}100%{opacity:0}}
+@keyframes a4{0%{opacity:0}4.733%{opacity:0}4.792%{opacity:1}9.190%{opacity:1}9.307%{opacity:0}100%{opacity:0}}
+@keyframes a5{0%{opacity:0}10.245%{opacity:0}10.304%{opacity:1}33.777%{opacity:1}33.895%{opacity:0}100%{opacity:0}}
+@keyframes a6{0%{clip-path:inset(0 100% 0 0)}10.831%{clip-path:inset(0 100% 0 0);animation-timing-function:steps(25,end)}11.451%{clip-path:inset(0 0 0 0)}33.777%{clip-path:inset(0 0 0 0)}33.895%{clip-path:inset(0 100% 0 0)}100%{clip-path:inset(0 100% 0 0)}}
+@keyframes a7{0%{clip-path:inset(0 100% 0 0)}12.037%{clip-path:inset(0 100% 0 0);animation-timing-function:steps(40,end)}13.043%{clip-path:inset(0 0 0 0)}33.777%{clip-path:inset(0 0 0 0)}33.895%{clip-path:inset(0 100% 0 0)}100%{clip-path:inset(0 100% 0 0)}}
+@keyframes a8{0%{clip-path:inset(0 100% 0 0)}13.219%{clip-path:inset(0 100% 0 0);animation-timing-function:steps(57,end)}14.664%{clip-path:inset(0 0 0 0)}33.777%{clip-path:inset(0 0 0 0)}33.895%{clip-path:inset(0 100% 0 0)}100%{clip-path:inset(0 100% 0 0)}}
+@keyframes a9{0%{opacity:0}15.016%{opacity:0}15.074%{opacity:1}33.777%{opacity:1}33.895%{opacity:0}100%{opacity:0}}
+@keyframes a10{0%{clip-path:inset(0 100% 0 0)}15.602%{clip-path:inset(0 100% 0 0);animation-timing-function:steps(80,end)}17.640%{clip-path:inset(0 0 0 0)}33.777%{clip-path:inset(0 0 0 0)}33.895%{clip-path:inset(0 100% 0 0)}100%{clip-path:inset(0 100% 0 0)}}
+@keyframes a11{0%{opacity:0}17.992%{opacity:0}18.051%{opacity:1}33.777%{opacity:1}33.895%{opacity:0}100%{opacity:0}}
+@keyframes a12{0%{clip-path:inset(0 100% 0 0)}18.579%{clip-path:inset(0 100% 0 0);animation-timing-function:steps(72,end)}20.410%{clip-path:inset(0 0 0 0)}33.777%{clip-path:inset(0 0 0 0)}33.895%{clip-path:inset(0 100% 0 0)}100%{clip-path:inset(0 100% 0 0)}}
+@keyframes a13{0%{opacity:0}20.762%{opacity:0}20.821%{opacity:1}33.777%{opacity:1}33.895%{opacity:0}100%{opacity:0}}
+@keyframes a14{0%{clip-path:inset(0 100% 0 0)}21.349%{clip-path:inset(0 100% 0 0);animation-timing-function:steps(72,end)}23.180%{clip-path:inset(0 0 0 0)}33.777%{clip-path:inset(0 0 0 0)}33.895%{clip-path:inset(0 100% 0 0)}100%{clip-path:inset(0 100% 0 0)}}
+@keyframes a15{0%{opacity:0}23.532%{opacity:0}23.591%{opacity:1}33.777%{opacity:1}33.895%{opacity:0}100%{opacity:0}}
+@keyframes a16{0%{clip-path:inset(0 100% 0 0)}24.119%{clip-path:inset(0 100% 0 0);animation-timing-function:steps(64,end)}25.744%{clip-path:inset(0 0 0 0)}33.777%{clip-path:inset(0 0 0 0)}33.895%{clip-path:inset(0 100% 0 0)}100%{clip-path:inset(0 100% 0 0)}}
+@keyframes a17{0%{opacity:0}26.096%{opacity:0}26.155%{opacity:1}33.777%{opacity:1}33.895%{opacity:0}100%{opacity:0}}
+@keyframes a18{0%{clip-path:inset(0 100% 0 0)}26.682%{clip-path:inset(0 100% 0 0);animation-timing-function:steps(76,end)}28.617%{clip-path:inset(0 0 0 0)}33.777%{clip-path:inset(0 0 0 0)}33.895%{clip-path:inset(0 100% 0 0)}100%{clip-path:inset(0 100% 0 0)}}
+@keyframes a19{0%{opacity:0}28.969%{opacity:0}29.028%{opacity:1}33.777%{opacity:1}33.895%{opacity:0}100%{opacity:0}}
+@keyframes a20{0%{opacity:0}29.321%{opacity:0}29.380%{opacity:1}33.777%{opacity:1}33.895%{opacity:0}100%{opacity:0}}
+@keyframes a21{0%{opacity:0}34.833%{opacity:0}34.892%{opacity:1}48.979%{opacity:1}49.096%{opacity:0}100%{opacity:0}}
+@keyframes a22{0%{clip-path:inset(0 100% 0 0)}35.419%{clip-path:inset(0 100% 0 0);animation-timing-function:steps(71,end)}37.225%{clip-path:inset(0 0 0 0)}48.979%{clip-path:inset(0 0 0 0)}49.096%{clip-path:inset(0 100% 0 0)}100%{clip-path:inset(0 100% 0 0)}}
+@keyframes a23{0%{clip-path:inset(0 100% 0 0)}37.401%{clip-path:inset(0 100% 0 0);animation-timing-function:steps(46,end)}38.562%{clip-path:inset(0 0 0 0)}48.979%{clip-path:inset(0 0 0 0)}49.096%{clip-path:inset(0 100% 0 0)}100%{clip-path:inset(0 100% 0 0)}}
+@keyframes a24{0%{opacity:0}38.914%{opacity:0}38.973%{opacity:1}48.979%{opacity:1}49.096%{opacity:0}100%{opacity:0}}
+@keyframes a25{0%{clip-path:inset(0 100% 0 0)}39.500%{clip-path:inset(0 100% 0 0);animation-timing-function:steps(49,end)}40.739%{clip-path:inset(0 0 0 0)}48.979%{clip-path:inset(0 0 0 0)}49.096%{clip-path:inset(0 100% 0 0)}100%{clip-path:inset(0 100% 0 0)}}
+@keyframes a26{0%{clip-path:inset(0 100% 0 0)}40.915%{clip-path:inset(0 100% 0 0);animation-timing-function:steps(59,end)}42.411%{clip-path:inset(0 0 0 0)}48.979%{clip-path:inset(0 0 0 0)}49.096%{clip-path:inset(0 100% 0 0)}100%{clip-path:inset(0 100% 0 0)}}
+@keyframes a27{0%{opacity:0}42.763%{opacity:0}42.822%{opacity:1}48.979%{opacity:1}49.096%{opacity:0}100%{opacity:0}}
+@keyframes a28{0%{opacity:0}43.115%{opacity:0}43.173%{opacity:1}48.979%{opacity:1}49.096%{opacity:0}100%{opacity:0}}
+@keyframes a29{0%{opacity:0}43.467%{opacity:0}43.525%{opacity:1}48.979%{opacity:1}49.096%{opacity:0}100%{opacity:0}}
+@keyframes a30{0%{opacity:0}43.818%{opacity:0}43.877%{opacity:1}48.979%{opacity:1}49.096%{opacity:0}100%{opacity:0}}
+@keyframes a31{0%{opacity:0}44.170%{opacity:0}44.229%{opacity:1}48.979%{opacity:1}49.096%{opacity:0}100%{opacity:0}}
+@keyframes a32{0%{opacity:0}44.522%{opacity:0}44.581%{opacity:1}48.979%{opacity:1}49.096%{opacity:0}100%{opacity:0}}
+@keyframes a33{0%{opacity:0}50.034%{opacity:0}50.093%{opacity:1}64.149%{opacity:1}64.266%{opacity:0}100%{opacity:0}}
+@keyframes a34{0%{clip-path:inset(0 100% 0 0)}50.620%{clip-path:inset(0 100% 0 0);animation-timing-function:steps(71,end)}52.426%{clip-path:inset(0 0 0 0)}64.149%{clip-path:inset(0 0 0 0)}64.266%{clip-path:inset(0 100% 0 0)}100%{clip-path:inset(0 100% 0 0)}}
+@keyframes a35{0%{clip-path:inset(0 100% 0 0)}52.602%{clip-path:inset(0 100% 0 0);animation-timing-function:steps(66,end)}54.279%{clip-path:inset(0 0 0 0)}64.149%{clip-path:inset(0 0 0 0)}64.266%{clip-path:inset(0 100% 0 0)}100%{clip-path:inset(0 100% 0 0)}}
+@keyframes a36{0%{clip-path:inset(0 100% 0 0)}54.455%{clip-path:inset(0 100% 0 0);animation-timing-function:steps(76,end)}56.390%{clip-path:inset(0 0 0 0)}64.149%{clip-path:inset(0 0 0 0)}64.266%{clip-path:inset(0 100% 0 0)}100%{clip-path:inset(0 100% 0 0)}}
+@keyframes a37{0%{opacity:0}56.742%{opacity:0}56.801%{opacity:1}64.149%{opacity:1}64.266%{opacity:0}100%{opacity:0}}
+@keyframes a38{0%{clip-path:inset(0 100% 0 0)}57.328%{clip-path:inset(0 100% 0 0);animation-timing-function:steps(79,end)}59.341%{clip-path:inset(0 0 0 0)}64.149%{clip-path:inset(0 0 0 0)}64.266%{clip-path:inset(0 100% 0 0)}100%{clip-path:inset(0 100% 0 0)}}
+@keyframes a39{0%{opacity:0}59.693%{opacity:0}59.751%{opacity:1}64.149%{opacity:1}64.266%{opacity:0}100%{opacity:0}}
+@keyframes a40{0%{opacity:0}65.205%{opacity:0}65.263%{opacity:1}84.733%{opacity:1}84.850%{opacity:0}100%{opacity:0}}
+@keyframes a41{0%{clip-path:inset(0 100% 0 0)}65.791%{clip-path:inset(0 100% 0 0);animation-timing-function:steps(44,end)}66.900%{clip-path:inset(0 0 0 0)}84.733%{clip-path:inset(0 0 0 0)}84.850%{clip-path:inset(0 100% 0 0)}100%{clip-path:inset(0 100% 0 0)}}
+@keyframes a42{0%{opacity:0}67.956%{opacity:0}68.015%{opacity:1}84.733%{opacity:1}84.850%{opacity:0}100%{opacity:0}}
+@keyframes a43{0%{opacity:0}69.011%{opacity:0}69.070%{opacity:1}84.733%{opacity:1}84.850%{opacity:0}100%{opacity:0}}
+@keyframes a44{0%{opacity:0}70.067%{opacity:0}70.125%{opacity:1}84.733%{opacity:1}84.850%{opacity:0}100%{opacity:0}}
+@keyframes a45{0%{opacity:0}70.419%{opacity:0}70.477%{opacity:1}84.733%{opacity:1}84.850%{opacity:0}100%{opacity:0}}
+@keyframes a46{0%{clip-path:inset(0 100% 0 0)}71.005%{clip-path:inset(0 100% 0 0);animation-timing-function:steps(74,end)}72.888%{clip-path:inset(0 0 0 0)}84.733%{clip-path:inset(0 0 0 0)}84.850%{clip-path:inset(0 100% 0 0)}100%{clip-path:inset(0 100% 0 0)}}
+@keyframes a47{0%{opacity:0}73.944%{opacity:0}74.003%{opacity:1}84.733%{opacity:1}84.850%{opacity:0}100%{opacity:0}}
+@keyframes a48{0%{opacity:0}74.999%{opacity:0}75.058%{opacity:1}84.733%{opacity:1}84.850%{opacity:0}100%{opacity:0}}
+@keyframes a49{0%{opacity:0}76.055%{opacity:0}76.114%{opacity:1}84.733%{opacity:1}84.850%{opacity:0}100%{opacity:0}}
+@keyframes a50{0%{opacity:0}77.110%{opacity:0}77.169%{opacity:1}84.733%{opacity:1}84.850%{opacity:0}100%{opacity:0}}
+@keyframes a51{0%{opacity:0}78.166%{opacity:0}78.224%{opacity:1}84.733%{opacity:1}84.850%{opacity:0}100%{opacity:0}}
+@keyframes a52{0%{opacity:0}79.925%{opacity:0}79.984%{opacity:1}84.733%{opacity:1}84.850%{opacity:0}100%{opacity:0}}
+@keyframes a53{0%{opacity:0}80.277%{opacity:0}80.335%{opacity:1}84.733%{opacity:1}84.850%{opacity:0}100%{opacity:0}}
+@keyframes a54{0%{opacity:0}85.789%{opacity:0}85.847%{opacity:1}99.765%{opacity:1}99.883%{opacity:0}100%{opacity:0}}
+@keyframes a55{0%{clip-path:inset(0 100% 0 0)}86.375%{clip-path:inset(0 100% 0 0);animation-timing-function:steps(49,end)}87.613%{clip-path:inset(0 0 0 0)}99.765%{clip-path:inset(0 0 0 0)}99.883%{clip-path:inset(0 100% 0 0)}100%{clip-path:inset(0 100% 0 0)}}
+@keyframes a56{0%{clip-path:inset(0 100% 0 0)}87.789%{clip-path:inset(0 100% 0 0);animation-timing-function:steps(59,end)}89.286%{clip-path:inset(0 0 0 0)}99.765%{clip-path:inset(0 0 0 0)}99.883%{clip-path:inset(0 100% 0 0)}100%{clip-path:inset(0 100% 0 0)}}
+@keyframes a57{0%{opacity:0}89.638%{opacity:0}89.696%{opacity:1}99.765%{opacity:1}99.883%{opacity:0}100%{opacity:0}}
+@keyframes a58{0%{opacity:0}89.989%{opacity:0}90.048%{opacity:1}99.765%{opacity:1}99.883%{opacity:0}100%{opacity:0}}
+@keyframes a59{0%{opacity:0}90.341%{opacity:0}90.400%{opacity:1}99.765%{opacity:1}99.883%{opacity:0}100%{opacity:0}}
+@keyframes a60{0%{opacity:0}90.693%{opacity:0}90.752%{opacity:1}99.765%{opacity:1}99.883%{opacity:0}100%{opacity:0}}
+@keyframes a61{0%{opacity:0}91.045%{opacity:0}91.104%{opacity:1}99.765%{opacity:1}99.883%{opacity:0}100%{opacity:0}}
+@keyframes a62{0%{opacity:0}91.397%{opacity:0}91.455%{opacity:1}99.765%{opacity:1}99.883%{opacity:0}100%{opacity:0}}
+@keyframes a63{0%{clip-path:inset(0 100% 0 0)}91.983%{clip-path:inset(0 100% 0 0);animation-timing-function:steps(89,end)}94.254%{clip-path:inset(0 0 0 0)}99.765%{clip-path:inset(0 0 0 0)}99.883%{clip-path:inset(0 100% 0 0)}100%{clip-path:inset(0 100% 0 0)}}
+@keyframes a64{0%{opacity:0}94.605%{opacity:0}94.664%{opacity:1}99.765%{opacity:1}99.883%{opacity:0}100%{opacity:0}}
+@keyframes a65{0%{opacity:0}94.957%{opacity:0}95.016%{opacity:1}99.765%{opacity:1}99.883%{opacity:0}100%{opacity:0}}
+@keyframes a66{0%{opacity:0}95.309%{opacity:0}95.368%{opacity:1}99.765%{opacity:1}99.883%{opacity:0}100%{opacity:0}}
 </style>
-<rect width="800" height="384" rx="10" fill="#22272e"/>
+<rect width="800" height="420" rx="10" fill="#22272e"/>
 <rect width="800" height="34" rx="10" fill="#2d333b"/><rect y="24" width="800" height="10" fill="#2d333b"/>
 <circle cx="20" cy="17" r="6" fill="#ff5f56"/><circle cx="40" cy="17" r="6" fill="#ffbd2e"/><circle cx="60" cy="17" r="6" fill="#27c93f"/>
 <text x="400" y="22" text-anchor="middle" style="fill:#768390;font-size:12px">pg-ha</text>
-<text x="24" y="62" class="n a0" xml:space="preserve"># 1. A 3-node cluster, quorum replication: a commit waits for 1 of 2 replicas.</text>
+<text x="24" y="62" class="n a0" xml:space="preserve"># 1. A 3-node cluster: one primary, two replicas.</text>
 <g class="a1"><text x="24" y="83" class="p" xml:space="preserve">$ </text><text x="40.8" y="83" class="c" xml:space="preserve">curl -s -u admin:secret localhost:8008/cluster | jq -c '.members[]|{name,role,upstream}'</text></g>
-<text x="24" y="104" class="o a2" xml:space="preserve">{"name":"node3","role":"replica","upstream":"node2"}</text>
-<text x="24" y="125" class="o a3" xml:space="preserve">{"name":"node1","role":"replica","upstream":"node2"}</text>
-<text x="24" y="146" class="o a4" xml:space="preserve">{"name":"node2","role":"primary","upstream":null}</text>
-<g class="a5"><text x="24" y="167" class="p" xml:space="preserve">$ </text><text x="40.8" y="167" class="c" xml:space="preserve">curl -s -u admin:secret -X PATCH -H 'content-type: application/json' \</text></g>
-<g class="a6"><text x="24" y="188" class="p" xml:space="preserve">  </text><text x="40.8" y="188" class="c" xml:space="preserve">  -d '{"synchronous_mode":"quorum","synchronous_node_count":1}' \</text></g>
-<g class="a7"><text x="24" y="209" class="p" xml:space="preserve">  </text><text x="40.8" y="209" class="c" xml:space="preserve">  localhost:8008/config | jq -c '{synchronous_mode,synchronous_node_count}'</text></g>
-<text x="24" y="230" class="o a8" xml:space="preserve">{"synchronous_mode":"quorum","synchronous_node_count":1}</text>
-<g class="a9"><text x="24" y="251" class="p" xml:space="preserve">$ </text><text x="40.8" y="251" class="c" xml:space="preserve">docker exec pg-ha-node2 psql -U postgres -Atc "show synchronous_standby_names"</text></g>
-<text x="24" y="272" class="o a10" xml:space="preserve">ANY 1 ("node1","node3")</text>
-<text x="24" y="62" class="n a11" xml:space="preserve"># 2. Write through the proxy (6432). 15 s in, kill -9 the primary's postmaster.</text>
-<g class="a12"><text x="24" y="83" class="p" xml:space="preserve">$ </text><text x="40.8" y="83" class="c" xml:space="preserve">python3 scripts/demo-writer.py --seconds 40</text></g>
-<text x="24" y="104" class="o a13" xml:space="preserve">t+   5s  acknowledged=  4702  errors=0</text>
-<text x="24" y="125" class="o a14" xml:space="preserve">t+  10s  acknowledged=  9437  errors=0</text>
-<text x="24" y="146" class="o a15" xml:space="preserve">t+  15s  acknowledged= 12962  errors=0</text>
-<text x="24" y="167" class="n a16" xml:space="preserve"># in a second terminal:</text>
-<g class="a17"><text x="24" y="188" class="p" xml:space="preserve">$ </text><text x="40.8" y="188" class="c" xml:space="preserve">docker exec pg-ha-node2 sh -c 'kill -9 $(head -1 $PGDATA/postmaster.pid)'</text></g>
-<text x="24" y="209" class="o a18" xml:space="preserve">t+  20s  acknowledged= 12962  errors=0</text>
-<text x="24" y="230" class="o a19" xml:space="preserve">t+  25s  acknowledged= 12962  errors=8</text>
-<text x="24" y="251" class="o a20" xml:space="preserve">t+  30s  acknowledged= 12962  errors=8</text>
-<text x="24" y="272" class="o a21" xml:space="preserve">t+  35s  acknowledged= 17383  errors=16</text>
-<text x="24" y="293" class="o a22" xml:space="preserve">t+  40s  acknowledged= 22668  errors=16</text>
-<text x="24" y="314" class="o a23" xml:space="preserve">done: acknowledged=22668  stored=22681  acknowledged but missing=0</text>
-<text x="24" y="335" class="n a24" xml:space="preserve"># stored &gt; acknowledged: INSERTs that committed but whose reply was lost (16 errors).</text>
-<text x="24" y="62" class="n a25" xml:space="preserve"># 3. The cluster elected a new primary on its own.</text>
-<g class="a26"><text x="24" y="83" class="p" xml:space="preserve">$ </text><text x="40.8" y="83" class="c" xml:space="preserve">curl -s -u admin:secret localhost:8008/history \</text></g>
-<g class="a27"><text x="24" y="104" class="p" xml:space="preserve">  </text><text x="40.8" y="104" class="c" xml:space="preserve">  | jq '.[-1]|{event_type,old_leader,new_leader,timeline}'</text></g>
-<text x="24" y="125" class="o a28" xml:space="preserve">{</text>
-<text x="24" y="146" class="o a29" xml:space="preserve">  "event_type": "failover",</text>
-<text x="24" y="167" class="o a30" xml:space="preserve">  "old_leader": "node2",</text>
-<text x="24" y="188" class="o a31" xml:space="preserve">  "new_leader": "node1",</text>
-<text x="24" y="209" class="o a32" xml:space="preserve">  "timeline": 14</text>
-<text x="24" y="230" class="o a33" xml:space="preserve">}</text>
-<g class="a34"><text x="24" y="251" class="p" xml:space="preserve">$ </text><text x="40.8" y="251" class="c" xml:space="preserve">curl -s -u admin:secret localhost:8008/cluster | jq -c '.members[]|{name,role,upstream}'</text></g>
-<text x="24" y="272" class="o a35" xml:space="preserve">{"name":"node2","role":"replica","upstream":"node1"}</text>
-<text x="24" y="293" class="o a36" xml:space="preserve">{"name":"node3","role":"replica","upstream":"node1"}</text>
-<text x="24" y="314" class="o a37" xml:space="preserve">{"name":"node1","role":"primary","upstream":null}</text>
+<text x="24" y="104" class="o a2" xml:space="preserve">{"name":"node3","role":"replica","upstream":"node1"}</text>
+<text x="24" y="125" class="o a3" xml:space="preserve">{"name":"node1","role":"primary","upstream":null}</text>
+<text x="24" y="146" class="o a4" xml:space="preserve">{"name":"node2","role":"replica","upstream":"node1"}</text>
+<text x="24" y="62" class="n a5" xml:space="preserve"># 2. Port 6432 reaches the primary (read/write), 6433 the replicas (read-only).</text>
+<g class="a6"><text x="24" y="83" class="p" xml:space="preserve">$ </text><text x="40.8" y="83" class="c" xml:space="preserve">export PGPASSWORD=secret</text></g>
+<g class="a7"><text x="24" y="104" class="p" xml:space="preserve">$ </text><text x="40.8" y="104" class="c" xml:space="preserve">psql -h localhost -p 6432 -U postgres \</text></g>
+<g class="a8"><text x="24" y="125" class="p" xml:space="preserve">  </text><text x="40.8" y="125" class="c" xml:space="preserve">  -c "create table demo (id int primary key, note text)"</text></g>
+<text x="24" y="146" class="o a9" xml:space="preserve">CREATE TABLE</text>
+<g class="a10"><text x="24" y="167" class="p" xml:space="preserve">$ </text><text x="40.8" y="167" class="c" xml:space="preserve">psql -h localhost -p 6432 -U postgres -c "insert into demo values (1, 'hello')"</text></g>
+<text x="24" y="188" class="o a11" xml:space="preserve">INSERT 0 1</text>
+<g class="a12"><text x="24" y="209" class="p" xml:space="preserve">$ </text><text x="40.8" y="209" class="c" xml:space="preserve">psql -h localhost -p 6432 -U postgres -Atc "select pg_is_in_recovery()"</text></g>
+<text x="24" y="230" class="o a13" xml:space="preserve">f</text>
+<g class="a14"><text x="24" y="251" class="p" xml:space="preserve">$ </text><text x="40.8" y="251" class="c" xml:space="preserve">psql -h localhost -p 6433 -U postgres -Atc "select pg_is_in_recovery()"</text></g>
+<text x="24" y="272" class="o a15" xml:space="preserve">t</text>
+<g class="a16"><text x="24" y="293" class="p" xml:space="preserve">$ </text><text x="40.8" y="293" class="c" xml:space="preserve">psql -h localhost -p 6433 -U postgres -Atc "select * from demo"</text></g>
+<text x="24" y="314" class="o a17" xml:space="preserve">1|hello</text>
+<g class="a18"><text x="24" y="335" class="p" xml:space="preserve">$ </text><text x="40.8" y="335" class="c" xml:space="preserve">psql -h localhost -p 6433 -U postgres -c "insert into demo values (2, 'x')"</text></g>
+<text x="24" y="356" class="o a19" xml:space="preserve">ERROR:  cannot execute INSERT in a read-only transaction</text>
+<text x="24" y="377" class="n a20" xml:space="preserve"># f = primary, t = replica. A replica refuses writes.</text>
+<text x="24" y="62" class="n a21" xml:space="preserve"># 3. Planned switchover: node1 hands the primary role to node2.</text>
+<g class="a22"><text x="24" y="83" class="p" xml:space="preserve">$ </text><text x="40.8" y="83" class="c" xml:space="preserve">docker exec pg-ha-node1 pg-ha-ctl --username admin --password secret \</text></g>
+<g class="a23"><text x="24" y="104" class="p" xml:space="preserve">  </text><text x="40.8" y="104" class="c" xml:space="preserve">  switchover --leader node1 --candidate node2</text></g>
+<text x="24" y="125" class="o a24" xml:space="preserve">[202] Switchover initiated, leader lock released</text>
+<g class="a25"><text x="24" y="146" class="p" xml:space="preserve">$ </text><text x="40.8" y="146" class="c" xml:space="preserve">curl -s -u admin:secret localhost:8008/history \</text></g>
+<g class="a26"><text x="24" y="167" class="p" xml:space="preserve">  </text><text x="40.8" y="167" class="c" xml:space="preserve">  | jq '.[-1]|{event_type,old_leader,new_leader,timeline}'</text></g>
+<text x="24" y="188" class="o a27" xml:space="preserve">{</text>
+<text x="24" y="209" class="o a28" xml:space="preserve">  "event_type": "switchover",</text>
+<text x="24" y="230" class="o a29" xml:space="preserve">  "old_leader": "node1",</text>
+<text x="24" y="251" class="o a30" xml:space="preserve">  "new_leader": "node2",</text>
+<text x="24" y="272" class="o a31" xml:space="preserve">  "timeline": 15</text>
+<text x="24" y="293" class="o a32" xml:space="preserve">}</text>
+<text x="24" y="62" class="n a33" xml:space="preserve"># 4. Quorum replication: a commit is acknowledged only after 1 of the 2 replicas has it.</text>
+<g class="a34"><text x="24" y="83" class="p" xml:space="preserve">$ </text><text x="40.8" y="83" class="c" xml:space="preserve">curl -s -u admin:secret -X PATCH -H 'content-type: application/json' \</text></g>
+<g class="a35"><text x="24" y="104" class="p" xml:space="preserve">  </text><text x="40.8" y="104" class="c" xml:space="preserve">  -d '{"synchronous_mode":"quorum","synchronous_node_count":1}' \</text></g>
+<g class="a36"><text x="24" y="125" class="p" xml:space="preserve">  </text><text x="40.8" y="125" class="c" xml:space="preserve">  localhost:8008/config | jq -c '{synchronous_mode,synchronous_node_count}'</text></g>
+<text x="24" y="146" class="o a37" xml:space="preserve">{"synchronous_mode":"quorum","synchronous_node_count":1}</text>
+<g class="a38"><text x="24" y="167" class="p" xml:space="preserve">$ </text><text x="40.8" y="167" class="c" xml:space="preserve">docker exec pg-ha-node2 psql -U postgres -Atc "show synchronous_standby_names"</text></g>
+<text x="24" y="188" class="o a39" xml:space="preserve">ANY 1 ("node1","node3")</text>
+<text x="24" y="62" class="n a40" xml:space="preserve"># 5. Write through the proxy (6432). 15 s in, kill -9 the primary's postmaster.</text>
+<g class="a41"><text x="24" y="83" class="p" xml:space="preserve">$ </text><text x="40.8" y="83" class="c" xml:space="preserve">python3 scripts/demo-writer.py --seconds 40</text></g>
+<text x="24" y="104" class="o a42" xml:space="preserve">t+   5s  acknowledged=  4748  errors=0</text>
+<text x="24" y="125" class="o a43" xml:space="preserve">t+  10s  acknowledged=  9117  errors=0</text>
+<text x="24" y="146" class="o a44" xml:space="preserve">t+  15s  acknowledged= 12786  errors=0</text>
+<text x="24" y="167" class="n a45" xml:space="preserve"># in a second terminal:</text>
+<g class="a46"><text x="24" y="188" class="p" xml:space="preserve">$ </text><text x="40.8" y="188" class="c" xml:space="preserve">docker exec pg-ha-node2 sh -c 'kill -9 $(head -1 $PGDATA/postmaster.pid)'</text></g>
+<text x="24" y="209" class="o a47" xml:space="preserve">t+  20s  acknowledged= 12786  errors=0</text>
+<text x="24" y="230" class="o a48" xml:space="preserve">t+  25s  acknowledged= 12786  errors=8</text>
+<text x="24" y="251" class="o a49" xml:space="preserve">t+  30s  acknowledged= 17316  errors=16</text>
+<text x="24" y="272" class="o a50" xml:space="preserve">t+  35s  acknowledged= 22269  errors=16</text>
+<text x="24" y="293" class="o a51" xml:space="preserve">t+  40s  acknowledged= 26809  errors=16</text>
+<text x="24" y="314" class="o a52" xml:space="preserve">done: acknowledged=26813  stored=26827  acknowledged but missing=0</text>
+<text x="24" y="335" class="n a53" xml:space="preserve"># stored &gt; acknowledged: INSERTs that committed but whose reply was lost (16 errors).</text>
+<text x="24" y="62" class="n a54" xml:space="preserve"># 6. The cluster elected a new primary on its own. No acknowledged write was lost.</text>
+<g class="a55"><text x="24" y="83" class="p" xml:space="preserve">$ </text><text x="40.8" y="83" class="c" xml:space="preserve">curl -s -u admin:secret localhost:8008/history \</text></g>
+<g class="a56"><text x="24" y="104" class="p" xml:space="preserve">  </text><text x="40.8" y="104" class="c" xml:space="preserve">  | jq '.[-1]|{event_type,old_leader,new_leader,timeline}'</text></g>
+<text x="24" y="125" class="o a57" xml:space="preserve">{</text>
+<text x="24" y="146" class="o a58" xml:space="preserve">  "event_type": "failover",</text>
+<text x="24" y="167" class="o a59" xml:space="preserve">  "old_leader": "node2",</text>
+<text x="24" y="188" class="o a60" xml:space="preserve">  "new_leader": "node3",</text>
+<text x="24" y="209" class="o a61" xml:space="preserve">  "timeline": 16</text>
+<text x="24" y="230" class="o a62" xml:space="preserve">}</text>
+<g class="a63"><text x="24" y="251" class="p" xml:space="preserve">$ </text><text x="40.8" y="251" class="c" xml:space="preserve">curl -s -u admin:secret localhost:8008/cluster | jq -c '.members[]|{name,role,upstream}'</text></g>
+<text x="24" y="272" class="o a64" xml:space="preserve">{"name":"node3","role":"primary","upstream":null}</text>
+<text x="24" y="293" class="o a65" xml:space="preserve">{"name":"node2","role":"replica","upstream":"node3"}</text>
+<text x="24" y="314" class="o a66" xml:space="preserve">{"name":"node1","role":"replica","upstream":"node3"}</text>
 </svg>

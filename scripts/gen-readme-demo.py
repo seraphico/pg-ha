@@ -19,7 +19,7 @@ from xml.sax.saxutils import escape
 
 REC = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "demo-recording.json")))
 CHAR_W, LINE_H, PAD_X, TOP = 8.4, 21, 24, 62
-WIDTH, HEIGHT = 800, 384
+WIDTH, HEIGHT = 800, 420
 
 TYPE_SPEED = 0.022  # seconds per typed character
 LINE_DELAY = 0.3    # pause before an output line or note appears
