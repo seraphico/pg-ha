@@ -1310,5 +1310,4 @@ impl Ha {
 }
 
 #[cfg(test)]
-#[path = "quorum_sync_tests.rs"]
 mod tests;
