@@ -7,12 +7,11 @@
 //! - HA decision engine (the loop that manages failover/promotion)
 //! - PostgreSQL lifecycle management (start/stop/promote/rewind)
 //! - Watchdog integration
-//! - Replication slot and synchronous replication management
+//! - Synchronous replication management
 
 /// This pg-ha build's version (every node of a cluster must run the same).
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub mod bootstrap;
-pub mod callbacks;
 pub mod cascading;
 pub mod cluster;
 pub mod commands;
@@ -26,7 +25,6 @@ pub mod live_wal;
 pub mod peer_http;
 pub mod postgresql;
 pub mod quorum;
-pub mod slots;
 pub mod standby_cluster;
 pub(crate) mod standby_config;
 pub mod sync;
@@ -36,7 +34,6 @@ pub(crate) mod timeline_files;
 pub mod watchdog;
 
 pub use bootstrap::{Bootstrap, BootstrapResult};
-pub use callbacks::{CallbackEvent, CallbackExecutor, CallbacksConfig};
 pub use cascading::{CascadeManager, CascadeNode};
 pub use cluster::{
     Cluster, ClusterConfig, Failover, Leader, Member, MemberRole, MemberState, SyncKind, SyncState,
@@ -53,7 +50,6 @@ pub use ha::{ApiSnapshot, CommandSender, CycleResult, Ha, ShutdownOutcome, State
 pub use history::{History, HistoryEntry, HistoryEventType};
 pub use live_wal::{LiveWalProbe, VoteFencer};
 pub use postgresql::{PgLiveWalProbe, PgState, Postgresql, WalStatus, format_lsn, parse_lsn};
-pub use slots::SlotManager;
 pub use standby_cluster::{StandbyCluster, StandbyClusterConfig};
 pub use synchronous_mode::SynchronousMode;
 pub use watchdog::Watchdog;

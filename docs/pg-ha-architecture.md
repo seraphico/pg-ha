@@ -328,12 +328,10 @@ pg-ha (binary)
 │   ├── dynamic_config.rs  GlobalConfig + 变更检测 + patch
 │   ├── quorum.rs / quorum/  quorum 投票规则、mark gate、投票轮次
 │   ├── live_wal.rs     实时 WAL 位置探测（GET /wal、POST /vote）
-│   ├── slots.rs        复制槽管理
 │   ├── sync.rs         同步复制管理
 │   ├── cascading.rs    级联复制
 │   ├── standby_cluster.rs  备库集群
 │   ├── watchdog.rs     硬件看门狗
-│   ├── callbacks.rs    事件回调
 │   └── history.rs      集群历史
 ├── pg-ha-dcs       Raft 共识 + KV 状态机
 │   ├── raft_dcs.rs     DcsAdapter 实现

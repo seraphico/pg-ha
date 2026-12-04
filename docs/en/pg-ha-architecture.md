@@ -328,12 +328,10 @@ pg-ha (binary)
 │   ├── dynamic_config.rs  GlobalConfig + change detection + patch
 │   ├── quorum.rs / quorum/  quorum vote rule, mark gate, vote round
 │   ├── live_wal.rs     live WAL position probe (GET /wal, POST /vote)
-│   ├── slots.rs        replication slot management
 │   ├── sync.rs         synchronous replication management
 │   ├── cascading.rs    cascading replication
 │   ├── standby_cluster.rs  standby cluster
 │   ├── watchdog.rs     hardware watchdog
-│   ├── callbacks.rs    event callbacks
 │   └── history.rs      cluster history
 ├── pg-ha-dcs       Raft consensus + KV state machine
 │   ├── raft_dcs.rs     DcsAdapter implementation
