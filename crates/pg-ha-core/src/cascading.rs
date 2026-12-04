@@ -135,7 +135,7 @@ impl CascadeManager {
     /// - Members with replicatefrom tag point to that source (if healthy) or primary
     /// - Other replicas point to the primary
     pub fn build_cascade_topology(cluster: &Cluster) -> Vec<CascadeNode> {
-        let primary_name = cluster.leader.as_ref().map(|l| l.name.as_str());
+        let primary_name = cluster.leader_name();
 
         cluster
             .members

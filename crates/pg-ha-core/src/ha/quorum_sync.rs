@@ -88,7 +88,7 @@ use crate::quorum::{
     Names, QuorumState, QuorumTarget, Step, in_enabling_window, plan, plan_leaving,
     plan_without_enabling, post_promotion_state,
 };
-use crate::sync::{SyncManager, SyncMode};
+use crate::sync::SyncManager;
 use crate::sync_value::{
     ShapeKey, SyncKeyword, SyncValueShape, parse_sync_value, render_quorum_value,
 };
@@ -413,11 +413,10 @@ fn empty_target() -> QuorumTarget {
 /// The standbys the mode wants as voters. An empty target stands for "nobody"
 /// (also strict mode with fewer eligible standbys than `N`, answer 2).
 fn build_target(input: &ExecInput, snapshot: &ReplicationSnapshot, voters: &Names) -> QuorumTarget {
-    let mode = match input.mode {
-        SynchronousMode::Async => return empty_target(),
-        SynchronousMode::Sync => SyncMode::Priority,
-        SynchronousMode::Quorum => SyncMode::Quorum,
-    };
+    if input.mode == SynchronousMode::Async {
+        return empty_target();
+    }
+    let mode = input.mode.manager_mode();
     let current: Vec<String> = voters.iter().cloned().collect();
     let selection = SyncManager::new(mode, input.count, input.strict).select_sync_standbys(
         &input.members,

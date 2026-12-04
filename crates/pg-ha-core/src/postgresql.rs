@@ -467,7 +467,7 @@ pub fn parse_lsn(lsn: &str) -> Option<u64> {
     Some((half(hi)? << 32) | half(lo)?)
 }
 /// A byte offset as PostgreSQL prints an LSN ("0/8037260").
-pub(crate) fn format_lsn(lsn: u64) -> String {
+pub fn format_lsn(lsn: u64) -> String {
     format!("{:X}/{:X}", lsn >> 32, lsn & 0xFFFF_FFFF)
 }
 

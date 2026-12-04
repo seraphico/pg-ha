@@ -510,8 +510,9 @@ impl MemStore {
                         std::io::Error::new(
                             std::io::ErrorKind::InvalidData,
                             format!(
-                                "raft_log.wal belongs to node {:016x}, not {wanted:016x}",
-                                writer.identity().node_id
+                                "raft_log.wal belongs to node {}, not {}",
+                                crate::bootstrap::fmt_node_id(writer.identity().node_id),
+                                crate::bootstrap::fmt_node_id(wanted)
                             ),
                         ),
                     ));

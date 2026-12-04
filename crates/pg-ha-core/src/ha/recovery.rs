@@ -286,7 +286,7 @@ impl Ha {
         } else {
             None
         };
-        let lock_holder = self.cluster.leader.as_ref().map(|l| l.name.as_str());
+        let lock_holder = self.cluster.leader_name();
         let mut assessment = assess(&Inputs {
             lock_holder,
             sync: self.cluster.sync_state.as_ref(),

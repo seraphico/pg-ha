@@ -339,7 +339,7 @@ impl Ha {
 
         // Step 0b: only rewind from a ready lock holder. The live probe runs
         // only when the DCS view already says ready, and before any stop.
-        let lock_holder = self.cluster.leader.as_ref().map(|l| l.name.clone());
+        let lock_holder = self.cluster.leader_name().map(str::to_owned);
         let member = self.cluster.get_member(leader_name).cloned();
         let dcs_ready =
             identity::leader_ready_in_dcs(lock_holder.as_deref(), leader_name, member.as_ref());

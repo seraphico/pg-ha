@@ -66,10 +66,9 @@ impl std::fmt::Display for TimelineId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "timeline {} (begins at {:X}/{:X})",
+            "timeline {} (begins at {})",
             self.timeline,
-            self.begin >> 32,
-            self.begin & 0xFFFF_FFFF
+            crate::postgresql::format_lsn(self.begin)
         )
     }
 }
