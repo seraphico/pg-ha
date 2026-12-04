@@ -550,6 +550,8 @@ docker compose up -d
 
 entrypoint 按容器内的 `PG_MAJOR`（或 `PG_HA_BIN_DIR` / `PGDATA`）填写 `bin_dir` 和 `data_dir`。
 
+**容器里必须有 init 进程作为 PID 1。** 镜像安装了 `tini`，以 `tini -- /entrypoint.sh` 启动，entrypoint 再 `exec` 到 pg-ha，所以 `docker stop` 的信号仍然直达 pg-ha。原因：postmaster 被杀（SIGKILL、内核 OOM killer）时，它的子进程会被过继给 PID 1；PID 1 是不回收子进程的 pg-ha 时，这些子进程成为僵尸，旧 `postmaster.pid` 里的 PID 对 `kill -0` 仍然「存活」，于是 `pg_ctl start` 拒绝启动（"another server might be running"），`pg_rewind` 之前的单用户崩溃恢复报 "lock file postmaster.pid already exists"，节点停在 rewind 保持状态，直到容器重启。仓库里的 compose 文件不设 `init: true`，因为镜像已经带了 init，再加一层没有意义。自建镜像或覆盖 `entrypoint` 时，用 `--init` 运行容器（compose：`init: true`），或在 pg-ha 前放 `tini` 之类的 init。systemd 部署不受影响，因为 systemd（PID 1）会回收孤儿进程。
+
 仓库里的开发编排文件是 `docker-compose.yml`（三节点，Raft TLS、scope `test-cluster`）和 `docker-compose.5node.yml`（一主四备，容器名 `pg-ha5-*`）。两者共用宿主机端口，不能同时运行；5 节点集群用 `docker compose -f docker-compose.5node.yml up -d` 启动，需要先 `make build`。下面的生产示例不是仓库里的文件，需要另存后使用，并且应带上与开发集群相同的 TLS 变量，或改成挂载你自己的证书。
 
 ### 生产 docker-compose 示例
