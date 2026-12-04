@@ -376,7 +376,6 @@ bootstrap:
     synchronous_mode: <async|sync|quorum> # 复制模式 (默认: async)：async 异步复制 / sync 同步复制(按优先级) / quorum 法定人数同步复制；只接受这三个小写字符串，其它值（含 true/false）使启动失败；启用 quorum 要求所有节点使用相同版本的 pg-ha
     synchronous_mode_strict: <bool># 无同步备库时是否阻塞写 (默认: false)
     synchronous_node_count: <u32>  # 同步备库数量 (默认: 1)
-  post_init: [<string>]            # 初始化后执行的 SQL 脚本路径
   custom_command: <string>         # 自定义 bootstrap 命令 (替代 initdb)
   post_bootstrap_sql: [<string>]   # bootstrap 后执行的 SQL 语句
 ```
@@ -387,6 +386,7 @@ bootstrap:
 
 每个节点首次启动时随机生成一个非零的 64 位 `node_id`，写进 `raft.data_dir/raft_log.wal` 的第一条记录，之后不再改变。配置里不写 ID，也没有可以手改的 ID 文件。启动日志 `Raft node identity` 以 16 位十六进制显示 `node_id`，以及 `cluster_id`（32 位十六进制，节点还没有加入集群时是 `none`）。
 
+- **`bootstrap.post_init` 已不再支持**：这个设置从未被执行过。配置里写了它（非空），校验失败、拒绝启动（`bootstrap.post_init is not supported: ...`）。需要在首次 bootstrap 后执行 SQL 时用 `bootstrap.post_bootstrap_sql`，并从配置里删除 `post_init`。
 - **`raft.node_id` 已不再支持**：配置里写了它，校验失败、拒绝启动（`raft.node_id is no longer supported: ...`）。`raft.data_dir` 必填，`raft.self_addr` 不能出现在 `raft.partner_addrs` 里。
 - **全新集群的首次引导需要配置里的所有节点同时在线**：每个节点向其他所有节点请求只读的 `GET /raft/identify`（和 Raft RPC 同一个 mTLS 端口）。全部应答、都没有 Raft 状态之后，ID 最小的节点生成 `cluster_id`、写进自己的 `raft_log.wal` 并 fsync，再只调用一次 `initialize`。其他节点等待，从 leader 的第一个 Raft RPC 里取得 `cluster_id`，写进自己的 `raft_log.wal` 之后才处理这个 RPC。ID 最小的节点只负责引导，不一定是 leader。启动流程最多等 30 秒，超时记 ERROR `Raft cluster not ready after 30s` 并继续运行，identify 轮询在后台继续（先记一条 WARN，之后每分钟一条），直到节点有了 Raft 状态。晚到的节点启动后集群照常建成，不需要重启其他节点；被拒绝（地址列表不一致、ID 冲突等）时进程退出。
 - **地址集合不一致或 ID 重复时拒绝引导**：任意两个节点的 `self_addr` + `partner_addrs` 地址集合不同，或两个节点的 `node_id` 相同（通常是把数据目录拷到了另一台机器），进程记 ERROR `Raft first bootstrap refused: ...` 并以非零退出码退出，没有任何节点引导。

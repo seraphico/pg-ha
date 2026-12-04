@@ -447,7 +447,8 @@ pub struct BootstrapConfig {
     #[serde(default)]
     pub dcs: HashMap<String, serde_json::Value>,
 
-    /// Post-init SQL scripts to execute (legacy field, same as post_bootstrap_sql)
+    /// Removed setting, kept only so an old configuration still parses and
+    /// validation can reject it with a clear message. It was never executed.
     #[serde(default)]
     pub post_init: Vec<String>,
 
@@ -629,6 +630,14 @@ impl Config {
         }
         self.lease_timing().check()?;
         if let Some(bootstrap) = &self.bootstrap {
+            if !bootstrap.post_init.is_empty() {
+                return Err(crate::Error::Config(
+                    "bootstrap.post_init is not supported: it was never executed. Use \
+                     bootstrap.post_bootstrap_sql (SQL statements run once after the first \
+                     bootstrap) and remove post_init from the configuration"
+                        .into(),
+                ));
+            }
             // bootstrap.dcs becomes the dynamic /config, which overrides these.
             let dcs_value = |key: &str| bootstrap.dcs.get(key).and_then(|v| v.as_u64());
             let initial = LeaseTiming {
