@@ -137,7 +137,7 @@ impl Ha {
             );
         }
 
-        let leader = self.cluster.leader.as_ref().map(|l| l.name.clone());
+        let leader = self.cluster.leader_name().map(str::to_owned);
         let leader_conn_url = leader
             .as_deref()
             .and_then(|n| self.cluster.get_member(n))

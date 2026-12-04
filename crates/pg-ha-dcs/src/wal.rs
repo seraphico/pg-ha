@@ -774,8 +774,9 @@ fn apply_record(
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!(
-                            "conflicting cluster_id: {c:032x} then {:032x}",
-                            identity.cluster_id
+                            "conflicting cluster_id: {} then {}",
+                            crate::bootstrap::fmt_cluster_id(c),
+                            crate::bootstrap::fmt_cluster_id(identity.cluster_id)
                         ),
                     ));
                 }

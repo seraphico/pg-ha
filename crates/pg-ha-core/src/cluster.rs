@@ -289,6 +289,11 @@ impl HistoryEvidence {
 }
 
 impl Cluster {
+    /// Name of the current lock holder, if any.
+    pub fn leader_name(&self) -> Option<&str> {
+        self.leader.as_ref().map(|l| l.name.as_str())
+    }
+
     /// Returns true if the cluster has no leader (unlocked)
     pub fn is_unlocked(&self) -> bool {
         self.leader.is_none()

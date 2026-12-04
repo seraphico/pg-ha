@@ -1138,9 +1138,8 @@ impl Ha {
             self.start_fail_count = 0;
             let leader_name = self
                 .cluster
-                .leader
-                .as_ref()
-                .map(|l| l.name.clone())
+                .leader_name()
+                .map(str::to_owned)
                 .filter(|n| n != &self.config.name);
             if let Some(name) = leader_name {
                 warn!(

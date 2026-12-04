@@ -122,8 +122,8 @@ async fn main() -> anyhow::Result<()> {
     {
         let identity = dcs.identity();
         info!(
-            node_id = %format!("{:016x}", identity.node_id),
-            cluster_id = %identity.cluster_id.map_or_else(|| "none".to_string(), |c| format!("{c:032x}")),
+            node_id = %pg_ha_dcs::bootstrap::fmt_node_id(identity.node_id),
+            cluster_id = %identity.cluster_id.map_or_else(|| "none".to_string(), pg_ha_dcs::bootstrap::fmt_cluster_id),
             self_addr = %config.raft.self_addr,
             "Raft node identity"
         );

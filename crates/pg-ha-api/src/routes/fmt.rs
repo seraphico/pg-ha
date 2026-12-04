@@ -6,9 +6,7 @@ use serde_json::Value;
 const MAX_RFC3339_SECS: u64 = 253_402_300_799;
 
 /// An LSN as PostgreSQL prints it (`%X/%X`): upper-case hex, no padding.
-pub(crate) fn lsn_string(v: u64) -> String {
-    format!("{:X}/{:X}", v >> 32, v & 0xFFFF_FFFF)
-}
+pub(crate) use pg_ha_core::format_lsn as lsn_string;
 
 /// [`lsn_string`] as a JSON string, or null when the LSN is unknown.
 pub(crate) fn lsn_opt(v: Option<u64>) -> Value {
