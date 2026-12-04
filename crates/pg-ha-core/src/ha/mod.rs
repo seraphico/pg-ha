@@ -1445,11 +1445,6 @@ impl Ha {
         &self.postgresql
     }
 
-    /// Get mutable PostgreSQL reference
-    pub fn postgresql_mut(&mut self) -> &mut Postgresql {
-        &mut self.postgresql
-    }
-
     /// Get config reference
     pub fn config(&self) -> &Config {
         &self.config
