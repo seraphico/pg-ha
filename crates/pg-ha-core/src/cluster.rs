@@ -113,10 +113,6 @@ pub struct Recovery {
     pub expire_at_ms: Option<u64>,
 }
 impl Recovery {
-    /// Is `name` this grant's candidate?
-    pub fn names_candidate(&self, name: &str) -> bool {
-        self.candidate.eq_ignore_ascii_case(name)
-    }
     /// What the grant gives up, for logs and the history reason.
     pub fn loss_text(&self) -> String {
         let lost = self.lost.join(",");

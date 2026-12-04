@@ -482,12 +482,6 @@ impl RaftDcs {
         answers
     }
 
-    /// Check if this Raft node has been initialized (has a current leader or committed logs)
-    pub async fn is_initialized(&self) -> bool {
-        let metrics = self.raft.metrics().borrow().clone();
-        metrics.current_leader.is_some() || metrics.last_log_index.is_some()
-    }
-
     /// Check if a Raft client_write error is a ForwardToLeader redirect.
     /// This indicates the cluster has a known leader - the node is just not it.
     fn is_forward_to_leader(
@@ -576,10 +570,6 @@ impl RaftDcs {
 
     fn config_path(&self) -> String {
         format!("{}config", self.base_path)
-    }
-    #[allow(dead_code)]
-    fn status_path(&self) -> String {
-        format!("{}status", self.base_path)
     }
 
     fn sync_path(&self) -> String {

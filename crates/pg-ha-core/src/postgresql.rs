@@ -674,12 +674,6 @@ impl Postgresql {
         true
     }
 
-    /// Read the PID from postmaster.pid, if available
-    pub fn postmaster_pid(&self) -> Option<i32> {
-        let content = std::fs::read_to_string(self.postmaster_pid_path()).ok()?;
-        content.lines().next()?.trim().parse().ok()
-    }
-
     // ─────────────────────── Process management ───────────────────────
 
     /// Start PostgreSQL using pg_ctl start
@@ -1682,22 +1676,6 @@ impl Postgresql {
         Ok(parse_controldata_replay_bound(&String::from_utf8_lossy(
             &output.stdout,
         )))
-    }
-
-    /// Query current WAL position from PostgreSQL.
-    /// On primary: pg_current_wal_lsn()
-    /// On replica: pg_last_wal_replay_lsn() (or receive, whichever is higher)
-    pub async fn query_wal_position(&self) -> Result<u64> {
-        let status = self.wal_status().await?;
-        Ok(status.wal_position)
-    }
-
-    /// Query current timeline from PostgreSQL.
-    pub async fn query_timeline(&self) -> Result<u64> {
-        let status = self.wal_status().await?;
-        status
-            .timeline
-            .ok_or_else(|| Error::Postgres("Could not determine timeline".into()))
     }
 
     /// Run CHECKPOINT to flush WAL to disk (used before graceful shutdown).

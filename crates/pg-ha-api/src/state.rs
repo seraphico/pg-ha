@@ -258,20 +258,6 @@ impl NodeState {
             && !self.shutting_down
     }
 
-    /// H2: a healthy replica is running, recorded as a replica, observed in
-    /// recovery, and not waiting for a rewind check (forked history must not
-    /// be served on the RO path). A server observed out of recovery is never
-    /// served as a replica, whatever its recorded role. Nor while the
-    /// cluster is leaderless and stuck: the read-only path then has nothing
-    /// to follow and an operator has to look.
-    pub fn is_healthy_replica(&self) -> bool {
-        self.state == MemberState::Running
-            && self.role == MemberRole::Replica
-            && self.pg_in_recovery == Some(true)
-            && !self.rewind_check
-            && !self.leaderless_stuck
-    }
-
     /// True if this node is a standby leader
     pub fn is_standby_leader(&self) -> bool {
         self.role == MemberRole::StandbyLeader
