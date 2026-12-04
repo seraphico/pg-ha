@@ -71,6 +71,7 @@ while [[ $# -gt 0 ]]; do
             echo "  rejoin           Old primary rejoin tests"
             echo "  tags             Node tags: DCS publication, candidate checks, nosync"
             echo "  rewind_unclean   ahead replica killed uncleanly rejoins by itself"
+            echo "  container_init   SIGKILLed postmaster leaves no zombies; tini is PID 1 (CI_TARGET=replica|primary)"
             echo "  quorum_selfheal  quorum cluster without a leader heals itself / reports stuck (QSH_NODES=3|5)"
             echo "  quorum_recovery  pg-ha-ctl recover for lost voters (QRC_NODES=3|5; the real recovery needs 5)"
             echo "  consistency      Cross-layer consistency tests"
@@ -269,6 +270,7 @@ run_all_tests() {
         "test_rejoin.sh:Old Primary Rejoin"
         "test_tags.sh:Node Tags"
         "test_rewind_unclean.sh:Rewind After Unclean Shutdown"
+        "test_container_init.sh:Container Init (zombie reaping)"
         "test_consistency.sh:Cross-layer Consistency"
         "test_ha_full.sh:Full HA Lifecycle"
     )
@@ -316,13 +318,14 @@ run_specific_test() {
         rejoin)     file="test_rejoin.sh" ;;
         tags)       file="test_tags.sh" ;;
         rewind_unclean) file="test_rewind_unclean.sh" ;;
+        container_init) file="test_container_init.sh" ;;
         quorum_selfheal) file="test_quorum_selfheal.sh" ;;
         quorum_recovery) file="test_quorum_recovery.sh" ;;
         consistency) file="test_consistency.sh" ;;
         ha_full|full) file="test_ha_full.sh" ;;
         *)
             log_fail "Unknown test: $test_name"
-            echo "Valid tests: smoke, bootstrap, identity, failover, failover_ttl, switchover, partition, pause, config, metrics, connections, rejoin, rewind_unclean, quorum_selfheal, quorum_recovery, consistency, ha_full"
+            echo "Valid tests: smoke, bootstrap, identity, failover, failover_ttl, switchover, partition, pause, config, metrics, connections, rejoin, rewind_unclean, container_init, quorum_selfheal, quorum_recovery, consistency, ha_full"
             exit 1
             ;;
     esac
