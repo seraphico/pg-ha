@@ -6,6 +6,15 @@ use crate::Result;
 use crate::cluster::{Cluster, Leader, TimelineRecord};
 use crate::history::HistoryEntry;
 
+/// This node's identity as REST shows it: hex strings (JSON numbers lose
+/// precision above 2^53).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeIdentityInfo {
+    /// 16 lowercase hex digits.
+    pub node_id: String,
+    /// 32 lowercase hex digits; None until the node belongs to a cluster.
+    pub cluster_id: Option<String>,
+}
 /// Abstract DCS interface.
 ///
 /// All mutating methods use CAS (Compare-And-Swap) semantics internally
@@ -76,6 +85,11 @@ pub trait DcsAdapter: Send + Sync {
     /// Delete `/recovery`. Ok(false) when there was none.
     async fn delete_recovery(&self) -> Result<bool> {
         Ok(false)
+    }
+    /// This node's identity, read fresh (the cluster id can appear later).
+    /// None for adapters without node identity.
+    fn node_identity(&self) -> Option<NodeIdentityInfo> {
+        None
     }
     /// Get the configured TTL written into the leader lock
     fn ttl(&self) -> u64;

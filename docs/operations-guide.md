@@ -16,10 +16,11 @@ curl -s http://localhost:8008/cluster | jq .
 ```json
 {
   "scope": "prod-cluster",
+  "cluster_id": "0123456789abcdef00ab12cd34ef5678",
   "members": [
-    {"name": "node1", "role": "primary", "upstream": null, "replicatefrom": null},
-    {"name": "node2", "role": "replica", "upstream": "node1", "replicatefrom": null},
-    {"name": "node3", "role": "replica", "upstream": "node1", "replicatefrom": null}
+    {"name": "node1", "node_id": "00ab12cd34ef5678", "role": "primary", "upstream": null, "replicatefrom": null},
+    {"name": "node2", "node_id": "3fa91c07d2b84e65", "role": "replica", "upstream": "node1", "replicatefrom": null},
+    {"name": "node3", "node_id": null, "role": "replica", "upstream": "node1", "replicatefrom": null}
   ],
   "sync": null,
   "election": {"stalled": false, "leaderless_stuck": false, "hint": null},
@@ -47,6 +48,8 @@ curl -s http://localhost:8008/node | jq .
 {
   "name": "node1",
   "scope": "prod-cluster",
+  "node_id": "00ab12cd34ef5678",
+  "cluster_id": "0123456789abcdef00ab12cd34ef5678",
   "role": "primary",
   "state": "running",
   "timeline": 1,
@@ -116,6 +119,7 @@ Basic Auth 现在用常量时间比较用户名和密码。没有文档说明的
 
 - `/patroni` 已删除，没有别名，请求它得到 `404` 错误对象。改用 `/node`。
 - 字段改名：`/node` 的 `replication_lag` 改为 `replication_lag_bytes`；健康检查里的 `lag` 改为 `replication_lag_bytes`；`/replica?lag=N` 的上限在 `lag_limit_bytes` 里回显（原来的 `max_lag`）。
+- 节点身份（v0.2.1 新增，向后兼容：只加键）：`/node` 有 `node_id`（16 位小写十六进制）和 `cluster_id`（32 位小写十六进制，节点加入集群之前为 `null`）；`/cluster` 顶层有 `cluster_id`，每个成员有 `node_id`（成员记录里没有时为 `null`，例如旧版本节点）。id 是十六进制**字符串**，不是数字：大于 2^53 的整数在 JSON 解析器里会丢失精度。`/node` 和 `/cluster` 不要求认证，id 不是凭据。`pg-ha-ctl list` 多一列 `Node ID`。
 - LSN 是字符串，写法与 PostgreSQL 的 `pg_lsn` 一致（`%X/%X`，大写十六进制，如 `"0/3039"`），未知时为 `null`。适用于 `/node` 和健康检查的 `wal_position`，`/history` 的 `lsn`，以及 `/wal` 和 `/vote` 的 `wal_position` 与 `timeline_history[].switchpoint`。
 - **节点之间的协议（`GET /wal`、`POST /vote`）也变了**：两者的 200 响应是同一个固定形状（见下面「`GET /wal`」），`wal_position` 和 `switchpoint` 从数字变成 LSN 字符串，`/vote` 新增 `pg_ha_version` 和 `timeline_history`，`/wal` 新增 `fenced`（`false`）。读取方只接受新形状，不同时接受数字和字符串：拿到数字或不合法 LSN 的响应按坏响应处理，这一票不计（fail closed）。**所以混合版本的集群无法进行 quorum 选举**：v0.2.0 的候选节点读不懂旧版本节点的应答，旧版本候选节点也读不懂新版本的应答。所有节点必须运行相同版本，一起停、一起启动，不能滚动升级。
 - `/history` 的 `timestamp` 是 RFC 3339 UTC 字符串（如 `2026-11-26T06:20:29Z`），不再是 Unix 秒数。DCS 里存的历史记录格式不变。

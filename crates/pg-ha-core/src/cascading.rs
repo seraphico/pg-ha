@@ -21,6 +21,9 @@ pub struct CascadeNode {
     /// Member name
     pub name: String,
 
+    /// The member's node id (16 hex digits); None when its record has none
+    pub node_id: Option<String>,
+
     /// Role of this member (primary, replica, standby_leader)
     pub role: String,
 
@@ -143,6 +146,7 @@ impl CascadeManager {
                 if is_primary {
                     CascadeNode {
                         name: member.name.clone(),
+                        node_id: member.node_id.clone(),
                         role: format!("{}", member.role),
                         upstream: None,
                         replicatefrom: None,
@@ -171,6 +175,7 @@ impl CascadeManager {
 
                     CascadeNode {
                         name: member.name.clone(),
+                        node_id: member.node_id.clone(),
                         role: format!("{}", member.role),
                         upstream,
                         replicatefrom: replicatefrom_tag,
@@ -465,6 +470,7 @@ mod tests {
     fn test_cascade_node_serialization() {
         let node = CascadeNode {
             name: "node3".to_string(),
+            node_id: None,
             role: "replica".to_string(),
             upstream: Some("node2".to_string()),
             replicatefrom: Some("node2".to_string()),
@@ -481,6 +487,7 @@ mod tests {
     fn test_cascade_node_serialization_no_replicatefrom() {
         let node = CascadeNode {
             name: "node2".to_string(),
+            node_id: None,
             role: "replica".to_string(),
             upstream: Some("node1".to_string()),
             replicatefrom: None,

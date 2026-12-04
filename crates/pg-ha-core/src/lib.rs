@@ -43,7 +43,7 @@ pub use cluster::{
 };
 pub use commands::{CommandResponse, CommandStatus, ManagementCommand};
 pub use config::Config;
-pub use dcs::DcsAdapter;
+pub use dcs::{DcsAdapter, NodeIdentityInfo};
 pub use dynamic_config::{
     ConfigChanges, DynamicConfigState, GlobalConfig, PgParamClassification,
     PostgresqlDynamicConfig, classify_pg_param, detect_changes, patch_config,
