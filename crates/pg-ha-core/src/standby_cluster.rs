@@ -195,19 +195,6 @@ impl StandbyCluster {
         info!("Cascade promote completed — node is now a full primary");
         Ok(())
     }
-
-    /// Determine the clone source for a new node joining a standby cluster.
-    ///
-    /// In standby mode, the preferred clone source is:
-    /// 1. The remote primary (via standby_cluster config) for the standby leader
-    /// 2. The local standby leader for other local replicas
-    pub fn clone_source_connstr(
-        standby_config: &StandbyClusterConfig,
-        replication_user: &str,
-        replication_password: Option<&str>,
-    ) -> String {
-        standby_config.basebackup_connstr(replication_user, replication_password)
-    }
 }
 
 #[cfg(test)]
@@ -336,24 +323,6 @@ mod tests {
     fn test_is_standby_cluster_false() {
         let config = GlobalConfig::default();
         assert!(!StandbyCluster::is_standby_cluster(&config));
-    }
-
-    #[test]
-    fn test_clone_source_connstr() {
-        let standby_config = StandbyClusterConfig {
-            host: "remote-primary.dc1.com".to_string(),
-            port: 5433,
-            primary_slot_name: Some("standby_slot".to_string()),
-            restore_command: None,
-            create_replica_methods: vec!["basebackup".to_string()],
-        };
-
-        let connstr =
-            StandbyCluster::clone_source_connstr(&standby_config, "replicator", Some("replpass"));
-        assert!(connstr.contains("host=remote-primary.dc1.com"));
-        assert!(connstr.contains("port=5433"));
-        assert!(connstr.contains("user=replicator"));
-        assert!(connstr.contains("password=replpass"));
     }
 
     #[test]

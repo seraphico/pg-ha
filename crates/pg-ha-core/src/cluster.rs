@@ -309,29 +309,6 @@ impl Cluster {
         self.members.iter().find(|m| m.name == name)
     }
 
-    /// Get suitable clone sources (prefer clonefrom-tagged, then leader).
-    /// Members tagged `noclone` are never returned, like `select_clone_source`.
-    pub fn get_clone_member(&self, exclude_name: &str) -> Option<&Member> {
-        let cloneable = |m: &Member| {
-            m.name != exclude_name && m.tags.get("noclone").and_then(|v| v.as_bool()) != Some(true)
-        };
-        // Prefer members with clonefrom tag
-        let clone_source = self.members.iter().find(|m| {
-            cloneable(m) && m.tags.get("clonefrom").and_then(|v| v.as_bool()) == Some(true)
-        });
-        if clone_source.is_some() {
-            return clone_source;
-        }
-        // Fallback to leader
-        if let Some(leader) = &self.leader {
-            return self
-                .members
-                .iter()
-                .find(|m| m.name == leader.name && cloneable(m));
-        }
-        None
-    }
-
     /// Create an empty cluster state
     pub fn empty() -> Self {
         Self::default()
@@ -649,13 +626,6 @@ pub struct Failover {
     pub scheduled_at: Option<String>,
 }
 
-impl Failover {
-    /// Returns true if this is a switchover (has a leader field)
-    pub fn is_switchover(&self) -> bool {
-        self.leader.is_some()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -721,7 +691,6 @@ mod tests {
         let patroni: Failover =
             serde_json::from_str(r#"{"leader":"node1","member":"node3"}"#).unwrap();
         assert_eq!(patroni.candidate.as_deref(), Some("node3"));
-        assert!(patroni.is_switchover());
     }
 
     #[test]
@@ -832,90 +801,5 @@ mod tests {
         assert!(member.is_nofailover());
         assert_eq!(member.failover_priority(), 0);
         assert!(!member.is_noloadbalance());
-    }
-
-    #[test]
-    fn test_cluster_get_clone_member() {
-        let cluster = Cluster {
-            leader: Some(Leader {
-                name: "node1".to_string(),
-                version: 1,
-            }),
-            members: vec![
-                Member {
-                    name: "node1".to_string(),
-                    conn_url: "postgres://node1".to_string(),
-                    api_url: String::new(),
-                    state: MemberState::Running,
-                    role: MemberRole::Primary,
-                    wal_position: None,
-                    timeline: None,
-                    tags: HashMap::new(),
-                    version: None,
-                    rewind_check: false,
-                    lineage: None,
-                    watchdog_failed: false,
-                    node_id: None,
-                },
-                Member {
-                    name: "node2".to_string(),
-                    conn_url: "postgres://node2".to_string(),
-                    api_url: String::new(),
-                    state: MemberState::Running,
-                    role: MemberRole::Replica,
-                    wal_position: None,
-                    timeline: None,
-                    tags: HashMap::from([("clonefrom".to_string(), serde_json::json!(true))]),
-                    version: None,
-                    rewind_check: false,
-                    lineage: None,
-                    watchdog_failed: false,
-                    node_id: None,
-                },
-            ],
-            ..Default::default()
-        };
-
-        // Should prefer node2 (has clonefrom tag)
-        let source = cluster.get_clone_member("node3").unwrap();
-        assert_eq!(source.name, "node2");
-    }
-
-    #[test]
-    fn test_cluster_get_clone_member_skips_noclone() {
-        let member = |name: &str, tags: &[(&str, bool)]| Member {
-            name: name.to_string(),
-            conn_url: String::new(),
-            api_url: String::new(),
-            state: MemberState::Running,
-            role: MemberRole::Replica,
-            wal_position: None,
-            timeline: None,
-            tags: tags
-                .iter()
-                .map(|(k, v)| (k.to_string(), serde_json::json!(v)))
-                .collect(),
-            version: None,
-            rewind_check: false,
-            lineage: None,
-            watchdog_failed: false,
-            node_id: None,
-        };
-        let cluster = Cluster {
-            leader: Some(Leader {
-                name: "node1".to_string(),
-                version: 1,
-            }),
-            members: vec![
-                member("node1", &[("noclone", true)]),
-                member("node2", &[("clonefrom", true), ("noclone", true)]),
-                member("node3", &[("clonefrom", true)]),
-            ],
-            ..Default::default()
-        };
-        // node2 is clonefrom but noclone: node3 is chosen.
-        assert_eq!(cluster.get_clone_member("node9").unwrap().name, "node3");
-        // Only noclone members left (leader included): no source.
-        assert!(cluster.get_clone_member("node3").is_none());
     }
 }

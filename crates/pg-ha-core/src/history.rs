@@ -101,11 +101,6 @@ impl History {
         &self.entries
     }
 
-    /// Serialize to JSON string (for DCS persistence)
-    pub fn to_json(&self) -> String {
-        serde_json::to_string(&self.entries).unwrap_or_else(|_| "[]".to_string())
-    }
-
     /// Deserialize from JSON string (from DCS)
     pub fn from_json(json: &str) -> Self {
         let entries: Vec<HistoryEntry> = serde_json::from_str(json).unwrap_or_default();
@@ -166,7 +161,7 @@ mod tests {
         e.reason = "planned maintenance".into();
         let mut history = History::new();
         history.push(e);
-        let restored = History::from_json(&history.to_json());
+        let restored = History::from_json(&serde_json::to_string(history.entries()).unwrap());
         assert_eq!(restored.entries().len(), 1);
         assert_eq!(
             restored.entries()[0].event_type,
