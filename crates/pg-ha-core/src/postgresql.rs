@@ -6,26 +6,65 @@
 use crate::cluster::MemberRole;
 use crate::config::PostgresqlConfig;
 use crate::error::{Error, Result};
+use crate::standby_config::libpq_quote;
 use std::path::PathBuf;
 use std::time::Duration;
 use tokio::process::Command;
 use tracing::{debug, error, info, warn};
 
 /// Redact password from a libpq-style connection string for safe logging.
-/// Replaces `password=xxx` with `password=***`.
+/// Replaces the whole value of every `password` key (quoted or not, with
+/// spaces, quotes and backslashes inside) with `***`; everything else is kept.
+/// A value that never terminates is redacted to the end of the string.
 pub fn redact_connstr(connstr: &str) -> String {
     let mut result = String::with_capacity(connstr.len());
-    let mut remaining = connstr;
-    while let Some(pos) = remaining.find("password=") {
-        result.push_str(&remaining[..pos]);
-        result.push_str("password=***");
-        let after_key = &remaining[pos + 9..]; // skip "password="
-        // Skip the password value (until next space or end)
-        let end = after_key.find(' ').unwrap_or(after_key.len());
-        remaining = &after_key[end..];
+    let mut rest = connstr;
+    while !rest.is_empty() {
+        let trimmed = rest.trim_start();
+        result.push_str(&rest[..rest.len() - trimmed.len()]);
+        rest = trimmed;
+        let key_len = rest
+            .find(|c: char| c == '=' || c.is_whitespace())
+            .unwrap_or(rest.len());
+        let (key, after_key) = rest.split_at(key_len);
+        // Optional spaces around `=`; a keyword without `=` is kept as it is.
+        let Some(after_eq) = after_key.trim_start().strip_prefix('=') else {
+            result.push_str(key);
+            rest = after_key;
+            continue;
+        };
+        let value = after_eq.trim_start();
+        let value_len = libpq_value_len(value);
+        if key == "password" {
+            result.push_str("password=***");
+        } else {
+            let consumed = rest.len() - value.len() + value_len;
+            result.push_str(&rest[..consumed]);
+        }
+        rest = &value[value_len..];
     }
-    result.push_str(remaining);
     result
+}
+/// Byte length of the libpq value at the start of `value`: quoted up to the
+/// closing `'`, otherwise up to whitespace. A backslash escapes the next
+/// character in both forms. An unterminated quote runs to the end.
+fn libpq_value_len(value: &str) -> usize {
+    let quoted = value.starts_with('\'');
+    let mut chars = value.char_indices();
+    if quoted {
+        chars.next();
+    }
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '\\' => {
+                chars.next();
+            }
+            '\'' if quoted => return i + 1,
+            c if !quoted && c.is_whitespace() => return i,
+            _ => {}
+        }
+    }
+    value.len()
 }
 
 /// Timeout for spawned PG connection futures.
@@ -1192,17 +1231,19 @@ impl Postgresql {
     }
     // ─────────────────────── tokio-postgres queries ───────────────────────
 
-    /// Build a connection string for this PostgreSQL instance
+    /// Build a connection string for this PostgreSQL instance. Every value is
+    /// libpq-quoted, so any password (spaces, quotes, backslashes, `=`,
+    /// non-ASCII) parses back unchanged.
     pub fn connection_string(&self) -> String {
         let mut parts = format!(
             "host={} port={} dbname={} user={}",
-            self.config.listen,
+            libpq_quote(&self.config.listen),
             self.config.port,
-            self.config.superuser.dbname,
-            self.config.superuser.username,
+            libpq_quote(&self.config.superuser.dbname),
+            libpq_quote(&self.config.superuser.username),
         );
         if let Some(ref password) = self.config.superuser.password {
-            parts.push_str(&format!(" password={password}"));
+            parts.push_str(&format!(" password={}", libpq_quote(password)));
         }
         parts
     }
@@ -1910,6 +1951,106 @@ mod tests {
         assert!(connstr.contains("dbname=postgres"));
     }
 
+    /// Passwords that need libpq quoting: space, single quote, backslash, `=`,
+    /// a non-ASCII character, and a mix. Each has distinctive segments so a
+    /// leaked fragment is easy to spot.
+    const AWKWARD_PASSWORDS: [&str; 6] = [
+        "Zq7 x9Yk",
+        "Zq7'x9Yk",
+        "Zq7\\x9Yk",
+        "Zq7=x9Yk",
+        "Zq7\u{e9}\u{20ac}x9Yk",
+        "Zq7 a'b\\c=d\u{e9}x9Yk",
+    ];
+    fn config_with_passwords(superuser: &str, replication: &str) -> PostgresqlConfig {
+        let mut config = test_config();
+        config.superuser.password = Some(superuser.to_string());
+        config.replication.password = Some(replication.to_string());
+        config
+    }
+    /// The string pg-ha builds must parse back to the same password with the
+    /// parser that opens the connection.
+    #[test]
+    fn connection_strings_round_trip_awkward_passwords() {
+        for pw in AWKWARD_PASSWORDS {
+            let pg = Postgresql::new(config_with_passwords(pw, pw));
+            let parsed: tokio_postgres::Config = pg
+                .connection_string()
+                .parse()
+                .unwrap_or_else(|e| panic!("password {pw:?} does not parse: {e}"));
+            assert_eq!(
+                parsed.get_password(),
+                Some(pw.as_bytes()),
+                "password {pw:?}"
+            );
+        }
+    }
+    #[test]
+    fn redaction_hides_every_part_of_awkward_passwords() {
+        for pw in AWKWARD_PASSWORDS {
+            let pg = Postgresql::new(config_with_passwords(pw, pw));
+            let redacted = redact_connstr(&pg.connection_string());
+            assert_eq!(
+                redacted, "host=127.0.0.1 port=5432 dbname=postgres user=postgres password=***",
+                "password {pw:?}"
+            );
+            for fragment in ["Zq7", "x9Yk", "\u{e9}", "\u{20ac}"] {
+                assert!(
+                    !redacted.contains(fragment),
+                    "{fragment:?} leaked: {redacted}"
+                );
+            }
+        }
+    }
+    #[test]
+    fn redaction_keeps_other_keys_and_fails_closed() {
+        let table = [
+            (
+                "host=a password='p q' application_name=x",
+                "host=a password=*** application_name=x",
+            ),
+            ("host=a password=pq user=u", "host=a password=*** user=u"),
+            (
+                "host=a password = 'p q' user=u",
+                "host=a password=*** user=u",
+            ),
+            (
+                "host=a password='p\\' q' user=u",
+                "host=a password=*** user=u",
+            ),
+            (
+                "password='a' host=b password=c",
+                "password=*** host=b password=***",
+            ),
+            ("host=a password='unterminated q", "host=a password=***"),
+            (
+                "host=a application_name='my password=x y'",
+                "host=a application_name='my password=x y'",
+            ),
+            ("host=a user=u", "host=a user=u"),
+            ("stray password=pq", "stray password=***"),
+        ];
+        for (input, expected) in table {
+            assert_eq!(redact_connstr(input), expected, "input {input:?}");
+        }
+    }
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+        /// Any password: the string parses back to it, and the redacted form
+        /// does not depend on it at all.
+        #[test]
+        fn any_password_round_trips_and_redacts(pw in "[^\\x00]{0,24}") {
+            let pg = Postgresql::new(config_with_passwords(&pw, &pw));
+            let connstr = pg.connection_string();
+            let parsed: tokio_postgres::Config = connstr.parse().unwrap();
+            prop_assert_eq!(parsed.get_password(), Some(pw.as_bytes()));
+            let reference = Postgresql::new(config_with_passwords("x", "x"));
+            prop_assert_eq!(
+                redact_connstr(&connstr),
+                redact_connstr(&reference.connection_string())
+            );
+        }
+    }
     #[test]
     fn test_data_directory_empty_nonexistent() {
         let mut config = test_config();
