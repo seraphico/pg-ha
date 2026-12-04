@@ -8,6 +8,8 @@ PostgreSQL High Availability with built-in Raft consensus and load balancing.
 
 pg-ha is a Rust-based PostgreSQL HA solution aimed at the same job as [Patroni](https://github.com/patroni/patroni): automatic failover and synchronous replication, without etcd, ZooKeeper, Consul, or HAProxy. It does not implement every Patroni switch. Open gaps are listed in the TODO.
 
+![pg-ha overview: three nodes, each with PostgreSQL and one pg-ha process; clients connect to any proxy; the cluster elects a new primary when the primary stops](docs/assets/architecture.svg)
+
 - **No etcd/ZooKeeper/Consul** — embedded Raft consensus via [openraft](https://github.com/databendlabs/openraft)
 - **No HAProxy** — built-in TCP proxy with active health checking
 - **Single binary deployment** — one process per node, zero external services required
@@ -49,6 +51,11 @@ psql -h localhost -p 6432 -U postgres
 # Stop cluster
 make down
 ```
+
+What it does on a real 3-node dev cluster (recorded output, PostgreSQL 18):
+
+![pg-ha terminal demo: cluster, read/write split, switchover, quorum replication, kill -9 on the primary, automatic failover with no acknowledged write lost](docs/assets/demo.svg)
+
 
 ## Workspace Crates
 

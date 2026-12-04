@@ -1,0 +1,82 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="476" viewBox="0 0 800 476" role="img" aria-label="pg-ha 概览：三个节点，每个运行 PostgreSQL 和一个带 Raft、REST、TCP 代理的 pg-ha 进程。客户端连任意代理都会被路由到主库；主库停止后集群选出新的主库。">
+<style>text{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif;font-size:13px;fill:#e6edf3}.m{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}.d{fill:#9aa7b4}.s{font-size:11.5px}.t{font-size:15px;font-weight:600}@media (prefers-color-scheme:light){[fill="#22272e"]{fill:#f6f8fa!important}[stroke="#22272e"]{stroke:#f6f8fa!important}[style*="fill:#22272e"]{fill:#f6f8fa!important}[style*="stroke:#22272e"]{stroke:#f6f8fa!important}[fill="#1c2128"]{fill:#ffffff!important}[stroke="#1c2128"]{stroke:#ffffff!important}[style*="fill:#1c2128"]{fill:#ffffff!important}[style*="stroke:#1c2128"]{stroke:#ffffff!important}[fill="#2d333b"]{fill:#eaeef2!important}[stroke="#2d333b"]{stroke:#eaeef2!important}[style*="fill:#2d333b"]{fill:#eaeef2!important}[style*="stroke:#2d333b"]{stroke:#eaeef2!important}[fill="#444c56"]{fill:#d0d7de!important}[stroke="#444c56"]{stroke:#d0d7de!important}[style*="fill:#444c56"]{fill:#d0d7de!important}[style*="stroke:#444c56"]{stroke:#d0d7de!important}[fill="#539bf5"]{fill:#0969da!important}[stroke="#539bf5"]{stroke:#0969da!important}[style*="fill:#539bf5"]{fill:#0969da!important}[style*="stroke:#539bf5"]{stroke:#0969da!important}[fill="#1f3350"]{fill:#ddf4ff!important}[stroke="#1f3350"]{stroke:#ddf4ff!important}[style*="fill:#1f3350"]{fill:#ddf4ff!important}[style*="stroke:#1f3350"]{stroke:#ddf4ff!important}[fill="#e6edf3"]{fill:#1f2328!important}[stroke="#e6edf3"]{stroke:#1f2328!important}[style*="fill:#e6edf3"]{fill:#1f2328!important}[style*="stroke:#e6edf3"]{stroke:#1f2328!important}[fill="#adbac7"]{fill:#424a53!important}[stroke="#adbac7"]{stroke:#424a53!important}[style*="fill:#adbac7"]{fill:#424a53!important}[style*="stroke:#adbac7"]{stroke:#424a53!important}[fill="#9aa7b4"]{fill:#57606a!important}[stroke="#9aa7b4"]{stroke:#57606a!important}[style*="fill:#9aa7b4"]{fill:#57606a!important}[style*="stroke:#9aa7b4"]{stroke:#57606a!important}[fill="#7ee787"]{fill:#1a7f37!important}[stroke="#7ee787"]{stroke:#1a7f37!important}[style*="fill:#7ee787"]{fill:#1a7f37!important}[style*="stroke:#7ee787"]{stroke:#1a7f37!important}[fill="#ff7b72"]{fill:#cf222e!important}[stroke="#ff7b72"]{stroke:#cf222e!important}[style*="fill:#ff7b72"]{fill:#cf222e!important}[style*="stroke:#ff7b72"]{stroke:#cf222e!important}[fill="#f0883e"]{fill:#bc4c00!important}[stroke="#f0883e"]{stroke:#bc4c00!important}[style*="fill:#f0883e"]{fill:#bc4c00!important}[style*="stroke:#f0883e"]{stroke:#bc4c00!important}text{fill:#1f2328!important}.d{fill:#57606a!important}}</style>
+<rect width="800" height="476" rx="10" fill="#22272e"/>
+<text x="400" y="30" text-anchor="middle" class="t">pg-ha：单一二进制的 PostgreSQL 高可用</text>
+<text x="400" y="50" text-anchor="middle" class="d s">不需要 etcd / ZooKeeper / Consul（内置 Raft） &#183; 不需要 HAProxy（内置代理）</text>
+<rect x="320" y="66" width="160" height="34" rx="8" fill="#2d333b" stroke="#444c56"/>
+<text x="400" y="88" text-anchor="middle">你的应用</text>
+<text x="400" y="116" text-anchor="middle" class="d s m">psql -p 6432 &#8230;（任意节点）</text>
+<rect x="20" y="128" width="230" height="236" rx="10" fill="#1c2128" stroke="#444c56"/>
+<text x="34" y="150" class="t">node1</text>
+<text x="34" y="168" class="d s">一个容器 / 主机</text>
+<rect x="32" y="178" width="206" height="108" rx="8" fill="#2d333b" stroke="#539bf5" stroke-dasharray="4 3"/>
+<text x="42" y="196" class="s" style="fill:#539bf5;font-weight:600">pg-ha 进程</text>
+<rect x="42" y="204" width="92" height="28" rx="6" fill="#22272e" stroke="#444c56"/>
+<text x="88.0" y="216" text-anchor="middle" class="s">Proxy</text>
+<text x="88.0" y="228" text-anchor="middle" class="s d m">6432 / 6433</text>
+<rect x="142" y="204" width="92" height="28" rx="6" fill="#22272e" stroke="#444c56"/>
+<text x="188.0" y="222" text-anchor="middle" class="s">HA engine</text>
+<rect x="42" y="240" width="92" height="28" rx="6" fill="#22272e" stroke="#444c56"/>
+<text x="88.0" y="252" text-anchor="middle" class="s">Raft</text>
+<text x="88.0" y="264" text-anchor="middle" class="s d m">:2380</text>
+<rect x="142" y="240" width="92" height="28" rx="6" fill="#22272e" stroke="#444c56"/>
+<text x="188.0" y="252" text-anchor="middle" class="s">REST</text>
+<text x="188.0" y="264" text-anchor="middle" class="s d m">:8008</text>
+<rect x="32" y="296" width="206" height="56" rx="8" fill="#22272e" stroke="#444c56" id="pg-node1"/>
+<text x="44" y="318">PostgreSQL 18</text>
+<rect x="285" y="128" width="230" height="236" rx="10" fill="#1c2128" stroke="#444c56"/>
+<text x="299" y="150" class="t">node2</text>
+<text x="299" y="168" class="d s">一个容器 / 主机</text>
+<rect x="297" y="178" width="206" height="108" rx="8" fill="#2d333b" stroke="#539bf5" stroke-dasharray="4 3"/>
+<text x="307" y="196" class="s" style="fill:#539bf5;font-weight:600">pg-ha 进程</text>
+<rect x="307" y="204" width="92" height="28" rx="6" fill="#22272e" stroke="#444c56"/>
+<text x="353.0" y="216" text-anchor="middle" class="s">Proxy</text>
+<text x="353.0" y="228" text-anchor="middle" class="s d m">6432 / 6433</text>
+<rect x="407" y="204" width="92" height="28" rx="6" fill="#22272e" stroke="#444c56"/>
+<text x="453.0" y="222" text-anchor="middle" class="s">HA engine</text>
+<rect x="307" y="240" width="92" height="28" rx="6" fill="#22272e" stroke="#444c56"/>
+<text x="353.0" y="252" text-anchor="middle" class="s">Raft</text>
+<text x="353.0" y="264" text-anchor="middle" class="s d m">:2380</text>
+<rect x="407" y="240" width="92" height="28" rx="6" fill="#22272e" stroke="#444c56"/>
+<text x="453.0" y="252" text-anchor="middle" class="s">REST</text>
+<text x="453.0" y="264" text-anchor="middle" class="s d m">:8008</text>
+<rect x="297" y="296" width="206" height="56" rx="8" fill="#22272e" stroke="#444c56" id="pg-node2"/>
+<text x="309" y="318">PostgreSQL 18</text>
+<rect x="550" y="128" width="230" height="236" rx="10" fill="#1c2128" stroke="#444c56"/>
+<text x="564" y="150" class="t">node3</text>
+<text x="564" y="168" class="d s">一个容器 / 主机</text>
+<rect x="562" y="178" width="206" height="108" rx="8" fill="#2d333b" stroke="#539bf5" stroke-dasharray="4 3"/>
+<text x="572" y="196" class="s" style="fill:#539bf5;font-weight:600">pg-ha 进程</text>
+<rect x="572" y="204" width="92" height="28" rx="6" fill="#22272e" stroke="#444c56"/>
+<text x="618.0" y="216" text-anchor="middle" class="s">Proxy</text>
+<text x="618.0" y="228" text-anchor="middle" class="s d m">6432 / 6433</text>
+<rect x="672" y="204" width="92" height="28" rx="6" fill="#22272e" stroke="#444c56"/>
+<text x="718.0" y="222" text-anchor="middle" class="s">HA engine</text>
+<rect x="572" y="240" width="92" height="28" rx="6" fill="#22272e" stroke="#444c56"/>
+<text x="618.0" y="252" text-anchor="middle" class="s">Raft</text>
+<text x="618.0" y="264" text-anchor="middle" class="s d m">:2380</text>
+<rect x="672" y="240" width="92" height="28" rx="6" fill="#22272e" stroke="#444c56"/>
+<text x="718.0" y="252" text-anchor="middle" class="s">REST</text>
+<text x="718.0" y="264" text-anchor="middle" class="s d m">:8008</text>
+<rect x="562" y="296" width="206" height="56" rx="8" fill="#22272e" stroke="#444c56" id="pg-node3"/>
+<text x="574" y="318">PostgreSQL 18</text>
+<text x="44" y="340" class="s" style="fill:#7ee787;font-weight:600" opacity="0">主库<animate attributeName="opacity" values="0;0;1;1;0;0" keyTimes="0.0000;0.0111;0.0333;0.5000;0.5222;1.0000" dur="18.0s" repeatCount="indefinite"/></text>
+<text x="44" y="340" class="s" style="fill:#ff7b72;font-weight:600" opacity="0">已停止<animate attributeName="opacity" values="0;0;1;1;0" keyTimes="0.0000;0.5111;0.5333;0.9778;1.0000" dur="18.0s" repeatCount="indefinite"/></text>
+<text x="309" y="340" class="s" style="fill:#adbac7;font-weight:600" opacity="0">从库 &#183; 从 node1 流复制<animate attributeName="opacity" values="0;0;1;1;0;0" keyTimes="0.0000;0.0111;0.0333;0.6389;0.6611;1.0000" dur="18.0s" repeatCount="indefinite"/></text>
+<text x="309" y="340" class="s" style="fill:#7ee787;font-weight:600" opacity="0">主库 &#183; 新当选<animate attributeName="opacity" values="0;0;1;1;0" keyTimes="0.0000;0.6500;0.6722;0.9778;1.0000" dur="18.0s" repeatCount="indefinite"/></text>
+<text x="574" y="340" class="s" style="fill:#adbac7;font-weight:600" opacity="0">从库 &#183; 从 node1 流复制<animate attributeName="opacity" values="0;0;1;1;0;0" keyTimes="0.0000;0.0111;0.0333;0.6944;0.7167;1.0000" dur="18.0s" repeatCount="indefinite"/></text>
+<text x="574" y="340" class="s" style="fill:#adbac7;font-weight:600" opacity="0">从库 &#183; 从 node2 流复制<animate attributeName="opacity" values="0;0;1;1;0" keyTimes="0.0000;0.7056;0.7278;0.9778;1.0000" dur="18.0s" repeatCount="indefinite"/></text>
+<rect x="22" y="176" width="226" height="186" rx="8" fill="#22272e" opacity="0"><animate attributeName="opacity" values="0;0;1;1;0" keyTimes="0.0000;0.5000;0.5222;0.9778;1.0000" dur="18.0s" repeatCount="indefinite"/></rect>
+<text x="135.0" y="258" text-anchor="middle" style="font-size:20px;fill:#ff7b72;font-weight:700" opacity="0">主库已停止<animate attributeName="opacity" values="0;0;1;1;0" keyTimes="0.0000;0.5056;0.5278;0.9778;1.0000" dur="18.0s" repeatCount="indefinite"/></text>
+<line x1="135.0" y1="364" x2="135.0" y2="386" stroke="#539bf5" stroke-width="2"/>
+<line x1="400.0" y1="364" x2="400.0" y2="386" stroke="#539bf5" stroke-width="2"/>
+<line x1="665.0" y1="364" x2="665.0" y2="386" stroke="#539bf5" stroke-width="2"/>
+<rect x="135.0" y="386" width="530.0" height="28" rx="6" fill="#1f3350" stroke="#539bf5"/>
+<text x="400" y="404" text-anchor="middle" class="s">Raft 共识（双向 TLS）：leader 锁 &#183; 集群状态 &#183; 选举</text>
+<line x1="135.0" y1="400" x2="665.0" y2="400" stroke="#539bf5" stroke-width="0"/>
+<text x="400" y="438" text-anchor="middle" class="d s">主库持有 leader 锁 &#183; 它停止后，其余节点选出新的主库</text>
+<circle r="5" fill="#f0883e" opacity="0"><animate attributeName="opacity" values="0;0;1;1;0;0" keyTimes="0;0.1667;0.1722;0.3278;0.3333;1" dur="18.0s" repeatCount="indefinite"/><animateMotion dur="18.0s" repeatCount="indefinite" keyPoints="0;0;1;1" keyTimes="0;0.1667;0.3333;1" calcMode="linear" path="M400,100 L400,116 L609,116 L609,218 L609,116 L236,116 L236,324"/></circle>
+<circle r="5" fill="#f0883e" opacity="0"><animate attributeName="opacity" values="0;0;1;1;0;0" keyTimes="0;0.7500;0.7556;0.9111;0.9167;1" dur="18.0s" repeatCount="indefinite"/><animateMotion dur="18.0s" repeatCount="indefinite" keyPoints="0;0;1;1" keyTimes="0;0.7500;0.9167;1" calcMode="linear" path="M400,100 L400,116 L609,116 L609,218 L609,116 L501,116 L501,324"/></circle>
+<text x="400" y="464" text-anchor="middle" class="s" style="fill:#f0883e;font-weight:600" opacity="0">无论连哪个节点，写入都被路由到主库<animate attributeName="opacity" values="0;0;1;1;0;0" keyTimes="0.0000;0.1667;0.1889;0.3611;0.3833;1.0000" dur="18.0s" repeatCount="indefinite"/></text>
+<text x="400" y="464" text-anchor="middle" class="s" style="fill:#f0883e;font-weight:600" opacity="0">同一个地址，新的主库<animate attributeName="opacity" values="0;0;1;1;0;0" keyTimes="0.0000;0.7500;0.7722;0.9444;0.9667;1.0000" dur="18.0s" repeatCount="indefinite"/></text>
+</svg>

@@ -8,6 +8,8 @@
 
 pg-ha 是用 Rust 写的 PostgreSQL 高可用方案，对标 [Patroni](https://github.com/patroni/patroni) 那类能力：自动故障切换和同步复制，同时去掉 etcd、ZooKeeper、Consul 和 HAProxy。不实现 Patroni 的每一个开关。还没做的缺口列在 TODO 里。
 
+![pg-ha 概览：三个节点各跑 PostgreSQL 和一个 pg-ha 进程，客户端连任意代理，主库停止后集群自动选出新主](docs/assets/architecture.zh.svg)
+
 - **没有 etcd/ZooKeeper/Consul** — 用 [openraft](https://github.com/databendlabs/openraft) 做嵌入式 Raft
 - **没有 HAProxy** — 进程内 TCP 代理，带主动健康检查
 - **单二进制** — 每个节点一个进程，不依赖外部服务
@@ -49,6 +51,11 @@ psql -h localhost -p 6432 -U postgres
 # 停掉集群
 make down
 ```
+
+在真实的 3 节点开发集群上跑出来的效果（录制的输出，PostgreSQL 18）：
+
+![pg-ha 终端演示：集群、读写分离、switchover、quorum 同步复制、kill -9 主库、自动故障转移且已确认写入不丢](docs/assets/demo.zh.svg)
+
 
 ## Workspace
 
