@@ -12,11 +12,23 @@ timing of the animation is synthetic (waits are shortened). To refresh the
 demo, record the same commands again, update the JSON, and run:
 
     python3 scripts/gen-readme-demo.py > docs/assets/demo.svg
+    python3 scripts/gen-readme-demo.py zh > docs/assets/demo.zh.svg
+
+Commands and output are identical in both languages. Only the comment lines
+("note" items, third element) are translated.
 """
+import sys
+
 import json
 import os
 from xml.sax.saxutils import escape
 
+LANG = sys.argv[1] if len(sys.argv) > 1 else "en"
+LABEL = (
+    "pg-ha 终端演示：集群、读写分离、switchover、quorum 同步复制、kill -9 主库、自动故障转移且已确认写入不丢"
+    if LANG == "zh"
+    else "pg-ha terminal demo: cluster, read/write split, switchover, quorum replication, kill -9 on the primary, automatic failover with no acknowledged write lost"
+)
 REC = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "demo-recording.json")))
 CHAR_W, LINE_H, PAD_X, TOP = 8.4, 21, 24, 62
 WIDTH, HEIGHT = 800, 420
@@ -56,8 +68,13 @@ def duration(items):
 # comment, ["cmd", text] typed command (may span lines), ["out", text] output.
 SCENES, TOTAL, _at = [], 0.0, 0.0
 for _sc in REC["screens"]:
-    _d = duration(_sc["items"])
-    SCENES.append((_at, _at + _d, [tuple(i) for i in _sc["items"]]))
+    # A note has the English text at [1] and the Chinese text at [2].
+    _items = [
+        (i[0], i[2] if (LANG == "zh" and i[0] == "note" and len(i) > 2) else i[1])
+        for i in _sc["items"]
+    ]
+    _d = duration(_items)
+    SCENES.append((_at, _at + _d, _items))
     _at += _d
 TOTAL = _at
 
@@ -124,11 +141,11 @@ def main():
     print(
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{WIDTH}" height="{HEIGHT}" '
         f'viewBox="0 0 {WIDTH} {HEIGHT}" role="img" '
-        f'aria-label="pg-ha demo: quorum replication, writes through the proxy, kill -9 on the primary, automatic failover with no acknowledged write lost">'
+        f'aria-label="{LABEL}">'
     )
     print("<style>")
     print(
-        "text{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,'Liberation Mono',monospace;font-size:14px;white-space:pre}"
+        "text{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,'Liberation Mono','PingFang SC','Microsoft YaHei','Noto Sans CJK SC',monospace;font-size:14px;white-space:pre}"
         ".p{fill:#7ee787}.c{fill:#e6edf3}.o{fill:#adbac7}.n{fill:#768390}"
     )
     print(anim)

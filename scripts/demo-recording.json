@@ -4,7 +4,8 @@
    "items": [
     [
      "note",
-     "# 1. A 3-node cluster: one primary, two replicas."
+     "# 1. A 3-node cluster: one primary, two replicas.",
+     "# 1. 3 节点集群：一个主库，两个从库。"
     ],
     [
      "cmd",
@@ -28,7 +29,8 @@
    "items": [
     [
      "note",
-     "# 2. Port 6432 reaches the primary (read/write), 6433 the replicas (read-only)."
+     "# 2. Port 6432 reaches the primary (read/write), 6433 the replicas (read-only).",
+     "# 2. 6432 连到主库（读写），6433 连到从库（只读）。"
     ],
     [
      "cmd",
@@ -84,7 +86,8 @@
     ],
     [
      "note",
-     "# f = primary, t = replica. A replica refuses writes."
+     "# f = primary, t = replica. A replica refuses writes.",
+     "# f = 主库，t = 从库。从库拒绝写入。"
     ]
    ]
   },
@@ -92,7 +95,8 @@
    "items": [
     [
      "note",
-     "# 3. Planned switchover: node1 hands the primary role to node2."
+     "# 3. Planned switchover: node1 hands the primary role to node2.",
+     "# 3. 计划内切换：node1 把主库角色交给 node2。"
     ],
     [
      "cmd",
@@ -136,7 +140,8 @@
    "items": [
     [
      "note",
-     "# 4. Quorum replication: a commit is acknowledged only after 1 of the 2 replicas has it."
+     "# 4. Quorum replication: a commit is acknowledged only after 1 of the 2 replicas has it.",
+     "# 4. quorum 同步复制：至少 1 个从库收到后才确认提交。"
     ],
     [
      "cmd",
@@ -160,7 +165,8 @@
    "items": [
     [
      "note",
-     "# 5. Write through the proxy (6432). 15 s in, kill -9 the primary's postmaster."
+     "# 5. Write through the proxy (6432). 15 s in, kill -9 the primary's postmaster.",
+     "# 5. 经代理（6432）持续写入，第 15 秒对主库的 postmaster 执行 kill -9。"
     ],
     [
      "cmd",
@@ -180,7 +186,8 @@
     ],
     [
      "note",
-     "# in a second terminal:"
+     "# in a second terminal:",
+     "# 在另一个终端："
     ],
     [
      "cmd",
@@ -212,7 +219,8 @@
     ],
     [
      "note",
-     "# stored > acknowledged: INSERTs that committed but whose reply was lost (16 errors)."
+     "# stored > acknowledged: INSERTs that committed but whose reply was lost (16 errors).",
+     "# stored > acknowledged：提交成功但回复丢失的 INSERT（共 16 次错误）。"
     ]
    ]
   },
@@ -220,7 +228,8 @@
    "items": [
     [
      "note",
-     "# 6. The cluster elected a new primary on its own. No acknowledged write was lost."
+     "# 6. The cluster elected a new primary on its own. No acknowledged write was lost.",
+     "# 6. 集群自动选出了新的主库，没有已确认的写入丢失。"
     ],
     [
      "cmd",

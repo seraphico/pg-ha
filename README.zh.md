@@ -8,16 +8,14 @@
 
 pg-ha 是用 Rust 写的 PostgreSQL 高可用方案，对标 [Patroni](https://github.com/patroni/patroni) 那类能力：自动故障切换和同步复制，同时去掉 etcd、ZooKeeper、Consul 和 HAProxy。不实现 Patroni 的每一个开关。还没做的缺口列在 TODO 里。
 
+![pg-ha 概览：三个节点各跑 PostgreSQL 和一个 pg-ha 进程，客户端连任意代理，主库停止后集群自动选出新主](docs/assets/architecture.zh.svg)
+
 - **没有 etcd/ZooKeeper/Consul** — 用 [openraft](https://github.com/databendlabs/openraft) 做嵌入式 Raft
 - **没有 HAProxy** — 进程内 TCP 代理，带主动健康检查
 - **单二进制** — 每个节点一个进程，不依赖外部服务
 - **TLS** — Raft RPC（2380）一律是双向 TLS：必须配置 `raft.tls`（`cert` + `key` + `ca_cert`），且只接受 SAN 匹配集群成员主机的证书（明文需显式设置 `allow_insecure_raft: true`，仅限开发）。REST 可选：`restapi.tls` 的 `cert` + `key` 是 HTTPS，再加 `ca_cert` 和 `require_client_cert: true` 才要求客户端证书；省略则 REST 保持明文（默认）。REST 的 Basic Auth 只有在 REST TLS 打开后才在传输中受保护
 - **优雅关停** — 排空期间续锁，CHECKPOINT 和停库受 leader 租约限制，PostgreSQL 停掉之后才释放锁
 
-## 演示
-![pg-ha 概览：三个节点各跑 PostgreSQL 和一个 pg-ha 进程，客户端连任意代理，主库停止后集群自动选出新主](docs/assets/architecture.svg)
-
-![pg-ha 终端演示：集群、读写分离、switchover、quorum 同步复制、kill -9 主库、自动故障转移且已确认写入不丢](docs/assets/demo.svg)
 ## 文档
 
 | 文档 | 中文 | English |
@@ -53,6 +51,11 @@ psql -h localhost -p 6432 -U postgres
 # 停掉集群
 make down
 ```
+
+在真实的 3 节点开发集群上跑出来的效果（录制的输出，PostgreSQL 18）：
+
+![pg-ha 终端演示：集群、读写分离、switchover、quorum 同步复制、kill -9 主库、自动故障转移且已确认写入不丢](docs/assets/demo.zh.svg)
+
 
 ## Workspace
 
