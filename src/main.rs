@@ -130,6 +130,12 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // ─── Initialize Raft RPC server (must start BEFORE bootstrap) ───
+    // A node that already has a cluster id must list itself under its own
+    // address; refuse before serving anything otherwise.
+    if let Err(why) = dcs.check_own_address(&config.raft.self_addr).await {
+        error!("{why}");
+        anyhow::bail!("{why}");
+    }
     let raft_router =
         pg_ha_dcs::raft_router(dcs.raft().clone(), dcs.store().clone(), all_addrs.clone());
     let raft_addr: SocketAddr = match resolve_addr(&config.raft.self_addr).await {
@@ -162,7 +168,7 @@ async fn main() -> anyhow::Result<()> {
         let rustls_config = RustlsConfig::from_config(Arc::new(server_config));
         tokio::spawn(async move {
             if let Err(e) = axum_server::bind_rustls(raft_addr, rustls_config)
-                .serve(raft_router.into_make_service())
+                .serve(raft_router.into_make_service_with_connect_info::<SocketAddr>())
                 .await
             {
                 error!("Raft RPC TLS server fatal error: {e}");
@@ -177,11 +183,23 @@ async fn main() -> anyhow::Result<()> {
         let raft_listener = tokio::net::TcpListener::bind(raft_addr).await?;
         info!(%raft_addr, "Raft RPC listening (plaintext, insecure)");
         tokio::spawn(async move {
-            if let Err(e) = axum::serve(raft_listener, raft_router).await {
+            if let Err(e) = axum::serve(
+                raft_listener,
+                raft_router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            {
                 error!("Raft RPC server fatal error: {e}");
                 std::process::exit(1);
             }
         });
+    }
+
+    // A node that already has a cluster id compares it with the partners that
+    // answer; partners that are down do not block the start.
+    if let Err(why) = dcs.check_peer_cluster_ids(&config.raft.partner_addrs).await {
+        error!("{why}");
+        anyhow::bail!("{why}");
     }
 
     // ─── Bootstrap Raft cluster ───
@@ -1075,8 +1093,8 @@ mod tests {
         );
 
         // Verify the safe error handling pattern exists for raft_listener/raft_router serve
-        let has_safe_serve_pattern =
-            prod_code.contains("if let Err(e) = axum::serve(raft_listener, raft_router)");
+        let has_safe_serve_pattern = prod_code.contains("if let Err(e) = axum::serve(")
+            && prod_code.contains("raft_router.into_make_service_with_connect_info");
 
         assert!(
             has_safe_serve_pattern,

@@ -393,6 +393,8 @@ bootstrap:
 - **之后的重启不需要全部节点在线**：已有 Raft 状态的节点直接从本地恢复，多数派起来即可选出 leader。
 - **身份与 Raft 状态不一致时拒绝启动**：有 Raft 状态但 `raft_log.wal` 里没有有效身份（文件被删或 `Header` 损坏），或有 Raft 状态却没有 `cluster_id`（`... has Raft state but raft_log.wal records no cluster_id; refusing to start`）。不会生成新的 `node_id`。
 - **不要拷贝数据目录**。v0.2.0 及更早版本的数据目录不能给本版本用：旧格式的 `raft_log.wal` 被拒绝，不做迁移，需要重建集群（运维指南场景 5）。
+- **每个 Raft RPC 都校验身份**：RPC 带 `x-pg-ha-cluster-id` 和 `x-pg-ha-target-id`（`/raft/identify` 除外），缺头、目标 ID 不是接收方、`cluster_id` 不同一律返回 409，接收方每个对端每 30 秒最多记一条 ERROR。拿着别的集群的数据目录、地址被别的节点占用、拷贝的数据目录，都会被挡住。
+- **启动时的检查**：已有 `cluster_id` 的节点与可达的对端比对，`cluster_id` 不同则退出（`this data directory belongs to cluster <local> but <peer> reports cluster <remote>; refusing to start. Point raft.data_dir at the right directory or rebuild this node`），对端不可达不阻止重启；成员表里本节点 ID 对应的地址不是 `raft.self_addr` 时退出（`membership lists node <id> at <addr> but raft.self_addr is <addr2>; changing a node's address is not supported yet`）。
 - 数据目录丢失的节点不能直接加回集群，见运维指南场景 5a。
 
 ### 环境变量

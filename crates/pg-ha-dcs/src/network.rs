@@ -2,6 +2,9 @@
 //!
 //! Uses HTTP/JSON via reqwest (client) and axum (server) for inter-node Raft RPCs.
 //! Endpoints: POST /raft/vote, POST /raft/append, POST /raft/snapshot
+//!
+//! Every RPC carries two identity headers, checked by the receiver (see
+//! `raft_server`): [`CLUSTER_ID_HEADER`] and [`TARGET_ID_HEADER`].
 
 use std::future::Future;
 use std::sync::Arc;
@@ -15,12 +18,31 @@ use openraft::raft::{
 };
 use openraft::storage::Snapshot;
 use openraft::{BasicNode, RaftNetwork, RaftNetworkFactory};
+use tracing::warn;
 
 use crate::store::{MemStore, NodeId, TypeConfig};
 
 /// Request header carrying the sender's cluster id (32 lowercase hex digits).
 /// A node without a cluster id sends none.
 pub const CLUSTER_ID_HEADER: &str = "x-pg-ha-cluster-id";
+
+/// Request header carrying the node id (16 lowercase hex digits) the sender
+/// expects to reach. The receiver answers 409 when it is not that node.
+pub const TARGET_ID_HEADER: &str = "x-pg-ha-target-id";
+
+/// Add the identity headers of an outbound Raft RPC: the id of the node the
+/// request is meant for, and the sender's cluster id when it has one.
+pub(crate) fn with_identity_headers(
+    req: reqwest::RequestBuilder,
+    store: Option<&MemStore>,
+    target: NodeId,
+) -> reqwest::RequestBuilder {
+    let req = req.header(TARGET_ID_HEADER, crate::bootstrap::fmt_node_id(target));
+    match store.and_then(|s| s.identity().cluster_id) {
+        Some(id) => req.header(CLUSTER_ID_HEADER, crate::bootstrap::fmt_cluster_id(id)),
+        None => req,
+    }
+}
 
 // ─────────────────── Network Factory ───────────────────
 
@@ -77,7 +99,7 @@ impl Default for NetworkFactory {
 impl RaftNetworkFactory<TypeConfig> for NetworkFactory {
     type Network = NetworkConnection;
 
-    async fn new_client(&mut self, _target: NodeId, node: &BasicNode) -> Self::Network {
+    async fn new_client(&mut self, target: NodeId, node: &BasicNode) -> Self::Network {
         let addr = if node.addr.starts_with("http") {
             node.addr.clone()
         } else if self.tls_enabled {
@@ -85,8 +107,10 @@ impl RaftNetworkFactory<TypeConfig> for NetworkFactory {
         } else {
             format!("http://{}", node.addr)
         };
+
         NetworkConnection {
             target_addr: addr,
+            target_id: target,
             client: self.client.clone(),
             identity: self.identity.clone(),
         }
@@ -99,18 +123,47 @@ impl RaftNetworkFactory<TypeConfig> for NetworkFactory {
 #[derive(Debug, Clone)]
 pub struct NetworkConnection {
     target_addr: String,
+    /// Node id the receiver at `target_addr` must have.
+    target_id: NodeId,
     client: reqwest::Client,
     identity: Option<Arc<MemStore>>,
 }
 
 impl NetworkConnection {
-    /// A POST request carrying the cluster id header when this node has one.
-    fn post(&self, url: &str) -> reqwest::RequestBuilder {
-        let req = self.client.post(url);
-        match self.identity.as_ref().and_then(|s| s.identity().cluster_id) {
-            Some(id) => req.header(CLUSTER_ID_HEADER, format!("{id:032x}")),
-            None => req,
+    /// POST `body` to `path` on the target with the identity headers and read
+    /// the answer. The HTTP status comes first: a 409 is the peer refusing
+    /// this node's identity and is logged with the peer's reason; any other
+    /// failure status counts as an unreachable peer, as before.
+    async fn rpc<B, T>(&self, path: &str, body: &B) -> Result<T, Unreachable>
+    where
+        B: serde::Serialize,
+        T: serde::de::DeserializeOwned,
+    {
+        let url = format!("{}{path}", self.target_addr);
+        let req = with_identity_headers(
+            self.client.post(&url),
+            self.identity.as_deref(),
+            self.target_id,
+        );
+        let resp = req
+            .json(body)
+            .send()
+            .await
+            .map_err(|e| Unreachable::new(&e))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            if status == reqwest::StatusCode::CONFLICT {
+                warn!(
+                    peer = %self.target_addr,
+                    "Raft RPC {path} rejected by the peer (409): {text}"
+                );
+            }
+            return Err(Unreachable::new(&std::io::Error::other(format!(
+                "{url} answered {status}: {text}"
+            ))));
         }
+        resp.json().await.map_err(|e| Unreachable::new(&e))
     }
 }
 
@@ -120,19 +173,9 @@ impl RaftNetwork<TypeConfig> for NetworkConnection {
         rpc: AppendEntriesRequest<TypeConfig>,
         _option: RPCOption,
     ) -> Result<AppendEntriesResponse<NodeId>, RPCError<NodeId, BasicNode, RaftError<NodeId>>> {
-        let url = format!("{}/raft/append", self.target_addr);
-        let resp = self
-            .post(&url)
-            .json(&rpc)
-            .send()
+        self.rpc("/raft/append", &rpc)
             .await
-            .map_err(|e| RPCError::Unreachable(Unreachable::new(&e)))?;
-
-        let result: AppendEntriesResponse<NodeId> = resp
-            .json()
-            .await
-            .map_err(|e| RPCError::Unreachable(Unreachable::new(&e)))?;
-        Ok(result)
+            .map_err(RPCError::Unreachable)
     }
 
     async fn vote(
@@ -140,19 +183,9 @@ impl RaftNetwork<TypeConfig> for NetworkConnection {
         rpc: VoteRequest<NodeId>,
         _option: RPCOption,
     ) -> Result<VoteResponse<NodeId>, RPCError<NodeId, BasicNode, RaftError<NodeId>>> {
-        let url = format!("{}/raft/vote", self.target_addr);
-        let resp = self
-            .post(&url)
-            .json(&rpc)
-            .send()
+        self.rpc("/raft/vote", &rpc)
             .await
-            .map_err(|e| RPCError::Unreachable(Unreachable::new(&e)))?;
-
-        let result: VoteResponse<NodeId> = resp
-            .json()
-            .await
-            .map_err(|e| RPCError::Unreachable(Unreachable::new(&e)))?;
-        Ok(result)
+            .map_err(RPCError::Unreachable)
     }
 
     async fn install_snapshot(
@@ -163,19 +196,9 @@ impl RaftNetwork<TypeConfig> for NetworkConnection {
         InstallSnapshotResponse<NodeId>,
         RPCError<NodeId, BasicNode, RaftError<NodeId, openraft::error::InstallSnapshotError>>,
     > {
-        let url = format!("{}/raft/install-snapshot", self.target_addr);
-        let resp = self
-            .post(&url)
-            .json(&rpc)
-            .send()
+        self.rpc("/raft/install-snapshot", &rpc)
             .await
-            .map_err(|e| RPCError::Unreachable(Unreachable::new(&e)))?;
-
-        let result: InstallSnapshotResponse<NodeId> = resp
-            .json()
-            .await
-            .map_err(|e| RPCError::Unreachable(Unreachable::new(&e)))?;
-        Ok(result)
+            .map_err(RPCError::Unreachable)
     }
 
     async fn full_snapshot(
@@ -194,8 +217,6 @@ impl RaftNetwork<TypeConfig> for NetworkConnection {
             buf
         };
 
-        let url = format!("{}/raft/snapshot", self.target_addr);
-
         #[derive(serde::Serialize)]
         struct SnapshotRequest {
             vote: openraft::Vote<NodeId>,
@@ -209,18 +230,9 @@ impl RaftNetwork<TypeConfig> for NetworkConnection {
             data,
         };
 
-        let resp = self
-            .post(&url)
-            .json(&req)
-            .send()
+        self.rpc("/raft/snapshot", &req)
             .await
-            .map_err(|e| StreamingError::Unreachable(Unreachable::new(&e)))?;
-
-        let result: SnapshotResponse<NodeId> = resp
-            .json()
-            .await
-            .map_err(|e| StreamingError::Unreachable(Unreachable::new(&e)))?;
-        Ok(result)
+            .map_err(StreamingError::Unreachable)
     }
 }
 

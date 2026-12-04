@@ -243,6 +243,55 @@ pub fn decide(local: &LocalView, answers: &[(String, Option<IdentifyResponse>)])
     Decision::Initialize(members)
 }
 
+/// Startup check of a node that has a cluster id: its own entry in the local
+/// membership must carry the configured `self_addr`. A node whose address
+/// changed, or whose data directory was copied to another machine, would
+/// otherwise run under an address that the other members do not use for it.
+/// A membership that does not list the node (none stored yet) passes.
+pub fn check_own_address(
+    node_id: NodeId,
+    self_addr: &str,
+    membership: &[(NodeId, String)],
+) -> Result<(), String> {
+    match membership.iter().find(|(id, _)| *id == node_id) {
+        Some((_, addr)) if addr != self_addr => Err(format!(
+            "membership lists node {} at {addr} but raft.self_addr is {self_addr}; \
+             changing a node's address is not supported yet",
+            fmt_node_id(node_id)
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Startup check of a node that has a cluster id against the identify
+/// answers of its partners: a partner in another cluster means this data
+/// directory belongs elsewhere. Partners that did not answer, or answered
+/// with a format this build does not know, are skipped: a restart must not
+/// depend on the others being up.
+pub fn check_cluster_id(
+    local: u128,
+    answers: &[(String, Option<IdentifyResponse>)],
+) -> Result<(), String> {
+    for (addr, answer) in answers {
+        let Some(a) = answer else { continue };
+        if a.format_version != IDENTIFY_FORMAT_VERSION {
+            continue;
+        }
+        let peer = a.parse(addr)?;
+        if let Some(remote) = peer.cluster_id
+            && remote != local
+        {
+            return Err(format!(
+                "this data directory belongs to cluster {} but {addr} reports cluster {}; \
+                 refusing to start. Point raft.data_dir at the right directory or rebuild this node",
+                fmt_cluster_id(local),
+                fmt_cluster_id(remote)
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -406,6 +455,34 @@ mod tests {
             decide(&l, &round([10, 11])),
             Decision::Initialize(_)
         ));
+    }
+
+    #[test]
+    fn own_address_must_match_the_membership() {
+        let m = vec![(1, "a:1".to_string()), (2, "b:1".to_string())];
+        assert!(check_own_address(1, "a:1", &m).is_ok());
+        let e = check_own_address(1, "z:9", &m).unwrap_err();
+        assert!(e.contains("lists node 0000000000000001 at a:1 but raft.self_addr is z:9"));
+        // Nothing stored, or the node is not listed: nothing to compare.
+        assert!(check_own_address(1, "z:9", &[]).is_ok());
+        assert!(check_own_address(3, "z:9", &m).is_ok());
+    }
+
+    #[test]
+    fn startup_cluster_id_check_skips_silent_peers_and_refuses_a_foreign_one() {
+        let mut r = round([10, 11]);
+        r[0].1.as_mut().unwrap().cluster_id = Some(fmt_cluster_id(7));
+        r[1].1 = None;
+        assert!(check_cluster_id(7, &r).is_ok());
+        let e = check_cluster_id(8, &r).unwrap_err();
+        assert!(
+            e.contains("belongs to cluster") && e.contains("refusing to start"),
+            "{e}"
+        );
+        // No peer answered: starts.
+        assert!(check_cluster_id(8, &[("b:1".into(), None)]).is_ok());
+        // A peer without a cluster id says nothing.
+        assert!(check_cluster_id(8, &round([10, 11])).is_ok());
     }
 
     #[test]

@@ -327,6 +327,19 @@ impl MemStore {
         self.inner.read().await.is_pristine()
     }
 
+    /// The `(node id, address)` pairs of the last stored Raft membership;
+    /// empty while the node has none.
+    pub async fn stored_membership(&self) -> Vec<(NodeId, String)> {
+        self.inner
+            .read()
+            .await
+            .last_membership
+            .membership()
+            .nodes()
+            .map(|(id, n)| (*id, n.addr.clone()))
+            .collect()
+    }
+
     /// Set the cluster id by writing `cluster_id` through the WAL (fsynced)
     /// and then updating the in-memory identity. Nothing may depend on the id
     /// before this returns `Ok`.

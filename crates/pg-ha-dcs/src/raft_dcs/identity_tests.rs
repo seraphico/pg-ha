@@ -134,7 +134,11 @@ impl TestNode {
         let router =
             crate::raft_router(dcs.raft().clone(), dcs.store().clone(), configured.clone());
         let server = tokio::spawn(async move {
-            let _ = axum::serve(listener, router).await;
+            let _ = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await;
         });
         TestNode {
             dcs: Arc::new(dcs),
@@ -157,6 +161,14 @@ impl TestNode {
         self.dcs
             .first_bootstrap_step(&self.addr, &self.partners())
             .await
+    }
+
+    /// Stop the node but keep the handle (its data stays where it is).
+    async fn stop_ref(&mut self) -> (PathBuf, String, Vec<String>) {
+        self.server.abort();
+        let _ = (&mut self.server).await;
+        let _ = self.dcs.raft().shutdown().await;
+        (self.dir.clone(), self.addr.clone(), self.configured.clone())
     }
 
     async fn stop(self) -> (PathBuf, String, Vec<String>) {
@@ -357,7 +369,15 @@ async fn full_restart_keeps_ids_cluster_id_and_membership() {
     }
     let after: Vec<_> = nodes.iter().map(|n| n.dcs.identity()).collect();
     assert_eq!(after, before);
-    assert!(nodes.iter().all(has_log), "Raft state is loaded from disk");
+    // The metrics follow the loaded state a moment after the node starts.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !nodes.iter().all(has_log) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "Raft state is not loaded from disk"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     nodes[0].dcs.wait_for_leader(30).await.unwrap();
     assert_eq!(voters(&nodes[0]), members);
 
@@ -556,8 +576,8 @@ async fn copied_data_dir_is_refused_as_an_id_collision() {
 }
 
 /// A pristine node adopts the cluster id of the first Raft RPC that carries
-/// one and has it in its WAL; a different id is not adopted afterwards, a
-/// request without the header does not adopt anything.
+/// one (for this node) and has it in its WAL; other ids are refused with 409
+/// afterwards, and requests without both identity headers adopt nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn first_rpc_with_a_cluster_id_is_adopted_and_recorded() {
     let _serial = ONE_AT_A_TIME.lock().await;
@@ -568,42 +588,42 @@ async fn first_rpc_with_a_cluster_id_is_adopted_and_recorded() {
     let vote = format!("http://{}/raft/vote", node.addr);
     let id: u128 = 0x1234_5678_9abc_def0_1122_3344_5566_7788;
     let hex = format!("{id:032x}");
+    let own = format!("{:016x}", node.dcs.identity().node_id);
+    let post = |target: Option<&str>, cluster: Option<&str>| {
+        let mut req = client.post(&vote).body("{}");
+        if let Some(t) = target {
+            req = req.header(crate::network::TARGET_ID_HEADER, t);
+        }
+        if let Some(c) = cluster {
+            req = req.header(crate::network::CLUSTER_ID_HEADER, c);
+        }
+        req.send()
+    };
 
-    // No header: nothing is adopted (the body is not a valid vote request).
-    let r = client.post(&vote).body("{}").send().await.unwrap();
-    assert!(!r.status().is_success());
+    // Missing headers: nothing is adopted.
+    assert_eq!(post(None, None).await.unwrap().status(), 409);
+    assert_eq!(post(None, Some(&hex)).await.unwrap().status(), 409);
+    assert_eq!(post(Some(&own), None).await.unwrap().status(), 409);
     assert_eq!(node.dcs.identity().cluster_id, None);
-    // Malformed header.
-    let r = client
-        .post(&vote)
-        .header(crate::network::CLUSTER_ID_HEADER, "nothex")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status(), 400);
+    // Malformed headers (cluster id, then target id).
+    assert_eq!(
+        post(Some(&own), Some("nothex")).await.unwrap().status(),
+        400
+    );
+    assert_eq!(
+        post(Some("nothex"), Some(&hex)).await.unwrap().status(),
+        400
+    );
     assert_eq!(node.dcs.identity().cluster_id, None);
-    // Valid header: adopted before the (here invalid) body is looked at.
-    let r = client
-        .post(&vote)
-        .header(crate::network::CLUSTER_ID_HEADER, &hex)
-        .body("{}")
-        .send()
-        .await
-        .unwrap();
+    // Valid headers: adopted before the (here invalid) body is looked at.
+    let r = post(Some(&own), Some(&hex)).await.unwrap();
     assert_ne!(r.status(), 409);
     assert_eq!(node.dcs.identity().cluster_id, Some(id));
-    // Another cluster id is not adopted; the held id stays.
-    let r = client
-        .post(&vote)
-        .header(
-            crate::network::CLUSTER_ID_HEADER,
-            format!("{:032x}", id + 1),
-        )
-        .body("{}")
-        .send()
-        .await
-        .unwrap();
-    assert_ne!(r.status(), 409);
+    // Another cluster id is refused; the held id stays.
+    let other = format!("{:032x}", id + 1);
+    let r = post(Some(&own), Some(&other)).await.unwrap();
+    assert_eq!(r.status(), 409);
+    assert!(r.text().await.unwrap().contains("cluster id mismatch"));
     assert_eq!(node.dcs.identity().cluster_id, Some(id));
 
     let (dir, _, _) = node.stop().await;
@@ -715,6 +735,485 @@ async fn touch_member_publishes_the_node_id() {
         }
         assert!(tokio::time::Instant::now() < deadline, "member not stored");
         tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    for n in nodes {
+        let _ = n.stop().await;
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+// ─────────────── identity checks on every Raft RPC ───────────────
+
+/// Status and body of a POST to `path` on `addr` with the given identity
+/// headers and an empty JSON body (a request that passes the checks fails
+/// later on the body, with something other than 409).
+async fn raw_rpc(
+    addr: &str,
+    path: &str,
+    target: Option<&str>,
+    cluster: Option<&str>,
+) -> (u16, String) {
+    let mut req = reqwest::Client::new()
+        .post(format!("http://{addr}{path}"))
+        .body("{}");
+    if let Some(t) = target {
+        req = req.header(crate::network::TARGET_ID_HEADER, t);
+    }
+    if let Some(c) = cluster {
+        req = req.header(crate::network::CLUSTER_ID_HEADER, c);
+    }
+    let resp = req.send().await.unwrap();
+    (
+        resp.status().as_u16(),
+        resp.text().await.unwrap_or_default(),
+    )
+}
+
+fn hex_node(n: &TestNode) -> String {
+    format!("{:016x}", n.dcs.identity().node_id)
+}
+
+fn hex_cluster(n: &TestNode) -> String {
+    format!("{:032x}", n.dcs.identity().cluster_id.unwrap())
+}
+
+const RPC_PATHS: [&str; 4] = [
+    "/raft/vote",
+    "/raft/append",
+    "/raft/snapshot",
+    "/raft/client-write",
+];
+
+/// Every 409 case of the identity check, on every RPC route, on a running
+/// cluster; the same request with correct headers is not refused, and
+/// identify answers without any header.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rpc_without_matching_identity_headers_gets_409() {
+    let _serial = ONE_AT_A_TIME.lock().await;
+    let (base, nodes) = start_three("headers").await;
+    form_cluster(&nodes).await;
+    put(&nodes[0], "x").await;
+    for n in &nodes {
+        wait_value(n, "x").await;
+    }
+    let victim = &nodes[1];
+    let (own, cluster) = (hex_node(victim), hex_cluster(victim));
+    let wrong_target = hex_node(&nodes[2]);
+    let wrong_cluster = format!("{:032x}", victim.dcs.identity().cluster_id.unwrap() ^ 1);
+    for path in RPC_PATHS {
+        let cases: [(&str, Option<&str>, Option<&str>, &str); 7] = [
+            ("no headers", None, None, "missing x-pg-ha-target-id"),
+            (
+                "no target id",
+                None,
+                Some(&cluster),
+                "missing x-pg-ha-target-id",
+            ),
+            (
+                "no cluster id",
+                Some(&own),
+                None,
+                "missing x-pg-ha-cluster-id",
+            ),
+            (
+                "another node's id",
+                Some(&wrong_target),
+                Some(&cluster),
+                "target node id mismatch",
+            ),
+            (
+                "another cluster",
+                Some(&own),
+                Some(&wrong_cluster),
+                "cluster id mismatch",
+            ),
+            (
+                "wrong target and wrong cluster",
+                Some(&wrong_target),
+                Some(&wrong_cluster),
+                "target node id mismatch",
+            ),
+            (
+                "missing cluster, wrong target",
+                Some(&wrong_target),
+                None,
+                "target node id mismatch",
+            ),
+        ];
+        for (label, target, cluster, reason) in cases {
+            let (status, body) = raw_rpc(&victim.addr, path, target, cluster).await;
+            assert_eq!(status, 409, "{path} {label}: {body}");
+            assert!(body.contains(reason), "{path} {label}: {body}");
+        }
+        // Negative control: the right headers pass the check (the empty body
+        // is then refused as a bad request, not as a conflict).
+        let (status, body) = raw_rpc(&victim.addr, path, Some(&own), Some(&cluster)).await;
+        assert_ne!(status, 409, "{path} with matching headers: {body}");
+    }
+    // Identify is not behind the headers.
+    let r = reqwest::get(format!("http://{}/raft/identify", victim.addr))
+        .await
+        .unwrap();
+    assert!(r.status().is_success());
+    // Nothing above changed the cluster.
+    put(&nodes[0], "y").await;
+    for n in &nodes {
+        wait_value(n, "y").await;
+    }
+    for n in nodes {
+        let _ = n.stop().await;
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A node with Raft state and no cluster id (only possible in memory mode
+/// here, a persistent one refuses to start) answers 409 and adopts nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn node_with_raft_state_but_no_cluster_id_refuses_rpcs() {
+    let _serial = ONE_AT_A_TIME.lock().await;
+    let addr = free_addrs(1).await.remove(0);
+    let listener = tokio::net::TcpListener::bind(&addr).await.unwrap();
+    let dcs = RaftDcs::new(
+        77,
+        "mem".into(),
+        "identity".into(),
+        "service".into(),
+        30,
+        10,
+        15,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let router = crate::raft_router(dcs.raft().clone(), dcs.store().clone(), Vec::new());
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    // Raft state without going through bootstrap_cluster (which records a
+    // cluster id).
+    let mut members = BTreeMap::new();
+    members.insert(77, BasicNode::new(&addr));
+    dcs.raft().initialize(members).await.unwrap();
+    dcs.wait_for_leader(20).await.unwrap();
+    assert!(!dcs.store().is_pristine().await);
+    assert_eq!(dcs.identity().cluster_id, None);
+
+    let (status, body) = raw_rpc(
+        &addr,
+        "/raft/append",
+        Some(&format!("{:016x}", 77)),
+        Some(&format!("{:032x}", 5)),
+    )
+    .await;
+    assert_eq!(status, 409, "{body}");
+    assert!(body.contains("Raft state but no cluster id"), "{body}");
+    assert_eq!(dcs.identity().cluster_id, None, "nothing adopted");
+    server.abort();
+    let _ = dcs.raft().shutdown().await;
+}
+
+/// Rejections are logged at ERROR at most once per peer per interval; the
+/// others are only counted. The 409 answers do not change.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rejections_are_logged_once_per_peer_and_interval() {
+    let _serial = ONE_AT_A_TIME.lock().await;
+    let base = test_dir("ratelimit");
+    let addr = free_addrs(1).await.remove(0);
+    let listener = tokio::net::TcpListener::bind(&addr).await.unwrap();
+    let dcs = open("a", &base.join("a")).await;
+    let limiter = Arc::new(crate::raft_server::RejectLog::new(Duration::from_secs(1)));
+    let router = crate::raft_server::raft_router_with(
+        dcs.raft().clone(),
+        dcs.store().clone(),
+        Vec::new(),
+        limiter.clone(),
+    );
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await;
+    });
+    for _ in 0..20 {
+        let (status, _) = raw_rpc(&addr, "/raft/append", None, None).await;
+        assert_eq!(status, 409);
+    }
+    assert_eq!((limiter.logged(), limiter.suppressed()), (1, 19));
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let (status, _) = raw_rpc(&addr, "/raft/vote", None, None).await;
+    assert_eq!(status, 409);
+    assert_eq!((limiter.logged(), limiter.suppressed()), (2, 19));
+    server.abort();
+    let _ = dcs.raft().shutdown().await;
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn reject_log_is_per_peer() {
+    let log = crate::raft_server::RejectLog::new(Duration::from_secs(30));
+    let t0 = std::time::Instant::now();
+    assert!(log.should_log("10.0.0.1", t0));
+    assert!(!log.should_log("10.0.0.1", t0 + Duration::from_secs(29)));
+    assert!(log.should_log("10.0.0.2", t0 + Duration::from_secs(1)));
+    assert!(log.should_log("10.0.0.1", t0 + Duration::from_secs(30)));
+}
+
+/// A follower's write is forwarded to the leader with the identity headers
+/// and commits; the leader's own replication keeps working next to it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn forwarded_write_from_a_follower_passes_the_identity_check() {
+    let _serial = ONE_AT_A_TIME.lock().await;
+    let (base, nodes) = start_three("forward").await;
+    form_cluster(&nodes).await;
+    let leader = nodes
+        .iter()
+        .position(|n| Some(n.dcs.identity().node_id) == leader_of(&nodes[0]))
+        .unwrap();
+    let follower = (leader + 1) % 3;
+    put(&nodes[follower], "forwarded").await;
+    for n in &nodes {
+        wait_value(n, "forwarded").await;
+    }
+    // Negative control: the same forward without headers is refused.
+    let url = format!("{}/raft/client-write", nodes[leader].addr);
+    let r = reqwest::Client::new()
+        .post(format!("http://{url}"))
+        .json(&Request::Set {
+            key: SCOPE_KEY.into(),
+            value: "no headers".into(),
+            ttl: None,
+            prev_exist: None,
+            prev_value: None,
+            prev_version: None,
+            now: current_millis(),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 409);
+    for n in nodes {
+        let _ = n.stop().await;
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A follower that missed entries behind a purged log gets the snapshot, with
+/// the identity headers, and catches up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn snapshot_install_passes_the_identity_check() {
+    let _serial = ONE_AT_A_TIME.lock().await;
+    let (base, mut nodes) = start_three("snapshot").await;
+    form_cluster(&nodes).await;
+    put(&nodes[0], "before").await;
+    for n in &nodes {
+        wait_value(n, "before").await;
+    }
+    let leader = nodes
+        .iter()
+        .position(|n| Some(n.dcs.identity().node_id) == leader_of(&nodes[0]))
+        .unwrap();
+    let follower = (leader + 1) % 3;
+    let (dir, addr, configured) = nodes[follower].stop_ref().await;
+    for i in 0..5 {
+        put(&nodes[leader], &format!("missed-{i}")).await;
+    }
+    put(&nodes[leader], "after").await;
+    let raft = nodes[leader].dcs.raft().clone();
+    raft.trigger().snapshot().await.unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let upto = loop {
+        let m = raft.metrics().borrow().clone();
+        if let Some(s) = m.snapshot {
+            break s;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "no snapshot built");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    raft.trigger().purge_log(upto.index).await.unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while raft
+        .metrics()
+        .borrow()
+        .purged
+        .is_none_or(|p| p.index < upto.index)
+    {
+        assert!(tokio::time::Instant::now() < deadline, "log not purged");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let back = TestNode::start("back", &dir, &addr, configured).await;
+    wait_value(&back, "after").await;
+    // It did not get the purged entries one by one: it holds a snapshot.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while back.dcs.raft().metrics().borrow().snapshot.is_none() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the follower never installed the snapshot"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    nodes[follower] = back;
+    for n in nodes {
+        let _ = n.stop().await;
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A node that has a cluster id compares it with the partners that answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn startup_refuses_a_cluster_id_that_differs_from_a_reachable_peer() {
+    let _serial = ONE_AT_A_TIME.lock().await;
+    let (base, nodes) = start_three("startup-cid").await;
+    form_cluster(&nodes).await;
+    put(&nodes[0], "x").await;
+    for n in &nodes {
+        wait_value(n, "x").await;
+    }
+    let partners = nodes[0].partners();
+    // Negative control: a member of the cluster passes.
+    nodes[0]
+        .dcs
+        .check_peer_cluster_ids(&partners)
+        .await
+        .unwrap();
+
+    // A data directory of another cluster, and nobody else to compare with.
+    let foreign_dir = base.join("foreign");
+    let foreign = open("foreign", &foreign_dir).await;
+    foreign.store().adopt_cluster_id(0xabcdef).await.unwrap();
+    let err = foreign
+        .check_peer_cluster_ids(&partners)
+        .await
+        .expect_err("a foreign cluster id must be refused");
+    assert!(
+        err.contains(&format!("{:032x}", 0xabcdefu128))
+            && err.contains(&hex_cluster(&nodes[0]))
+            && err.contains("refusing to start"),
+        "{err}"
+    );
+    // Partners that are down do not block the start.
+    let dead = vec!["127.0.0.1:1".to_string(), "127.0.0.1:2".to_string()];
+    foreign.check_peer_cluster_ids(&dead).await.unwrap();
+    // A node without a cluster id is not checked here (the bootstrap does it).
+    let fresh = open("fresh", &base.join("fresh")).await;
+    fresh.check_peer_cluster_ids(&partners).await.unwrap();
+    for d in [&foreign, &fresh] {
+        let _ = d.raft().shutdown().await;
+    }
+    for n in nodes {
+        let _ = n.stop().await;
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A node whose own id is listed in the membership under another address
+/// than `raft.self_addr` refuses to start; the right address passes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn startup_refuses_an_own_address_that_differs_from_the_membership() {
+    let _serial = ONE_AT_A_TIME.lock().await;
+    let (base, mut nodes) = start_three("startup-addr").await;
+    form_cluster(&nodes).await;
+    put(&nodes[0], "x").await;
+    for n in &nodes {
+        wait_value(n, "x").await;
+    }
+    let node = nodes.remove(1);
+    let (dir, addr, configured) = node.stop().await;
+    let moved = free_addrs(1).await.remove(0);
+    let back = TestNode::start("moved", &dir, &moved, configured.clone()).await;
+    let err = back
+        .dcs
+        .check_own_address(&moved)
+        .await
+        .expect_err("a changed address must be refused");
+    assert!(
+        err.contains(&format!("at {addr} but raft.self_addr is {moved}"))
+            && err.contains("changing a node's address is not supported yet"),
+        "{err}"
+    );
+    let _ = back.stop().await;
+    // Negative control: the same data directory at its own address passes.
+    let same = TestNode::start("same", &dir, &addr, configured).await;
+    same.dcs.check_own_address(&addr).await.unwrap();
+    let _ = same.stop().await;
+    for n in nodes {
+        let _ = n.stop().await;
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A node whose data directory was lost starts with a new id. Leader traffic
+/// that reaches it first (addressed to its old id, carrying the cluster id)
+/// is refused and adopts nothing; the node then leaves with the
+/// data-dir-lost message and the other two keep serving.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lost_data_dir_does_not_adopt_the_leaders_cluster_id_and_is_refused() {
+    let _serial = ONE_AT_A_TIME.lock().await;
+    let (base, mut nodes) = start_three("lost-dir").await;
+    form_cluster(&nodes).await;
+    put(&nodes[0], "x").await;
+    for n in &nodes {
+        wait_value(n, "x").await;
+    }
+    let leader = nodes
+        .iter()
+        .position(|n| Some(n.dcs.identity().node_id) == leader_of(&nodes[0]))
+        .unwrap();
+    let lost = (leader + 1) % 3;
+    let old_id = hex_node(&nodes[lost]);
+    let cluster = hex_cluster(&nodes[lost]);
+    let cluster_id = nodes[lost].dcs.identity().cluster_id.unwrap();
+    let (dir, addr, configured) = nodes[lost].stop_ref().await;
+    std::fs::remove_dir_all(&dir).unwrap();
+    // Negative control: the data directory is gone, and a restart with it
+    // would have kept the id.
+    let fresh = TestNode::start("fresh", &dir, &addr, configured).await;
+    assert_ne!(hex_node(&fresh), old_id, "a new id was generated");
+    assert!(fresh.dcs.store().is_pristine().await);
+
+    // The leader's RPCs arrive before any identify exchange of the new node.
+    let (status, body) = raw_rpc(&addr, "/raft/append", Some(&old_id), Some(&cluster)).await;
+    assert_eq!(status, 409, "{body}");
+    assert!(body.contains("target node id mismatch"), "{body}");
+    // And the real leader keeps sending its heartbeats for a while.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert_eq!(fresh.dcs.identity().cluster_id, None, "cluster id adopted");
+    assert!(fresh.dcs.store().is_pristine().await);
+    assert_ne!(fresh.dcs.identity().cluster_id, Some(cluster_id));
+
+    // The identify exchange then finds the cluster without this node.
+    let drive = drive(&fresh);
+    let r = tokio::time::timeout(Duration::from_secs(30), drive)
+        .await
+        .expect("the node did not refuse")
+        .unwrap();
+    match r {
+        Err(BootstrapError::Refused(why)) => {
+            assert!(
+                why.contains(&format!(
+                    "cluster {cluster} already exists and node {} is not a member",
+                    hex_node(&fresh)
+                )) && why.contains(
+                    "Replacing a node whose data directory was lost is not supported yet; \
+                     rebuild the cluster"
+                ),
+                "{why}"
+            );
+        }
+        other => panic!("expected the data-dir-lost refusal, got {other:?}"),
+    }
+    assert_eq!(fresh.dcs.identity().cluster_id, None);
+    let _ = fresh.stop().await;
+    nodes.remove(lost);
+    // The two others keep a quorum and serve writes.
+    let writer = nodes
+        .iter()
+        .position(|n| Some(n.dcs.identity().node_id) == leader_of(n))
+        .unwrap_or(0);
+    put(&nodes[writer], "still serving").await;
+    for n in &nodes {
+        wait_value(n, "still serving").await;
     }
     for n in nodes {
         let _ = n.stop().await;
