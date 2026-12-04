@@ -509,14 +509,17 @@ async fn send_json(builder: reqwest::RequestBuilder, sent_auth: bool) -> Result<
 /// The `list` table, from a `GET /node` body. Values are printed as the API sends them.
 fn render_list(body: &Value) -> String {
     format!(
-        "+ Cluster: {}\n  {:<10} {:<10} {:<10}\n  {:<10} {:<10} {:<10}",
+        "+ Cluster: {}\n  {:<10} {:<10} {:<10} {}\n  {:<10} {:<10} {:<10} {}",
         body["scope"].as_str().unwrap_or("?"),
         "Name",
         "Role",
         "State",
+        "Node ID",
         body["name"].as_str().unwrap_or("?"),
         body["role"].as_str().unwrap_or("?"),
         body["state"].as_str().unwrap_or("?"),
+        // null on a node without identity (older version, non-Raft DCS)
+        body["node_id"].as_str().unwrap_or("-"),
     )
 }
 #[cfg(test)]
@@ -670,15 +673,20 @@ mod tests {
     #[test]
     fn list_prints_the_lowercase_api_values() {
         let body = serde_json::json!({
-            "scope": "c1", "name": "node1", "role": "standby_leader", "state": "running"
+            "scope": "c1", "name": "node1", "role": "standby_leader", "state": "running",
+            "node_id": "00ab12cd34ef5678", "cluster_id": null
         });
         let text = render_list(&body);
         let row = text.lines().last().unwrap();
         assert_eq!(
             row.split_whitespace().collect::<Vec<_>>(),
-            ["node1", "standby_leader", "running"]
+            ["node1", "standby_leader", "running", "00ab12cd34ef5678"]
         );
         assert!(text.contains("+ Cluster: c1"), "{text}");
+        assert!(text.lines().nth(1).unwrap().ends_with("Node ID"), "{text}");
+        // A node without identity prints a dash.
+        let body = serde_json::json!({"scope": "c1", "name": "n", "node_id": null});
+        assert!(render_list(&body).ends_with(" -"));
     }
     #[test]
     fn waiting_reads_the_primary_from_the_cluster() {

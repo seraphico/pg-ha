@@ -174,9 +174,12 @@ pub(crate) async fn health_async(State(state): State<RouterState>) -> impl IntoR
 /// GET /node — Full status of this node
 pub(crate) async fn node_status(State(state): State<RouterState>) -> impl IntoResponse {
     let s = state.app.read().await;
+    let identity = state.app.dcs().and_then(|d| d.node_identity());
     Json(json!({
         "name": s.name,
         "scope": s.scope,
+        "node_id": identity.as_ref().map(|i| i.node_id.as_str()),
+        "cluster_id": identity.as_ref().and_then(|i| i.cluster_id.as_deref()),
         "role": s.role.as_str(),
         "state": s.state.as_str(),
         "timeline": s.timeline,
@@ -238,9 +241,11 @@ pub(crate) async fn get_cluster(State(state): State<RouterState>) -> impl IntoRe
     if let Some(dcs) = state.app.dcs() {
         match dcs.get_cluster().await {
             Ok(cluster) => {
+                let cluster_id = dcs.node_identity().and_then(|i| i.cluster_id);
                 let topology = pg_ha_core::CascadeManager::build_cascade_topology(&cluster);
                 return Json(json!({
                     "scope": s.scope,
+                    "cluster_id": cluster_id,
                     "members": topology,
                     "sync": sync_json(cluster.sync_state.as_ref(), s.quorum_n),
                     "election": election_json(&s),
@@ -256,6 +261,7 @@ pub(crate) async fn get_cluster(State(state): State<RouterState>) -> impl IntoRe
 
     Json(json!({
         "scope": s.scope,
+        "cluster_id": state.app.dcs().and_then(|d| d.node_identity()).and_then(|i| i.cluster_id),
         "members": [],
         "sync": null,
         "election": election_json(&s),

@@ -520,10 +520,15 @@ struct ConfigDcs {
     members: std::sync::Mutex<Vec<pg_ha_core::cluster::Member>>,
     /// Makes `get_cluster` fail (a DCS read error).
     fail_get_cluster: std::sync::atomic::AtomicBool,
+    /// The identity `node_identity` reports (None: an adapter without one).
+    identity: std::sync::Mutex<Option<pg_ha_core::dcs::NodeIdentityInfo>>,
 }
 
 #[async_trait::async_trait]
 impl pg_ha_core::dcs::DcsAdapter for ConfigDcs {
+    fn node_identity(&self) -> Option<pg_ha_core::dcs::NodeIdentityInfo> {
+        self.identity.lock().unwrap().clone()
+    }
     async fn get_cluster(&self) -> pg_ha_core::Result<pg_ha_core::cluster::Cluster> {
         if self
             .fail_get_cluster
@@ -607,6 +612,7 @@ fn config_state(stored: &str) -> (AppState, std::sync::Arc<ConfigDcs>) {
         recovery: std::sync::Mutex::new(None),
         members: std::sync::Mutex::new(Vec::new()),
         fail_get_cluster: std::sync::atomic::AtomicBool::new(false),
+        identity: std::sync::Mutex::new(None),
     });
     let state = AppState::with_dcs(
         "node1".into(),
@@ -3167,6 +3173,8 @@ async fn node_has_the_fixed_body_and_patroni_is_gone() {
         &[
             "name",
             "scope",
+            "node_id",
+            "cluster_id",
             "role",
             "state",
             "timeline",
@@ -3203,7 +3211,15 @@ async fn node_has_the_fixed_body_and_patroni_is_gone() {
     assert_error_object(&json, "not_found");
 }
 
-const CLUSTER_KEYS: [&str; 5] = ["scope", "members", "sync", "election", "recovery"];
+const CLUSTER_KEYS: [&str; 6] = [
+    "scope",
+    "cluster_id",
+    "members",
+    "sync",
+    "election",
+    "recovery",
+];
+const MEMBER_KEYS: [&str; 5] = ["name", "node_id", "role", "upstream", "replicatefrom"];
 
 #[tokio::test]
 async fn cluster_has_the_same_keys_on_every_branch() {
@@ -3238,7 +3254,8 @@ async fn cluster_has_the_same_keys_on_every_branch() {
     assert_keys(&json["election"], &["stalled", "leaderless_stuck", "hint"]);
     assert!(json["recovery"].is_null());
     for m in json["members"].as_array().unwrap() {
-        assert_keys(m, &["name", "role", "upstream", "replicatefrom"]);
+        assert_keys(m, &MEMBER_KEYS);
+        assert!(m["node_id"].is_null());
         assert!(m["replicatefrom"].is_null());
     }
     assert!(json["members"][0]["upstream"].is_null());
@@ -3524,4 +3541,58 @@ async fn test_config_get_of_invalid_stored_document_is_an_error() {
     let (status, json) = json_of(&state, "/config").await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{json}");
     assert_eq!(json["code"], "stored_config_invalid");
+}
+
+const NODE_HEX: &str = "00ab12cd34ef5678";
+const CLUSTER_HEX: &str = "0123456789abcdef00ab12cd34ef5678";
+fn is_lower_hex(v: &serde_json::Value, len: usize) -> bool {
+    v.as_str().is_some_and(|s| {
+        s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+/// `/node` and `/cluster` show the identity as hex strings; null when unknown.
+#[tokio::test]
+async fn node_and_cluster_show_the_identity_as_hex_strings() {
+    let (state, dcs) = config_state("{}");
+    // An adapter without identity: keys present, null.
+    let (_, node) = json_of(&state, "/node").await;
+    assert!(node["node_id"].is_null() && node["cluster_id"].is_null());
+    let (_, cl) = json_of(&state, "/cluster").await;
+    assert!(cl["cluster_id"].is_null());
+    // Node id known, not in a cluster yet.
+    *dcs.identity.lock().unwrap() = Some(pg_ha_core::dcs::NodeIdentityInfo {
+        node_id: NODE_HEX.into(),
+        cluster_id: None,
+    });
+    let (_, node) = json_of(&state, "/node").await;
+    assert!(is_lower_hex(&node["node_id"], 16));
+    assert_eq!(node["node_id"], NODE_HEX);
+    assert!(node["cluster_id"].is_null());
+    // The cluster id appears later, without a restart.
+    *dcs.identity.lock().unwrap() = Some(pg_ha_core::dcs::NodeIdentityInfo {
+        node_id: NODE_HEX.into(),
+        cluster_id: Some(CLUSTER_HEX.into()),
+    });
+    let (_, node) = json_of(&state, "/node").await;
+    assert!(is_lower_hex(&node["cluster_id"], 32));
+    assert_eq!(node["cluster_id"], CLUSTER_HEX);
+    // /cluster: top-level cluster_id, member node_id string or null.
+    let mut n1 = dcs_member("n1", "primary");
+    n1.node_id = Some("ffffffffffffffff".into());
+    *dcs.members.lock().unwrap() = vec![n1, dcs_member("n2", "replica")];
+    let (_, cl) = json_of(&state, "/cluster").await;
+    assert_keys(&cl, &CLUSTER_KEYS);
+    assert!(is_lower_hex(&cl["cluster_id"], 32));
+    assert_eq!(cl["cluster_id"], CLUSTER_HEX);
+    for m in cl["members"].as_array().unwrap() {
+        assert_keys(m, &MEMBER_KEYS);
+    }
+    assert!(is_lower_hex(&cl["members"][0]["node_id"], 16));
+    assert!(cl["members"][1]["node_id"].is_null());
+    // The DCS read failure branch still reports the cluster id.
+    dcs.fail_get_cluster
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (_, cl) = json_of(&state, "/cluster").await;
+    assert_keys(&cl, &CLUSTER_KEYS);
+    assert_eq!(cl["cluster_id"], CLUSTER_HEX);
 }

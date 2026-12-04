@@ -1160,6 +1160,13 @@ impl DcsAdapter for RaftDcs {
     fn loop_wait(&self) -> u64 {
         self.loop_wait
     }
+    fn node_identity(&self) -> Option<pg_ha_core::dcs::NodeIdentityInfo> {
+        let id = self.store.identity();
+        Some(pg_ha_core::dcs::NodeIdentityInfo {
+            node_id: crate::bootstrap::fmt_node_id(id.node_id),
+            cluster_id: id.cluster_id.map(crate::bootstrap::fmt_cluster_id),
+        })
+    }
     fn quorum_confirmed(&self) -> bool {
         let metrics = self.raft.metrics().borrow().clone();
         raft_quorum_confirmed(

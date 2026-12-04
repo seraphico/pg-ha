@@ -16,10 +16,11 @@ The response comes from `CascadeManager::build_cascade_topology`. Roles are lowe
 ```json
 {
   "scope": "prod-cluster",
+  "cluster_id": "0123456789abcdef00ab12cd34ef5678",
   "members": [
-    {"name": "node1", "role": "primary", "upstream": null, "replicatefrom": null},
-    {"name": "node2", "role": "replica", "upstream": "node1", "replicatefrom": null},
-    {"name": "node3", "role": "replica", "upstream": "node1", "replicatefrom": null}
+    {"name": "node1", "node_id": "00ab12cd34ef5678", "role": "primary", "upstream": null, "replicatefrom": null},
+    {"name": "node2", "node_id": "3fa91c07d2b84e65", "role": "replica", "upstream": "node1", "replicatefrom": null},
+    {"name": "node3", "node_id": null, "role": "replica", "upstream": "node1", "replicatefrom": null}
   ],
   "sync": null,
   "election": {"stalled": false, "leaderless_stuck": false, "hint": null},
@@ -47,6 +48,8 @@ curl -s http://localhost:8008/node | jq .
 {
   "name": "node1",
   "scope": "prod-cluster",
+  "node_id": "00ab12cd34ef5678",
+  "cluster_id": "0123456789abcdef00ab12cd34ef5678",
   "role": "primary",
   "state": "running",
   "timeline": 1,
@@ -116,6 +119,7 @@ Basic Auth now compares the user name and password in constant time. The undocum
 
 - `/patroni` is removed. There is no alias, and a request to it gets a `404` error object. Use `/node`.
 - Renamed fields: `replication_lag` on `/node` is now `replication_lag_bytes`; `lag` in the health checks is now `replication_lag_bytes`; the limit of `/replica?lag=N` is echoed as `lag_limit_bytes` (it was `max_lag`).
+- Node identity (new in v0.2.1, backward compatible: keys are only added): `/node` has `node_id` (16 lowercase hex digits) and `cluster_id` (32 lowercase hex digits, `null` until the node belongs to a cluster). `/cluster` has a top-level `cluster_id`, and every member has `node_id` (`null` when its member record has none, for example a node on an older version). Ids are hex **strings**, not numbers: integers above 2^53 lose precision in JSON parsers. `/node` and `/cluster` need no authentication, and an id is not a credential. `pg-ha-ctl list` has one more column, `Node ID`.
 - LSNs are strings in the PostgreSQL `pg_lsn` form (`%X/%X`, upper-case hexadecimal, for example `"0/3039"`), and `null` when unknown. This applies to `wal_position` on `/node` and in the health checks, to `lsn` on `/history`, and to `wal_position` and `timeline_history[].switchpoint` on `/wal` and `/vote`.
 - **The node-to-node protocol (`GET /wal`, `POST /vote`) changes too.** Their `200` answers have one fixed shape (see "`GET /wal`" below). `wal_position` and `switchpoint` change from numbers to LSN strings, `/vote` gains `pg_ha_version` and `timeline_history`, and `/wal` gains `fenced` (`false`). Readers accept only the new shape and do not read numbers and strings both: an answer with a number or an invalid LSN is a bad answer and counts as no vote (fail closed). **A mixed-version cluster therefore cannot hold quorum elections**: a v0.2.0 candidate cannot read an older node's answer, and an older candidate cannot read a v0.2.0 answer. Every node must run the same version, stopped and started together; there is no rolling upgrade.
 - `timestamp` on `/history` is an RFC 3339 UTC string (for example `2026-11-26T06:20:29Z`), no longer Unix seconds. The history format stored in the DCS is unchanged.
