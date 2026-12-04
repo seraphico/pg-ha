@@ -195,6 +195,21 @@ fn test_validation_rejects_raft_node_id() {
     assert!(err.contains("raft.node_id is no longer supported"), "{err}");
     assert!(err.contains("raft_log.wal"), "{err}");
 }
+#[test]
+fn test_validation_rejects_bootstrap_post_init() {
+    let yaml = format!("{MINIMAL_YAML}\nbootstrap:\n  post_init:\n    - /tmp/init.sql");
+    let err = Config::from_yaml(&yaml).unwrap_err().to_string();
+    assert!(
+        err.contains("bootstrap.post_init is not supported"),
+        "{err}"
+    );
+    assert!(err.contains("bootstrap.post_bootstrap_sql"), "{err}");
+    // Unset (or empty) is fine, and post_bootstrap_sql keeps working.
+    let yaml = format!("{MINIMAL_YAML}\nbootstrap:\n  post_bootstrap_sql:\n    - SELECT 1");
+    assert!(Config::from_yaml(&yaml).is_ok());
+    let yaml = format!("{MINIMAL_YAML}\nbootstrap:\n  post_init: []");
+    assert!(Config::from_yaml(&yaml).is_ok());
+}
 
 #[test]
 fn test_validation_requires_raft_data_dir() {
