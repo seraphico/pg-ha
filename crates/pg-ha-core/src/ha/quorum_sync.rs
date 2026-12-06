@@ -95,8 +95,8 @@ use crate::sync_value::{
 use crate::synchronous_mode::SynchronousMode;
 
 /// Upper bound for each call the executor makes on PostgreSQL or the DCS.
-/// `Postgresql::set_synchronous_standby_names` connects without a connect
-/// timeout, so the executor bounds it from outside.
+/// The PostgreSQL calls are also bounded inside (`pg_conn`); this outer bound
+/// covers the `pg_ctl reload` after them as well.
 pub(crate) const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Everything the executor does to PostgreSQL and the DCS.

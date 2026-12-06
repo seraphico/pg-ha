@@ -6,6 +6,7 @@
 use crate::cluster::MemberRole;
 use crate::config::PostgresqlConfig;
 use crate::error::{Error, Result};
+use crate::pg_conn::{PG_CALL_TIMEOUT, PgClient, connect_pg};
 use crate::standby_config::libpq_quote;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -66,10 +67,6 @@ fn libpq_value_len(value: &str) -> usize {
     }
     value.len()
 }
-
-/// Timeout for spawned PG connection futures.
-/// If PG is unresponsive, the task will be cancelled after this duration.
-const PG_CONNECTION_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Longest the voter's fence (config write, reload, confirmation) may take.
 /// With the WAL read (`LIVE_WAL_READ_TIMEOUT`) it stays inside the 2 s a
@@ -1251,20 +1248,9 @@ impl Postgresql {
     /// Simple health check: connect and run SELECT 1
     pub async fn health_check(&self) -> Result<()> {
         let connstr = self.connection_string();
-        let (client, connection) = tokio_postgres::connect(&connstr, tokio_postgres::NoTls)
+        let client = connect_pg(&connstr, PG_CALL_TIMEOUT)
             .await
             .map_err(|e| Error::Postgres(format!("Connection failed: {e}")))?;
-
-        // Spawn the connection task with timeout to prevent task leak if PG is unresponsive
-        tokio::spawn(async move {
-            match tokio::time::timeout(PG_CONNECTION_TIMEOUT, connection).await {
-                Ok(Err(e)) => debug!("Health check connection closed: {e}"),
-                Err(_) => {
-                    warn!("Health check connection task timed out after {PG_CONNECTION_TIMEOUT:?}")
-                }
-                Ok(Ok(())) => {}
-            }
-        });
 
         client
             .simple_query("SELECT 1")
@@ -1277,17 +1263,9 @@ impl Postgresql {
     /// Check if PostgreSQL is in recovery (i.e., running as replica)
     pub async fn is_in_recovery(&self) -> Result<bool> {
         let connstr = self.connection_string();
-        let (client, connection) = tokio_postgres::connect(&connstr, tokio_postgres::NoTls)
+        let client = connect_pg(&connstr, PG_CALL_TIMEOUT)
             .await
             .map_err(|e| Error::Postgres(format!("Connection failed: {e}")))?;
-
-        tokio::spawn(async move {
-            match tokio::time::timeout(PG_CONNECTION_TIMEOUT, connection).await {
-                Ok(Err(e)) => debug!("Connection closed: {e}"),
-                Err(_) => warn!("PG connection task timed out after {PG_CONNECTION_TIMEOUT:?}"),
-                Ok(Ok(())) => {}
-            }
-        });
 
         let rows = client
             .simple_query("SELECT pg_is_in_recovery()")
@@ -1308,17 +1286,9 @@ impl Postgresql {
     /// pg_walfile_name(pg_current_wal_lsn()). Errors on a server in recovery.
     pub async fn primary_timeline(&self) -> Result<u64> {
         let connstr = self.connection_string();
-        let (client, connection) = tokio_postgres::connect(&connstr, tokio_postgres::NoTls)
+        let client = connect_pg(&connstr, PG_CALL_TIMEOUT)
             .await
             .map_err(|e| Error::Postgres(format!("Connection failed: {e}")))?;
-
-        tokio::spawn(async move {
-            match tokio::time::timeout(PG_CONNECTION_TIMEOUT, connection).await {
-                Ok(Err(e)) => debug!("Connection closed: {e}"),
-                Err(_) => warn!("PG connection task timed out after {PG_CONNECTION_TIMEOUT:?}"),
-                Ok(Ok(())) => {}
-            }
-        });
 
         let rows = client
             .simple_query("SELECT pg_walfile_name(pg_current_wal_lsn())")
@@ -1341,17 +1311,9 @@ impl Postgresql {
     /// Get WAL position and timeline information
     pub async fn wal_status(&self) -> Result<WalStatus> {
         let connstr = self.connection_string();
-        let (client, connection) = tokio_postgres::connect(&connstr, tokio_postgres::NoTls)
+        let client = connect_pg(&connstr, PG_CALL_TIMEOUT)
             .await
             .map_err(|e| Error::Postgres(format!("Connection failed: {e}")))?;
-
-        tokio::spawn(async move {
-            match tokio::time::timeout(PG_CONNECTION_TIMEOUT, connection).await {
-                Ok(Err(e)) => debug!("Connection closed: {e}"),
-                Err(_) => warn!("PG connection task timed out after {PG_CONNECTION_TIMEOUT:?}"),
-                Ok(Ok(())) => {}
-            }
-        });
 
         // First check if in recovery
         let in_recovery = {
@@ -1471,25 +1433,18 @@ impl Postgresql {
     }
     // ───────────────── the voter's fence ─────────────────
 
-    /// Open a connection to the local PostgreSQL (the connection task is
-    /// bounded like the other probes).
-    async fn connect_local(&self) -> Result<tokio_postgres::Client> {
+    /// Open a connection to the local PostgreSQL (bounded like the other
+    /// calls).
+    async fn connect_local(&self) -> Result<PgClient> {
         let connstr = self.connection_string();
-        let (client, connection) = tokio_postgres::connect(&connstr, tokio_postgres::NoTls)
+        let client = connect_pg(&connstr, PG_CALL_TIMEOUT)
             .await
             .map_err(|e| Error::Postgres(format!("Connection failed: {e}")))?;
-        tokio::spawn(async move {
-            match tokio::time::timeout(PG_CONNECTION_TIMEOUT, connection).await {
-                Ok(Err(e)) => debug!("Connection closed: {e}"),
-                Err(_) => warn!("PG connection task timed out after {PG_CONNECTION_TIMEOUT:?}"),
-                Ok(Ok(())) => {}
-            }
-        });
         Ok(client)
     }
 
     /// First column of the first row of a simple query.
-    async fn first_value(client: &tokio_postgres::Client, sql: &str) -> Result<Option<String>> {
+    async fn first_value(client: &PgClient, sql: &str) -> Result<Option<String>> {
         let rows = client
             .simple_query(sql)
             .await
@@ -1504,7 +1459,7 @@ impl Postgresql {
 
     /// Is this node streaming from nobody? True when `pg_stat_wal_receiver`
     /// has no row and the live `primary_conninfo` is empty.
-    async fn upstream_fenced(client: &tokio_postgres::Client) -> Result<bool> {
+    async fn upstream_fenced(client: &PgClient) -> Result<bool> {
         let rows = Self::first_value(client, "SELECT count(*) FROM pg_stat_wal_receiver").await?;
         let conninfo = Self::first_value(client, "SELECT current_setting('primary_conninfo')")
             .await?
@@ -1602,17 +1557,9 @@ impl Postgresql {
     /// the caller treats as "make no change this cycle".
     pub async fn replication_status(&self) -> Result<ReplicationSnapshot> {
         let connstr = self.connection_string();
-        let (client, connection) = tokio_postgres::connect(&connstr, tokio_postgres::NoTls)
+        let client = connect_pg(&connstr, PG_CALL_TIMEOUT)
             .await
             .map_err(|e| Error::Postgres(format!("Connection failed: {e}")))?;
-
-        tokio::spawn(async move {
-            match tokio::time::timeout(PG_CONNECTION_TIMEOUT, connection).await {
-                Ok(Err(e)) => debug!("Connection closed: {e}"),
-                Err(_) => warn!("PG connection task timed out after {PG_CONNECTION_TIMEOUT:?}"),
-                Ok(Ok(())) => {}
-            }
-        });
 
         // Per-standby flushed LSN, keyed by application_name (= member name).
         // Rows whose flush_lsn is NULL/unparseable are skipped.
@@ -1708,19 +1655,15 @@ impl Postgresql {
     }
 
     /// Run CHECKPOINT to flush WAL to disk (used before graceful shutdown).
-    pub async fn checkpoint(&self) -> Result<()> {
+    ///
+    /// The whole call (connect and statement) is bounded by `limit`; a
+    /// CHECKPOINT that does not finish in time is an error like any other
+    /// failure (the caller goes on to the stop, which checkpoints anyway).
+    pub async fn checkpoint(&self, limit: Duration) -> Result<()> {
         let connstr = self.connection_string();
-        let (client, connection) = tokio_postgres::connect(&connstr, tokio_postgres::NoTls)
+        let client = connect_pg(&connstr, limit)
             .await
             .map_err(|e| Error::Postgres(format!("Connection failed: {e}")))?;
-
-        tokio::spawn(async move {
-            match tokio::time::timeout(PG_CONNECTION_TIMEOUT, connection).await {
-                Ok(Err(e)) => debug!("Connection closed: {e}"),
-                Err(_) => warn!("PG connection task timed out after {PG_CONNECTION_TIMEOUT:?}"),
-                Ok(Ok(())) => {}
-            }
-        });
 
         client
             .simple_query("CHECKPOINT")
@@ -1734,17 +1677,9 @@ impl Postgresql {
     /// Persist synchronous_standby_names via ALTER SYSTEM and reload.
     pub async fn set_synchronous_standby_names(&self, value: &str) -> Result<()> {
         let connstr = self.connection_string();
-        let (client, connection) = tokio_postgres::connect(&connstr, tokio_postgres::NoTls)
+        let client = connect_pg(&connstr, PG_CALL_TIMEOUT)
             .await
             .map_err(|e| Error::Postgres(format!("Connection failed: {e}")))?;
-
-        tokio::spawn(async move {
-            match tokio::time::timeout(PG_CONNECTION_TIMEOUT, connection).await {
-                Ok(Err(e)) => debug!("Connection closed: {e}"),
-                Err(_) => warn!("PG connection task timed out after {PG_CONNECTION_TIMEOUT:?}"),
-                Ok(Ok(())) => {}
-            }
-        });
 
         let escaped = value.replace('\'', "''");
         let sql = format!("ALTER SYSTEM SET synchronous_standby_names TO '{escaped}'");
@@ -1782,17 +1717,9 @@ impl Postgresql {
     }
 
     async fn show_sync_names_unbounded(connstr: String) -> Result<String> {
-        let (client, connection) = tokio_postgres::connect(&connstr, tokio_postgres::NoTls)
+        let client = connect_pg(&connstr, PG_CALL_TIMEOUT)
             .await
             .map_err(|e| Error::Postgres(format!("Connection failed: {e}")))?;
-
-        tokio::spawn(async move {
-            match tokio::time::timeout(PG_CONNECTION_TIMEOUT, connection).await {
-                Ok(Err(e)) => debug!("Connection closed: {e}"),
-                Err(_) => warn!("PG connection task timed out after {PG_CONNECTION_TIMEOUT:?}"),
-                Ok(Ok(())) => {}
-            }
-        });
 
         let rows = client
             .simple_query("SHOW synchronous_standby_names")

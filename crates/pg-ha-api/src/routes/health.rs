@@ -26,6 +26,13 @@ fn health_body(
         "reason": reason,
     })
 }
+/// `ha_loop_stalled` when the HA loop has not run within the TTL (the rule
+/// `/liveness` uses). Every role check answers from state the loop published,
+/// so a stale loop must not be taken for a healthy node: these checks fail
+/// closed.
+fn loop_block(s: &crate::state::NodeState) -> Option<&'static str> {
+    (!s.is_live()).then_some("ha_loop_stalled")
+}
 /// 200 when `reason` is `None`, else 503 with the reason code.
 fn health_response(
     s: &crate::state::NodeState,
@@ -43,7 +50,9 @@ fn health_response(
 /// Returns 200 if this node is the primary with the leader lock.
 pub(crate) async fn health_primary(State(state): State<RouterState>) -> impl IntoResponse {
     let s = state.app.read().await;
-    let reason = if s.is_primary_with_lock() {
+    let reason = if let Some(reason) = loop_block(&s) {
+        Some(reason)
+    } else if s.is_primary_with_lock() {
         None
     } else if let Some(reason) = process_block(&s) {
         Some(reason)
@@ -82,10 +91,13 @@ fn process_block(s: &crate::state::NodeState) -> Option<&'static str> {
         Some("pg_not_running")
     }
 }
-/// Why this node is not a healthy replica, in the order the checks apply.
+/// Why this node is not a healthy replica, in the order the checks apply
+/// (a stalled HA loop first).
 /// Shared by `/replica`, `/sync` and `/async`.
 fn replica_block(s: &crate::state::NodeState) -> Option<&'static str> {
-    if let Some(reason) = process_block(s) {
+    if let Some(reason) = loop_block(s) {
+        Some(reason)
+    } else if let Some(reason) = process_block(s) {
         Some(reason)
     } else if s.role != MemberRole::Replica || s.pg_in_recovery != Some(true) {
         Some("not_replica")
@@ -137,7 +149,7 @@ pub(crate) async fn liveness(State(state): State<RouterState>) -> impl IntoRespo
 /// Returns 200 only if this node is a standby leader.
 pub(crate) async fn health_standby_leader(State(state): State<RouterState>) -> impl IntoResponse {
     let s = state.app.read().await;
-    let reason = (!s.is_standby_leader()).then_some("not_standby_leader");
+    let reason = loop_block(&s).or((!s.is_standby_leader()).then_some("not_standby_leader"));
     health_response(&s, None, reason)
 }
 /// 从 DCS /sync 判断该节点是否是同步备库

@@ -493,7 +493,11 @@ impl Ha {
             .unwrap_or("");
 
         if lock_owner == self.config.name {
-            // I hold the lock — renew it
+            // I hold the lock — renew it, but not while my own PostgreSQL
+            // is unobserved (the lease then runs out and fences).
+            if let Some(result) = self.hold_renewal_until_pg_observed().await {
+                return result;
+            }
             let leader = self.cluster.leader.as_ref().unwrap().clone();
             let anchor = LeaseAnchor::now();
             let renewed = self.dcs.update_leader(&leader).await;

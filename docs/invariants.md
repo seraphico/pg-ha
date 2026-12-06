@@ -109,6 +109,7 @@
 - 时间界：旧主最后可写时刻 ≤ 锚点 + TTL − `safety_margin` + ε（ε 为定时器唤醒、写 signal 和标记并 fsync、发 SIGQUIT 的耗时，约 0.1 秒）；多数派最早在锚点 + TTL − δ 抢到锁（δ 为多数派墙钟比旧主快的量），之后还要 Raft 提交、写 `/timeline` 的 pending、promote。所以只要 δ < `safety_margin` − ε 就不会重叠，与 DCS 调用是否返回无关。
 - 参数约束：`ttl ≥ loop_wait + retry_timeout + watchdog.safety_margin`，并且 `retry_timeout ≥ 1`。健康的主库要在租约内完成一轮 HA 周期加一次有界的续锁写（这次写包含等待新的 Raft leader）。静态配置（包括环境变量覆盖后的值和 `bootstrap.dcs`）不满足时拒绝启动；`PATCH` / `PUT /config` 改动 `ttl`、`loop_wait` 或 `retry_timeout` 后不满足时返回 400，配置不写入。动态配置缺省的项按接收请求的节点的静态值计算。
 - 代价：PG 或 DCS 慢到一轮续锁来不及在租约内完成时（例如 docker 配置下 `pg_is_in_recovery()` 接近 5 秒的超时），健康的主库也会被围栏，集群多一次 failover。这是用可用性换 L5。
+- PostgreSQL 无应答：pg-ha 对 PostgreSQL 的每一次调用（连接、启动和认证、每条语句）都有时间上限（连接 5 秒，一次调用共 5 秒；关停时的 CHECKPOINT 取 30 秒与 `shutdown.drain_timeout_secs` 中较小者），超时按该调用原有的错误处理，所以 PostgreSQL 卡死不会再卡住 HA 循环。持锁节点在某个周期里观测不到自己的 PostgreSQL（`pg_is_in_recovery()` 没有回答）时不续锁：这个周期留在原地，每秒重新观测一次，观测成功后立刻续锁。周期仍在上面的租约竞速之内，所以 PostgreSQL 一直不回答时，锁不再被续，租约在最后一次续锁后 `ttl − watchdog.safety_margin` 到期并执行同一个租约到期围栏，围栏时刻、锁到期时刻与此前调用无上限时相同，其他节点在锁到期后接管。短于租约的无应答只推迟一次续锁，不围栏。持锁但本进程还没有租约的节点（例如 pg-ha 重启后锁仍在 DCS 里）没有可等的到期时间，PostgreSQL 无应答时立即按租约到期围栏，不等待。没有这条规则时，调用有了上限后周期会正常结束并一直续锁，卡死的主库永远持有锁，不发生 failover。不持锁的节点不受影响；pause 下照常续锁（pause 下没有租约围栏，等待只会无限持锁）；停库失败（优雅关停或 switchover 的 PG 停不掉，`stop_pending`）以及关停期间的持锁节点也照常续锁：它故意保住锁，免得其他节点在这个 PG 可能仍可写时提升。
 - pause 下豁免：与 pause 下续锁失败保持主库一致（W1，pause 时其他节点不会自动抢锁），租约到期不围栏。
 - 优雅关停（`Ha::graceful_shutdown`，`src/main.rs` 只调用它）：
   1. 收到第一个 SIGTERM / SIGINT 时标记关停：`/primary` 从此 503（H1），pg-ha 不再启动 PG（启动规则），管理命令一律拒绝（`Graceful shutdown in progress; command rejected`）。REST API 在整个关停期间继续服务。
@@ -387,6 +388,7 @@
 
 | 日期 | PR | 说明 |
 |------|----|------|
+| 2026-12-06 | #141 | 1a「leader 租约」新增「PostgreSQL 无应答」一条：对 PostgreSQL 的每次调用都有时间上限；持锁节点观测不到自己的 PostgreSQL 时不续锁（周期留在租约竞速之内，每秒重新观测，成功后立刻续锁），PostgreSQL 一直不回答时由既有租约到期围栏在原来的时刻围栏，短于租约的无应答只推迟一次续锁。此前持锁主库的 PostgreSQL 卡死时，HA 循环因没有上限的调用卡住，既不续锁，租约到期围栏才偶然生效；调用有上限后循环会继续续锁，这条规则把原来的结果（停止续锁、同一时刻围栏、锁到期后 failover）固定为规则。L5 和租约的判定不变。健康检查在 HA 循环停滞时返回 503（`ha_loop_stalled`，见运维指南） |
 | 2026-12-04 | #130 | 关停规则里「不覆盖」一段更正：docker 里容器的 PID 1 现在是 tini，pg-ha 是它的子进程（原写 PID 1 是 pg-ha）；pg-ha 退出时 tini 随之退出，PG 仍与容器一起被杀。不变量本身不变 |
 | 2026-12-03 | #127 | P6 补充并关闭第 9 节登记的两个过渡风险：每个 Raft RPC 带 `x-pg-ha-cluster-id` 和 `x-pg-ha-target-id`，缺头、目标 ID 不是本节点、`cluster_id` 不一致、本节点有 Raft 状态却没有 `cluster_id` 一律 409（目标 ID 先于采纳，丢了数据目录的节点不会采纳 leader 的 `cluster_id`）；服务端 ERROR 每个对端每 30 秒最多一条，客户端先读状态码并记 WARN；启动时与可达对端比对 `cluster_id`，检查本节点地址与成员表一致，数据目录丢失的节点退出。`/raft/identify` 不受这些头约束，仍在 P5 的 mTLS 之后。P5 正文不变 |
 | 2026-12-03 | #125 | 新增 P6（节点身份）：`node_id` 随机生成、写进 `raft_log.wal` 后不再改变；有 Raft 状态却没有有效身份时拒绝启动；`cluster_id` 先落盘再被依赖；全新集群的首次引导由全体节点 ID 中最小的节点通过 `GET /raft/identify` 交换后调用一次 `initialize`，要求所有节点在线且地址集合一致；没有 `cluster_id` 的节点采纳第一个带 `cluster_id` 头的 Raft RPC。P6 与 P5 互补：P5 管谁能连，P6 管连上的是不是对的节点。P5 正文不变。第 9 节登记尚未实现的 RPC 身份检查 |

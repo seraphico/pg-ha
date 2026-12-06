@@ -28,6 +28,9 @@ pub(super) enum OwnEligibility {
 }
 
 /// Cycle result while a node is held after a pg_rewind failure (D5).
+/// How often a lock holder that cannot observe its PostgreSQL tries again.
+const UNOBSERVED_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
 const REWIND_HOLD_RESULT: &str =
     "PostgreSQL stopped after a pg_rewind failure; operator action required (see the ERROR log)";
 
@@ -403,6 +406,54 @@ impl Ha {
     /// successful lock write). Never in pause mode (W1).
     pub(super) fn lease_lost(&self) -> bool {
         !self.is_paused && self.leader_lease.is_none_or(|l| l.is_expired())
+    }
+
+    /// The lock holder could not observe its own PostgreSQL this cycle
+    /// (`pg_is_in_recovery()` got no answer). It must not renew the lock on
+    /// that basis. Pause mode keeps renewing (W1), and so does a holder
+    /// whose PostgreSQL stop failed (graceful shutdown or switchover): it keeps
+    /// the lock on purpose, so that no other node promotes while that
+    /// PostgreSQL may still be writable.
+    pub(super) fn holder_pg_unobserved(&self) -> bool {
+        !self.is_paused
+            && !self.shutting_down
+            && !self.stop_pending
+            && self.postgresql.is_running()
+            && self.postgresql.observed_in_recovery().is_none()
+    }
+
+    /// Do not renew the leader lock while the holder's PostgreSQL is
+    /// unobserved: observe again until it answers, then return so the caller
+    /// renews. The cycle stays inside `run_cycle_bounded`, so if no answer
+    /// comes the lease expires after the last renewal and the existing lease
+    /// fence runs at its usual moment (L5), as it did when the unbounded
+    /// calls blocked the cycle. A glitch shorter than the lease only delays
+    /// one renewal.
+    ///
+    /// Without a lease (this process has not renewed yet, for example right
+    /// after a restart while the lock is still in the DCS) there is no expiry
+    /// to race, so waiting would never end: fence at once instead and return
+    /// the cycle result.
+    pub(super) async fn hold_renewal_until_pg_observed(&mut self) -> Option<CycleResult> {
+        if !self.holder_pg_unobserved() {
+            return None;
+        }
+        if self.leader_lease.is_none() {
+            return Some(self.fence_at_lease_check("renewing the lock").await);
+        }
+        let since = tokio::time::Instant::now();
+        warn!(
+            "Leader lock held but PostgreSQL does not answer; not renewing the lock until it does (the lease expires and fences if it stays silent)"
+        );
+        while self.holder_pg_unobserved() {
+            tokio::time::sleep(UNOBSERVED_RETRY_INTERVAL).await;
+            self.postgresql.observe_recovery().await;
+        }
+        info!(
+            "PostgreSQL answers again after {:?}; renewing the lock",
+            since.elapsed()
+        );
+        None
     }
 
     /// The lease-expiry fence: handled as loss of the lock. standby.signal +

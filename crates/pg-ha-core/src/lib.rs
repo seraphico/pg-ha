@@ -23,6 +23,7 @@ pub mod ha;
 pub mod history;
 pub mod live_wal;
 pub mod peer_http;
+pub(crate) mod pg_conn;
 pub mod postgresql;
 pub mod quorum;
 pub mod standby_cluster;

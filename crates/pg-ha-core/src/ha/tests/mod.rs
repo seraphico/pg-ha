@@ -62,6 +62,8 @@ struct MockDcs {
     leader_write_delay: Mutex<std::time::Duration>,
     /// `ttl()`: the TTL written into the lock.
     lock_ttl: std::sync::atomic::AtomicU64,
+    /// Number of `update_leader` calls (lock renewals), whatever they return.
+    leader_renewals: std::sync::atomic::AtomicUsize,
     /// Number of `touch_member` calls.
     touch_count: std::sync::atomic::AtomicUsize,
     /// Dynamic `/config` value for `get_config_value`.
@@ -94,6 +96,7 @@ impl MockDcs {
             hang_leader_writes: std::sync::atomic::AtomicBool::new(false),
             leader_write_delay: Mutex::new(std::time::Duration::ZERO),
             lock_ttl: std::sync::atomic::AtomicU64::new(30),
+            leader_renewals: std::sync::atomic::AtomicUsize::new(0),
             touch_count: std::sync::atomic::AtomicUsize::new(0),
             config_value: Mutex::new(None),
             fail_config_reads: std::sync::atomic::AtomicBool::new(false),
@@ -128,6 +131,7 @@ impl MockDcs {
             hang_leader_writes: std::sync::atomic::AtomicBool::new(false),
             leader_write_delay: Mutex::new(std::time::Duration::ZERO),
             lock_ttl: std::sync::atomic::AtomicU64::new(30),
+            leader_renewals: std::sync::atomic::AtomicUsize::new(0),
             touch_count: std::sync::atomic::AtomicUsize::new(0),
             config_value: Mutex::new(None),
             fail_config_reads: std::sync::atomic::AtomicBool::new(false),
@@ -254,6 +258,8 @@ impl DcsAdapter for MockDcs {
     }
 
     async fn update_leader(&self, leader: &Leader) -> Result<bool> {
+        self.leader_renewals
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.leader_write_latency().await;
         self.leader_writes_fail()?;
         let held = self.leader_held_by.lock().unwrap();
@@ -672,6 +678,18 @@ fn leader_cluster(leader: &str, other: &str) -> Cluster {
         members: vec![running_member(leader, 100), running_member(other, 50)],
         ..Default::default()
     }
+}
+
+/// `leader_cluster` with the pause flag set: the lock holder keeps renewing
+/// under pause (W1), so a cycle driven through `run_cycle_bounded` reaches the
+/// decision after the renewal even when PostgreSQL cannot be observed.
+fn paused_leader_cluster(leader: &str, other: &str) -> Cluster {
+    let mut cluster = leader_cluster(leader, other);
+    cluster.config = Some(crate::cluster::ClusterConfig {
+        version: 1,
+        data: HashMap::from([("pause".to_string(), serde_json::json!(true))]),
+    });
+    cluster
 }
 
 fn lock_held_by(dcs: &MockDcs) -> Option<String> {
@@ -1701,6 +1719,85 @@ async fn silent_pg_port() -> u16 {
         }
     });
     port
+}
+
+/// A PostgreSQL stand-in on a local port: every connection is dropped at
+/// once while `answering` is false (a glitch), and once it is true the
+/// server completes the startup and answers every simple query with one
+/// text row starting with `f` (so `pg_is_in_recovery()` is false).
+async fn flaky_pg_port() -> (u16, Arc<std::sync::atomic::AtomicBool>) {
+    use std::sync::atomic::Ordering;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    fn msg(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut m = vec![tag];
+        m.extend_from_slice(&(body.len() as u32 + 4).to_be_bytes());
+        m.extend_from_slice(body);
+        m
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let answering = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = answering.clone();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            if !flag.load(Ordering::SeqCst) {
+                continue; // dropped
+            }
+            tokio::spawn(async move {
+                let mut head = [0u8; 8];
+                if stream.read_exact(&mut head).await.is_err() {
+                    return;
+                }
+                let mut rest = u32::from_be_bytes(head[..4].try_into().unwrap()) as usize - 8;
+                if head[4..] == [0x04, 0xd2, 0x16, 0x2f] {
+                    // SSLRequest: refuse, the startup message follows.
+                    stream.write_all(b"N").await.unwrap();
+                    let mut len = [0u8; 4];
+                    if stream.read_exact(&mut len).await.is_err() {
+                        return;
+                    }
+                    rest = u32::from_be_bytes(len) as usize - 4;
+                }
+                let mut startup = vec![0u8; rest];
+                if stream.read_exact(&mut startup).await.is_err() {
+                    return;
+                }
+                let mut out = msg(b'R', &0u32.to_be_bytes());
+                out.extend(msg(b'Z', b"I"));
+                stream.write_all(&out).await.unwrap();
+                loop {
+                    let mut tag = [0u8; 1];
+                    if stream.read_exact(&mut tag).await.is_err() || tag[0] == b'X' {
+                        return;
+                    }
+                    let mut len = [0u8; 4];
+                    stream.read_exact(&mut len).await.unwrap();
+                    let mut body = vec![0u8; u32::from_be_bytes(len) as usize - 4];
+                    stream.read_exact(&mut body).await.unwrap();
+                    // Two text columns: `pg_is_in_recovery()` reads the first,
+                    // the WAL status query reads both.
+                    let mut desc = 2u16.to_be_bytes().to_vec();
+                    for name in [&b"a\0"[..], &b"b\0"[..]] {
+                        desc.extend_from_slice(name);
+                        desc.extend_from_slice(&[
+                            0, 0, 0, 0, 0, 0, 0, 0, 0, 25, 255, 255, 255, 255, 255, 255, 0, 0,
+                        ]);
+                    }
+                    let mut row = 2u16.to_be_bytes().to_vec();
+                    for v in [&b"f"[..], &b"000000010000000000000001"[..]] {
+                        row.extend_from_slice(&(v.len() as u32).to_be_bytes());
+                        row.extend_from_slice(v);
+                    }
+                    let mut out = msg(b'T', &desc);
+                    out.extend(msg(b'D', &row));
+                    out.extend(msg(b'C', b"SELECT 1\0"));
+                    out.extend(msg(b'Z', b"I"));
+                    stream.write_all(&out).await.unwrap();
+                }
+            });
+        }
+    });
+    (port, answering)
 }
 
 fn pid_file_exists(dir: &std::path::Path) -> bool {

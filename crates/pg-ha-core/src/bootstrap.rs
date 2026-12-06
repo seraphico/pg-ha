@@ -20,6 +20,7 @@ use crate::cluster::{Cluster, Member};
 use crate::config::{BootstrapConfig, Config, InitdbOption};
 use crate::dcs::DcsAdapter;
 use crate::error::{Error, Result};
+use crate::pg_conn::{PG_CONNECTION_TIMEOUT, connect_pg};
 use crate::postgresql::Postgresql;
 use crate::standby_config;
 
@@ -267,17 +268,11 @@ impl<'a> Bootstrap<'a> {
         info!(count = statements.len(), "Running post-bootstrap SQL");
 
         let connstr = self.postgresql.connection_string();
-        let (client, connection) = tokio_postgres::connect(&connstr, tokio_postgres::NoTls)
+        // One bound for the whole script, as the connection task had before
+        // (30 s): a PostgreSQL that stops answering cannot hold bootstrap.
+        let client = connect_pg(&connstr, PG_CONNECTION_TIMEOUT)
             .await
             .map_err(|e| Error::Postgres(format!("Post-bootstrap SQL connect failed: {e}")))?;
-
-        tokio::spawn(async move {
-            match tokio::time::timeout(std::time::Duration::from_secs(30), connection).await {
-                Ok(Err(e)) => warn!("Post-bootstrap SQL connection closed: {e}"),
-                Err(_) => warn!("Post-bootstrap SQL connection task timed out, cancelling"),
-                Ok(Ok(())) => {}
-            }
-        });
 
         for sql in statements {
             info!(sql = %sql, "Executing post-bootstrap SQL");

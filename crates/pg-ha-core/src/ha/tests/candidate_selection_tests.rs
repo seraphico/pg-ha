@@ -669,9 +669,14 @@ async fn test_lock_holder_with_unobserved_state_does_not_claim_primary() {
     let dcs = Arc::new(MockDcs::with_leader("test_node"));
     let (mut ha, dir) =
         identity_test_ha("test_node", "id-leader-unknown", dcs.clone(), None, false);
-    ha.cluster = leader_cluster("test_node", "node2");
+    // Through the bounded entry point, under pause: a lock holder that cannot
+    // observe PostgreSQL waits for an answer before renewing, unless it is
+    // paused (then it renews and reaches the decision below).
+    dcs.set_cluster(paused_leader_cluster("test_node", "node2"));
 
-    let result = ha.process_healthy_cluster().await;
+    let result = tokio::time::timeout(std::time::Duration::from_secs(30), ha.run_cycle_bounded())
+        .await
+        .expect("the cycle ended");
 
     assert!(
         matches!(result, CycleResult::Error(ref m) if m.contains("not acting as primary")),

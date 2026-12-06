@@ -1,5 +1,6 @@
 use super::*;
 use crate::config::ConnectionParams;
+use crate::pg_conn::PG_CONNECTION_TIMEOUT;
 use proptest::prelude::*;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -992,43 +993,26 @@ fn test_pg_connection_timeout_defined_and_reasonable() {
 #[test]
 fn test_all_connection_methods_use_timeout_pattern() {
     let source = include_str!("postgresql.rs");
-
-    // All methods that spawn a connection task
-    let methods_with_connection_spawn =
-        ["health_check", "is_in_recovery", "wal_status", "checkpoint"];
-
-    // The timeout pattern that must appear in each method's spawned task
+    let helper = include_str!("pg_conn.rs");
+    // The timeout pattern lives in the one connect helper and covers the
+    // connection task of every method.
     let timeout_pattern = "tokio::time::timeout(PG_CONNECTION_TIMEOUT, connection)";
-
-    // Count occurrences of the timeout pattern in the source
-    let timeout_count = source.matches(timeout_pattern).count();
-
-    // There should be at least 4 occurrences (one per method)
-    assert!(
-        timeout_count >= 4,
-        "Expected at least 4 occurrences of timeout pattern \
-             '{}' in postgresql.rs, found {}. \
-             Bug condition: without timeout, connection tasks accumulate without bound.",
-        timeout_pattern,
-        timeout_count
+    assert_eq!(
+        helper.matches(timeout_pattern).count(),
+        1,
+        "pg_conn.rs must bound the connection task"
     );
-
-    // Verify each method exists and contains tokio::spawn
-    for method in &methods_with_connection_spawn {
+    assert_eq!(
+        production(source).matches(timeout_pattern).count(),
+        0,
+        "postgresql.rs must not spawn connection tasks of its own"
+    );
+    for method in ["health_check", "is_in_recovery", "wal_status", "checkpoint"] {
         assert!(
             source.contains(&format!("pub async fn {method}")),
-            "Method '{}' not found in postgresql.rs",
-            method
+            "Method '{method}' not found in postgresql.rs"
         );
     }
-
-    // Verify the spawn pattern exists (connection tasks are spawned)
-    let spawn_count = source.matches("tokio::spawn(async move {").count();
-    assert!(
-        spawn_count >= 4,
-        "Expected at least 4 tokio::spawn calls for connection tasks, found {}",
-        spawn_count
-    );
 }
 
 /// **Property 1: Bug Condition** - PG Connection Tasks Accumulate Without Bound
@@ -1183,40 +1167,16 @@ async fn test_timeout_wrapped_tasks_do_not_accumulate() {
 /// normal queries complete without any timeout pressure.
 #[test]
 fn test_timeout_wraps_connection_not_query() {
-    let source = include_str!("postgresql.rs");
-
-    // Only check the production code (before the `#[cfg(test)] mod tests`
-    // block). Split on the module marker, not a bare `#[cfg(test)]`, so
-    // test-only `#[cfg(test)]` items earlier in the file are still counted
-    // as production code here.
-    let prod_code = source
-        .split("#[cfg(test)]\nmod tests")
-        .next()
-        .unwrap_or(source);
-
-    // The timeout pattern wraps `connection`, not `client`
-    let timeout_wraps_connection = "tokio::time::timeout(PG_CONNECTION_TIMEOUT, connection)";
-
-    // Verify timeout is on `connection` (the background maintenance future)
-    assert!(
-        prod_code.contains(timeout_wraps_connection),
-        "Timeout must wrap the `connection` future, not the query. \
-             Preservation: queries use `client` which is separate from `connection`."
-    );
-
-    // Verify NO timeout wrapping on query calls in production code
-    assert!(
-        !prod_code.contains("timeout(PG_CONNECTION_TIMEOUT, client"),
-        "PRESERVATION VIOLATION: timeout must NOT wrap client/query operations. \
-             Queries use `client` which is separate from the `connection` future."
-    );
-    assert!(
-        !prod_code.contains("timeout(PG_CONNECTION_TIMEOUT, simple_query"),
-        "PRESERVATION VIOLATION: timeout must NOT wrap simple_query operations."
-    );
-
-    // Verify the query methods all use `client.simple_query(...)` directly
-    // (without any timeout wrapper on the query itself)
+    let helper = production(include_str!("pg_conn.rs"));
+    let prod_code = production(include_str!("postgresql.rs"));
+    // The driver task is bounded by PG_CONNECTION_TIMEOUT; statements by the
+    // deadline of the call, inside the client wrapper.
+    assert!(helper.contains("tokio::time::timeout(PG_CONNECTION_TIMEOUT, connection)"));
+    assert!(helper.contains("timeout_at(self.deadline, self.client.simple_query(sql))"));
+    assert!(helper.contains("timeout_at(self.deadline, self.client.batch_execute(sql))"));
+    // postgresql.rs only ever holds the wrapper, never a raw client.
+    assert!(!prod_code.contains("tokio_postgres::Client"));
+    assert!(!prod_code.contains("timeout(PG_CONNECTION_TIMEOUT, client"));
     let methods_and_queries = [
         ("health_check", "SELECT 1"),
         ("is_in_recovery", "pg_is_in_recovery"),
@@ -1225,10 +1185,7 @@ fn test_timeout_wraps_connection_not_query() {
     for (method, query_fragment) in &methods_and_queries {
         assert!(
             prod_code.contains(query_fragment),
-            "Method '{}' should contain query fragment '{}' — \
-                 queries execute directly via client without timeout interference.",
-            method,
-            query_fragment
+            "Method '{method}' should contain query fragment '{query_fragment}'"
         );
     }
 }
@@ -1242,28 +1199,15 @@ fn test_timeout_wraps_connection_not_query() {
 /// This ensures normal PG responses don't trigger spurious warnings.
 #[test]
 fn test_normal_completion_branch_is_silent() {
-    let source = include_str!("postgresql.rs");
-
-    // The Ok(Ok(())) branch in the timeout match should be silent (no log)
-    // Pattern: `Ok(Ok(())) => {}`
-    let silent_success_pattern = "Ok(Ok(())) => {}";
-    let silent_count = source.matches(silent_success_pattern).count();
-
-    assert!(
-        silent_count >= 4,
-        "Expected at least 4 silent Ok(Ok(())) branches (one per connection method), \
-             found {}. Preservation: normal PG responses should not trigger any warning \
-             or debug log — the connection simply completed successfully.",
-        silent_count
+    let source = production(include_str!("pg_conn.rs"));
+    assert_eq!(
+        source.matches("Ok(Ok(())) => {}").count(),
+        1,
+        "normal completion of the connection task logs nothing"
     );
-
-    // Verify the timeout arm logs a warning (only on timeout, not on success)
-    let warn_in_timeout = source.matches("timed out").count();
     assert!(
-        warn_in_timeout >= 4,
-        "Expected at least 4 timeout warning messages (one per method), found {}. \
-             Only timeout triggers a warning; normal completion is silent.",
-        warn_in_timeout
+        source.contains("Err(_) => warn!(\"PG connection task timed out after"),
+        "only a timeout of the connection task warns"
     );
 }
 
@@ -1447,43 +1391,110 @@ async fn test_connection_refused_returns_error_promptly() {
 /// The check pairs connects with timeout-wrapped spawns instead of pinning a
 /// fixed method count, so adding a new query method does not break it as long
 /// as the new method follows the pattern.
-#[test]
-fn test_all_methods_follow_same_preservation_pattern() {
-    let source = include_str!("postgresql.rs");
-
-    // Only check the production code (before the `#[cfg(test)] mod tests`
-    // block). Split on the module marker, not a bare `#[cfg(test)]`, so
-    // test-only `#[cfg(test)]` items earlier in the file are still counted
-    // as production code here.
-    let prod_code = source
+/// Production source of every non-test Rust file of the workspace
+/// (`crates/*/src`, `src`), with the `#[cfg(test)]` module cut off.
+fn workspace_production_sources() -> Vec<(String, String)> {
+    fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if path
+                    .file_name()
+                    .is_some_and(|n| n != "tests" && n != "target")
+                {
+                    walk(&path, out);
+                }
+            } else if path.extension().is_some_and(|e| e == "rs")
+                && !path
+                    .file_name()
+                    .is_some_and(|n| n.to_string_lossy().ends_with("_tests.rs"))
+            {
+                out.push(path);
+            }
+        }
+    }
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut files = Vec::new();
+    walk(&root.join("src"), &mut files);
+    walk(&root.join("crates"), &mut files);
+    let sources: Vec<_> = files
+        .into_iter()
+        .filter_map(|f| {
+            let text = std::fs::read_to_string(&f).ok()?;
+            let cut = text.find("#[cfg(test)]\nmod ").unwrap_or(text.len());
+            Some((f.display().to_string(), text[..cut].to_owned()))
+        })
+        .collect();
+    assert!(sources.len() > 20, "found {} source files", sources.len());
+    sources
+}
+fn production(source: &str) -> &str {
+    source
         .split("#[cfg(test)]\nmod tests")
         .next()
-        .unwrap_or(source);
-
-    // Each method should have exactly this structure:
-    // 1. tokio_postgres::connect(...) → (client, connection)
-    // 2. tokio::spawn with timeout wrapping connection
-    // 3. client.simple_query(...) for the actual query (outside spawn)
-
-    let connect_pattern = "tokio_postgres::connect(&connstr, tokio_postgres::NoTls)";
-    let spawn_timeout_pattern = "tokio::spawn(async move {\n            match tokio::time::timeout(PG_CONNECTION_TIMEOUT, connection)";
-
-    let connect_count = prod_code.matches(connect_pattern).count();
-    let spawn_timeout_count = prod_code.matches(spawn_timeout_pattern).count();
-
-    // At least the original four query methods must still use this pattern.
-    assert!(
-        connect_count >= 4,
-        "Expected at least 4 PG connect calls (health_check, is_in_recovery, \
-             wal_status, checkpoint), found {connect_count}."
-    );
-
-    // Every connect must be paired with a timeout-wrapped connection task.
+        .unwrap_or(source)
+}
+/// Every PostgreSQL connection of pg-ha goes through `pg_conn::connect_pg`:
+/// no file outside `pg_conn.rs` connects with tokio-postgres directly, so no
+/// connection can skip the connect timeout, the statement deadline or the
+/// bounded driver task. Scans the production code of the whole workspace, so
+/// a new file cannot slip past.
+#[test]
+fn test_all_methods_follow_same_preservation_pattern() {
+    for (file, code) in workspace_production_sources() {
+        if file.ends_with("pg_conn.rs") {
+            continue;
+        }
+        for forbidden in [
+            "tokio_postgres::connect(",
+            ".connect(tokio_postgres::NoTls)",
+            "tokio_postgres::Client",
+        ] {
+            assert!(
+                !code.contains(forbidden),
+                "{file} uses `{forbidden}` outside pg_conn.rs: use connect_pg"
+            );
+        }
+    }
+    let postgresql = production(include_str!("postgresql.rs"));
+    let bootstrap = production(include_str!("bootstrap.rs"));
+    // The nine former connect sites of postgresql.rs and the one of
+    // bootstrap.rs, each passing the bound of its call.
     assert_eq!(
-        connect_count, spawn_timeout_count,
-        "Found {connect_count} PG connect calls but {spawn_timeout_count} spawn+timeout \
-             patterns. Each method must follow the preservation pattern: \
-             connect → spawn with timeout → query via client."
+        postgresql.matches("connect_pg(&connstr, ").count(),
+        9,
+        "postgresql.rs: every PostgreSQL call opens its connection with connect_pg and a limit"
+    );
+    assert_eq!(
+        postgresql.matches("connect_pg(").count(),
+        postgresql.matches("connect_pg(&connstr, ").count(),
+        "no connect_pg call without a limit"
+    );
+    assert_eq!(
+        bootstrap
+            .matches("connect_pg(&connstr, PG_CONNECTION_TIMEOUT)")
+            .count(),
+        1
+    );
+    // The helper itself: one connect, bounded from outside, one driver task.
+    let helper = production(include_str!("pg_conn.rs"));
+    assert_eq!(
+        helper
+            .matches("config.connect(tokio_postgres::NoTls)")
+            .count(),
+        1
+    );
+    assert!(helper.contains("tokio::time::timeout(setup, config.connect("));
+    assert!(helper.contains("config.connect_timeout(setup)"));
+    assert_eq!(helper.matches("tokio::spawn(async move {").count(), 1);
+    assert_eq!(
+        helper
+            .matches("tokio::time::timeout(PG_CONNECTION_TIMEOUT, connection)")
+            .count(),
+        1
     );
 }
 
@@ -1939,4 +1950,130 @@ async fn real_pg_current_synchronous_standby_names_is_verbatim() {
         .expect("reload");
     drop(admin);
     let _ = conn_task.await;
+}
+// ─────────────── Every PostgreSQL call is bounded (hung PostgreSQL) ───────────────
+/// A TCP port that accepts connections and never answers: what the kernel
+/// does for a postmaster stopped with SIGSTOP.
+async fn silent_listener() -> u16 {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            held.push(stream);
+        }
+    });
+    port
+}
+/// A port that completes the startup (authentication ok, ready for query)
+/// and then never answers a statement: a backend stuck on I/O.
+async fn startup_only_listener() -> u16 {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf).await;
+            let _ = stream
+                .write_all(b"R\0\0\0\x08\0\0\0\0K\0\0\0\x0c\0\0\0\x01\0\0\0\x02Z\0\0\0\x05I")
+                .await;
+            held.push(stream);
+        }
+    });
+    port
+}
+fn pg_on(port: u16) -> Postgresql {
+    let mut config = test_config();
+    config.port = port;
+    config.listen = "127.0.0.1".to_string();
+    Postgresql::new(config)
+}
+/// Runs `call` and returns how long (virtual time) it took; it must fail.
+async fn failing_call_takes<T>(call: impl std::future::Future<Output = Result<T>>) -> Duration {
+    let start = tokio::time::Instant::now();
+    assert!(call.await.is_err(), "a call to a hung PostgreSQL must fail");
+    start.elapsed()
+}
+#[tokio::test(start_paused = true)]
+async fn connect_helper_returns_within_the_connect_bound_when_the_server_never_answers() {
+    let port = silent_listener().await;
+    let connstr = pg_on(port).connection_string();
+    let start = tokio::time::Instant::now();
+    let result = crate::pg_conn::connect_pg(&connstr, Duration::from_secs(60)).await;
+    assert!(matches!(
+        result,
+        Err(crate::pg_conn::PgCallError::Timeout(t)) if t == Duration::from_secs(5)
+    ));
+    assert_eq!(start.elapsed(), Duration::from_secs(5));
+}
+#[tokio::test(start_paused = true)]
+async fn connect_helper_never_waits_longer_than_the_call_limit() {
+    let port = silent_listener().await;
+    let connstr = pg_on(port).connection_string();
+    let start = tokio::time::Instant::now();
+    assert!(
+        crate::pg_conn::connect_pg(&connstr, Duration::from_secs(2))
+            .await
+            .is_err()
+    );
+    assert_eq!(start.elapsed(), Duration::from_secs(2));
+}
+/// Real time: the startup handshake needs real I/O, which a paused clock
+/// would race.
+#[tokio::test]
+async fn statements_share_the_deadline_of_the_call_that_opened_the_connection() {
+    let port = startup_only_listener().await;
+    let connstr = pg_on(port).connection_string();
+    let limit = Duration::from_millis(800);
+    let start = std::time::Instant::now();
+    let client = crate::pg_conn::connect_pg(&connstr, limit)
+        .await
+        .expect("startup completes");
+    let err = client.simple_query("SELECT 1").await.unwrap_err();
+    assert!(
+        matches!(err, crate::pg_conn::PgCallError::Timeout(_)),
+        "{err}"
+    );
+    let spent = start.elapsed();
+    assert!(spent >= limit && spent < limit * 4, "{spent:?}");
+    // The deadline is spent: the next statement fails at once.
+    let before = std::time::Instant::now();
+    assert!(client.simple_query("SELECT 2").await.is_err());
+    assert!(before.elapsed() < Duration::from_millis(100));
+}
+#[tokio::test(start_paused = true)]
+async fn the_password_is_not_in_a_connection_error() {
+    let mut config = test_config();
+    config.superuser.password = Some("s3cr3t pa ss".to_string());
+    config.port = silent_listener().await;
+    let pg = Postgresql::new(config);
+    let err = pg.health_check().await.unwrap_err().to_string();
+    assert!(!err.contains("s3cr3t"), "{err}");
+}
+/// Every method that talks to PostgreSQL returns, with an error, when the
+/// server accepts and never answers (connect hangs) and when it answers the
+/// startup but never a statement. These were unbounded before.
+#[tokio::test(start_paused = true)]
+async fn every_postgres_call_returns_when_the_server_never_answers() {
+    for port in [silent_listener().await, startup_only_listener().await] {
+        let pg = pg_on(port);
+        let bound = Duration::from_secs(5);
+        assert_eq!(failing_call_takes(pg.health_check()).await, bound);
+        assert_eq!(failing_call_takes(pg.is_in_recovery()).await, bound);
+        assert_eq!(failing_call_takes(pg.primary_timeline()).await, bound);
+        assert_eq!(failing_call_takes(pg.wal_status()).await, bound);
+        assert_eq!(failing_call_takes(pg.replication_status()).await, bound);
+        assert_eq!(
+            failing_call_takes(pg.set_synchronous_standby_names("")).await,
+            bound
+        );
+        assert_eq!(
+            failing_call_takes(pg.checkpoint(Duration::from_secs(3))).await,
+            Duration::from_secs(3)
+        );
+        assert_eq!(failing_call_takes(pg.replay_point()).await, bound);
+        assert!(failing_call_takes(pg.current_synchronous_standby_names()).await <= bound);
+    }
 }
