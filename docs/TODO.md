@@ -151,7 +151,7 @@ pg-ha 明确不支持外部 DCS，保留 failsafe 只会误导，故移除。
 
 ### 5. Proxy 连接池
 
-**现状**：`crates/pg-ha-proxy` 在健康检查（HEAD `/primary`、HEAD `/replica`，fall/rise，标记 down 时断开已有会话，默认每后端 300 连接）之后，仍是 accept → connect → 双向拷贝。没有 PgBouncer 式的事务级连接复用。  
+**现状**：`crates/pg-ha-proxy` 在健康检查（HEAD `/primary`、HEAD `/replica`，fall/rise，标记 down 或后端离开成员列表时断开已有会话，默认每后端 300 连接）之后，仍是 accept → connect → 双向拷贝。没有 PgBouncer 式的事务级连接复用。  
 **目标**：支持连接复用，降低后端连接数。若前面已经有 PgBouncer，可降为 P2。
 
 **相关文件**：

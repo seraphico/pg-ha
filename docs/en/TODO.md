@@ -151,7 +151,7 @@ See the P3 decision record in [invariants.md](invariants.md).
 
 ### 5. Proxy connection pool
 
-**Now**: after health checks (`HEAD /primary` and `HEAD /replica`, fall/rise, sessions are dropped on mark-down, default 300 connections per backend), `crates/pg-ha-proxy` is still accept, connect, and copy both ways. There is no PgBouncer-style transaction-level connection reuse.  
+**Now**: after health checks (`HEAD /primary` and `HEAD /replica`, fall/rise, sessions are dropped on mark-down or when the backend leaves the member list, default 300 connections per backend), `crates/pg-ha-proxy` is still accept, connect, and copy both ways. There is no PgBouncer-style transaction-level connection reuse.  
 **Goal**: connection reuse to cut the number of backend connections. If a PgBouncer already sits in front, this can drop to P2.
 
 **Related files**:
