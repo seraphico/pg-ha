@@ -5,7 +5,8 @@
 //! - RO port: round-robin across healthy replicas (health check via HTTP GET /replica)
 //! - Active health checks every `inter` interval
 //! - fall/rise logic: mark down after N consecutive failures, up after N successes
-//! - on-marked-down: shutdown active sessions to failed backends
+//! - on-marked-down: shutdown active sessions to failed backends, and to
+//!   backends that leave the member list
 //! - maxconn: limit concurrent connections per backend
 //!
 //! Uses tokio TCP for accept/connect and bidirectional byte piping.
@@ -228,8 +229,21 @@ impl PgProxy {
         }
 
         // Remove backends no longer in the cluster
+        // Their sessions must be told to stop first: dropping the sender
+        // without a signal would leave a session to a vanished host attached
+        // until the kernel gives up on the socket.
         let names: Vec<String> = backends.iter().map(|b| b.name.clone()).collect();
-        health.retain(|name, _| names.contains(name));
+        let shutdown_on_down = self.health_config.shutdown_on_down;
+        health.retain(|name, backend| {
+            if names.contains(name) {
+                return true;
+            }
+            if shutdown_on_down {
+                warn!(node = %name, "Backend removed from the member list; shutting down its sessions");
+                let _ = backend.shutdown_tx.send(true);
+            }
+            false
+        });
     }
 
     /// Start the proxy with health checking
@@ -575,6 +589,22 @@ async fn run_listener(
     }
 }
 
+/// Resolves when the session must end: the backend was marked DOWN or removed
+/// (`true` sent), or the sender is gone. A closed channel is a shutdown, not
+/// something to retry: `changed()` would return `Err` at once on every call.
+///
+/// The value is not checked before the first `changed()`. It stays `true`
+/// after a DOWN, and a session that starts after the backend is UP again must
+/// not be ended by that old value; every later DOWN or removal sends again,
+/// which counts as a change.
+async fn wait_for_shutdown(shutdown_rx: &mut watch::Receiver<bool>) {
+    loop {
+        if shutdown_rx.changed().await.is_err() || *shutdown_rx.borrow() {
+            return;
+        }
+    }
+}
+
 /// Handle a single proxied connection with maxconn and shutdown-on-down support
 #[allow(clippy::too_many_arguments)]
 async fn handle_connection(
@@ -677,19 +707,11 @@ async fn handle_connection(
                     debug!(%client_addr, "Backend→Client closed: {e}");
                 }
             }
-            _ = async {
-                // Wait for shutdown signal
-                loop {
-                    shutdown_rx.changed().await.ok();
-                    if *shutdown_rx.borrow() {
-                        break;
-                    }
-                }
-            } => {
+            _ = wait_for_shutdown(&mut shutdown_rx) => {
                 info!(
                     %client_addr,
                     backend = %backend_name,
-                    "Shutting down session: backend marked DOWN"
+                    "Shutting down session: backend marked DOWN or removed"
                 );
             }
         }
@@ -1685,5 +1707,184 @@ mod tests {
              and backend_to_client as separate select! arms. This causes TCP half-close \
              truncation. Use tokio::join! to wait for both directions to complete."
         );
+    }
+
+    // ── Session shutdown on DOWN, removal and a closed channel ──
+
+    /// A backend that accepts connections and keeps them open, echoing nothing.
+    async fn silent_backend() -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+        addr
+    }
+
+    fn primary_backend(name: &str, addr: SocketAddr) -> PgBackend {
+        PgBackend {
+            addr,
+            name: name.to_string(),
+            is_primary: true,
+            is_healthy: true,
+            api_url: format!("http://{name}.invalid:8008"),
+        }
+    }
+
+    /// Proxy with `names` registered as healthy primaries (the health checker
+    /// is not running, so the HA loop's state is used as is).
+    async fn proxy_with(shutdown_on_down: bool, backends: Vec<PgBackend>) -> PgProxy {
+        let config = HealthCheckConfig {
+            shutdown_on_down,
+            ..HealthCheckConfig::default()
+        };
+        let proxy = PgProxy::with_health_client(
+            "127.0.0.1:0".parse().unwrap(),
+            "127.0.0.1:0".parse().unwrap(),
+            config,
+            reqwest::Client::new(),
+        );
+        proxy.update_backends(backends).await;
+        proxy
+    }
+
+    /// Open one client session through `handle_connection`; returns the client
+    /// socket and the session task.
+    async fn open_session(
+        proxy: &PgProxy,
+        shutdown_on_down: bool,
+    ) -> (TcpStream, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).await.unwrap();
+        let (server_side, client_addr) = listener.accept().await.unwrap();
+        let upstream = proxy.upstream.clone();
+        let health = proxy.health_state.clone();
+        let task = tokio::spawn(async move {
+            let _ = handle_connection(
+                server_side,
+                client_addr,
+                upstream,
+                health,
+                ProxyMode::ReadWrite,
+                0,
+                300,
+                shutdown_on_down,
+            )
+            .await;
+        });
+        // Let the session connect to the backend and start piping.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!task.is_finished(), "session should be live");
+        (client, task)
+    }
+
+    async fn assert_ends(task: tokio::task::JoinHandle<()>, what: &str) {
+        let r = tokio::time::timeout(Duration::from_secs(2), task).await;
+        assert!(r.is_ok(), "session did not end within 2s: {what}");
+    }
+
+    async fn assert_stays_live(task: &mut tokio::task::JoinHandle<()>, what: &str) {
+        let r = tokio::time::timeout(Duration::from_millis(300), &mut *task).await;
+        assert!(r.is_err(), "session ended unexpectedly: {what}");
+    }
+
+    #[tokio::test]
+    async fn test_update_backends_removal_ends_live_session() {
+        let addr = silent_backend().await;
+        let other = silent_backend().await;
+        let proxy = proxy_with(
+            true,
+            vec![primary_backend("n1", addr), primary_backend("n2", other)],
+        )
+        .await;
+        let (_client, mut task) = open_session(&proxy, true).await;
+        assert_stays_live(&mut task, "backend still in the member list").await;
+
+        // n1 vanishes from the member list before any probe marked it DOWN.
+        proxy
+            .update_backends(vec![primary_backend("n2", other)])
+            .await;
+        assert_ends(task, "backend removed from the member list").await;
+    }
+
+    #[tokio::test]
+    async fn test_update_backends_removal_keeps_sessions_of_other_backends() {
+        let addr = silent_backend().await;
+        let other = silent_backend().await;
+        let proxy = proxy_with(
+            true,
+            vec![primary_backend("n1", addr), primary_backend("n2", other)],
+        )
+        .await;
+        let (_client, mut task) = open_session(&proxy, true).await;
+        proxy
+            .update_backends(vec![primary_backend("n1", addr)])
+            .await;
+        assert_stays_live(&mut task, "a different backend was removed").await;
+    }
+
+    #[tokio::test]
+    async fn test_update_backends_removal_with_shutdown_on_down_false_keeps_session() {
+        let addr = silent_backend().await;
+        let proxy = proxy_with(false, vec![primary_backend("n1", addr)]).await;
+        let (_client, mut task) = open_session(&proxy, false).await;
+        proxy.update_backends(vec![]).await;
+        assert_stays_live(&mut task, "shutdown_on_down=false").await;
+    }
+
+    #[tokio::test]
+    async fn test_wait_for_shutdown_returns_when_sender_dropped() {
+        let (tx, mut rx) = watch::channel(false);
+        drop(tx);
+        let r = tokio::time::timeout(Duration::from_secs(1), wait_for_shutdown(&mut rx)).await;
+        assert!(r.is_ok(), "closed channel must count as shutdown");
+    }
+
+    #[tokio::test]
+    async fn test_session_ends_when_backend_sender_dropped_without_signal() {
+        let addr = silent_backend().await;
+        let proxy = proxy_with(true, vec![primary_backend("n1", addr)]).await;
+        let (_client, task) = open_session(&proxy, true).await;
+        // Drop the sender without sending: the old waiter spun here forever.
+        proxy.health_state.write().await.clear();
+        assert_ends(task, "sender dropped").await;
+    }
+
+    #[tokio::test]
+    async fn test_wait_for_shutdown_ignores_stale_true_and_ends_on_next_signal() {
+        // DOWN leaves the value `true`; the backend then comes back UP.
+        let (tx, _rx) = watch::channel(false);
+        tx.send(true).unwrap();
+        let mut rx = tx.subscribe();
+        let mut waiter = Box::pin(wait_for_shutdown(&mut rx));
+        let r = tokio::time::timeout(Duration::from_millis(200), &mut waiter).await;
+        assert!(r.is_err(), "stale true must not end a new session");
+        // The next DOWN (or removal) sends true again and must end it.
+        tx.send(true).unwrap();
+        let r = tokio::time::timeout(Duration::from_secs(1), &mut waiter).await;
+        assert!(r.is_ok(), "next DOWN must end the session");
+    }
+
+    #[tokio::test]
+    async fn test_session_after_down_and_up_is_kept_then_ended_by_removal() {
+        let addr = silent_backend().await;
+        let proxy = proxy_with(true, vec![primary_backend("n1", addr)]).await;
+        // Simulate a DOWN that ended a session: the value stays `true`.
+        {
+            let health = proxy.health_state.read().await;
+            let tx = &health["n1"].shutdown_tx;
+            let _old_session = tx.subscribe();
+            tx.send(true).unwrap();
+            assert!(*tx.borrow());
+        }
+        // Backend is UP again (still in the map and selectable): new session.
+        let (_client, mut task) = open_session(&proxy, true).await;
+        assert_stays_live(&mut task, "session started after DOWN then UP").await;
+        proxy.update_backends(vec![]).await;
+        assert_ends(task, "removal after a DOWN/UP cycle").await;
     }
 }
