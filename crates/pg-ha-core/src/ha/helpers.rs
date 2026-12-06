@@ -429,9 +429,17 @@ impl Ha {
     /// fence runs at its usual moment (L5), as it did when the unbounded
     /// calls blocked the cycle. A glitch shorter than the lease only delays
     /// one renewal.
-    pub(super) async fn hold_renewal_until_pg_observed(&mut self) {
+    ///
+    /// Without a lease (this process has not renewed yet, for example right
+    /// after a restart while the lock is still in the DCS) there is no expiry
+    /// to race, so waiting would never end: fence at once instead and return
+    /// the cycle result.
+    pub(super) async fn hold_renewal_until_pg_observed(&mut self) -> Option<CycleResult> {
         if !self.holder_pg_unobserved() {
-            return;
+            return None;
+        }
+        if self.leader_lease.is_none() {
+            return Some(self.fence_at_lease_check("renewing the lock").await);
         }
         let since = tokio::time::Instant::now();
         warn!(
@@ -445,6 +453,7 @@ impl Ha {
             "PostgreSQL answers again after {:?}; renewing the lock",
             since.elapsed()
         );
+        None
     }
 
     /// The lease-expiry fence: handled as loss of the lock. standby.signal +

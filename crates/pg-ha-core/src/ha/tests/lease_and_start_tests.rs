@@ -1465,6 +1465,38 @@ async fn test_holder_with_hung_postgres_does_not_renew_and_fences_at_the_lease_d
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+/// A lock holder with no lease (this process has not renewed yet, e.g. right
+/// after a restart while its lock is still in the DCS) and a PostgreSQL that
+/// does not answer: there is no expiry to wait for, so it fences at once
+/// instead of waiting forever, and never renews.
+#[tokio::test(start_paused = true)]
+async fn test_holder_without_a_lease_and_hung_postgres_fences_instead_of_waiting() {
+    let dcs = Arc::new(MockDcs::with_leader("test_node"));
+    dcs.set_cluster(leader_cluster("test_node", "node2"));
+    let port = silent_pg_port().await;
+    let (mut ha, dir, _tx) = identity_test_ha_on_port(
+        "test_node",
+        "hung-holder-no-lease",
+        dcs.clone(),
+        Some(false),
+        false,
+        None,
+        port,
+    );
+    preset_auto_conf(&dir, "old");
+    ha.cluster = leader_cluster("test_node", "node2");
+    assert_eq!(ha.leader_lease, None);
+    let result = tokio::time::timeout(std::time::Duration::from_secs(120), ha.run_cycle_bounded())
+        .await
+        .expect("the cycle must not wait without end");
+    assert_eq!(renewals(&dcs), 0);
+    assert!(
+        matches!(result, CycleResult::Error(ref m) if m.contains("leader lease expired")),
+        "got: {result}"
+    );
+    assert_lease_fenced(&dir, &ha);
+    let _ = std::fs::remove_dir_all(&dir);
+}
 /// A glitch shorter than the lease: the holder skips the renewals while
 /// PostgreSQL does not answer, is not fenced, and renews as soon as an
 /// observation succeeds. Real time (the stand-in server is a real socket):
