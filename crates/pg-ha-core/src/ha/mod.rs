@@ -177,11 +177,6 @@ pub struct Ha {
     /// L5 time bound: the lease granted by the last successful leader-lock
     /// write (see `lease`). None when this node does not hold the lock.
     leader_lease: Option<LeaderLease>,
-    /// When PostgreSQL last answered `pg_is_in_recovery()` (or was not
-    /// running, or this node did not hold the lock): the start of the
-    /// unobserved stretch the lock holder is held to (see
-    /// `pg_unobserved_for_a_lease`).
-    pg_observed_at: tokio::time::Instant,
     /// The lease `run_cycle_bounded` races against: `leader_lease`, or None
     /// in pause mode (W1).
     fence_deadline_tx: tokio::sync::watch::Sender<Option<LeaderLease>>,
@@ -270,7 +265,6 @@ impl Ha {
             rewind_hold_persisted: false,
             rewind_hold_logged_at: None,
             leader_lease: None,
-            pg_observed_at: tokio::time::Instant::now(),
             fence_deadline_tx: tokio::sync::watch::Sender::new(None),
             state_publisher: None,
             shutting_down: false,
@@ -448,7 +442,6 @@ impl Ha {
         if !self.postgresql.is_running() {
             // Confirmed stopped: a pending demotion stop is no longer pending.
             self.stop_pending = false;
-            self.pg_observed_at = tokio::time::Instant::now();
             if self.shutting_down {
                 // The shutdown releases the lock (after this check) and
                 // exits; nothing here may delete the lock or start PostgreSQL.
@@ -463,7 +456,6 @@ impl Ha {
         // that depends on "am I a primary" uses this observation, never the
         // remembered role (see `identity`).
         self.postgresql.observe_recovery().await;
-        self.note_pg_observation();
         let role = identity::reconcile_role(self.postgresql.role().clone(), self.pg_identity());
         self.postgresql.set_role(role);
 
@@ -501,11 +493,9 @@ impl Ha {
             .unwrap_or("");
 
         if lock_owner == self.config.name {
-            // I hold the lock — renew it, unless my PostgreSQL has not
-            // answered for a whole lease: then stop renewing and fence.
-            if self.pg_unobserved_for_a_lease() {
-                return self.fence_unobservable_primary().await;
-            }
+            // I hold the lock — renew it, but not while my own PostgreSQL
+            // is unobserved (the lease then runs out and fences).
+            self.hold_renewal_until_pg_observed().await;
             let leader = self.cluster.leader.as_ref().unwrap().clone();
             let anchor = LeaseAnchor::now();
             let renewed = self.dcs.update_leader(&leader).await;

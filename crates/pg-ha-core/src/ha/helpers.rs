@@ -28,6 +28,9 @@ pub(super) enum OwnEligibility {
 }
 
 /// Cycle result while a node is held after a pg_rewind failure (D5).
+/// How often a lock holder that cannot observe its PostgreSQL tries again.
+const UNOBSERVED_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
 const REWIND_HOLD_RESULT: &str =
     "PostgreSQL stopped after a pg_rewind failure; operator action required (see the ERROR log)";
 
@@ -405,39 +408,43 @@ impl Ha {
         !self.is_paused && self.leader_lease.is_none_or(|l| l.is_expired())
     }
 
-    /// Record this cycle's observation of the local PostgreSQL. The
-    /// unobserved stretch of `pg_unobserved_for_a_lease` starts at the last
-    /// cycle in which PostgreSQL answered; a node that does not hold the lock
-    /// has no stretch.
-    pub(super) fn note_pg_observation(&mut self) {
-        if self.postgresql.observed_in_recovery().is_some() || !self.is_lock_owner() {
-            self.pg_observed_at = tokio::time::Instant::now();
-        }
-    }
-
-    /// The lock holder's PostgreSQL has not answered `pg_is_in_recovery()`
-    /// for one lease period (`ttl - watchdog.safety_margin`, the length the
-    /// L5 lease uses). Not in pause mode (W1).
-    pub(super) fn pg_unobserved_for_a_lease(&self) -> bool {
+    /// The lock holder could not observe its own PostgreSQL this cycle
+    /// (`pg_is_in_recovery()` got no answer). It must not renew the lock on
+    /// that basis. Pause mode keeps renewing (W1), and so does a holder
+    /// whose PostgreSQL stop failed (graceful shutdown or switchover): it keeps
+    /// the lock on purpose, so that no other node promotes while that
+    /// PostgreSQL may still be writable.
+    pub(super) fn holder_pg_unobserved(&self) -> bool {
         !self.is_paused
-            && self.pg_observed_at.elapsed()
-                >= LeaderLease::period(self.dcs.ttl(), self.config.watchdog.safety_margin)
+            && !self.shutting_down
+            && !self.stop_pending
+            && self.postgresql.is_running()
+            && self.postgresql.observed_in_recovery().is_none()
     }
 
-    /// The lock holder could not observe its PostgreSQL for a whole lease:
-    /// it does not renew the lock and fences like a lease expiry. Without
-    /// this rule a PostgreSQL that hangs would keep the lock forever, because
-    /// the cycles that cannot observe it still end and renew.
-    pub(super) async fn fence_unobservable_primary(&mut self) -> CycleResult {
-        error!(
-            "PostgreSQL has not answered for a whole leader lease; not renewing the lock, fencing PostgreSQL (immediate stop)"
+    /// Do not renew the leader lock while the holder's PostgreSQL is
+    /// unobserved: observe again until it answers, then return so the caller
+    /// renews. The cycle stays inside `run_cycle_bounded`, so if no answer
+    /// comes the lease expires after the last renewal and the existing lease
+    /// fence runs at its usual moment (L5), as it did when the unbounded
+    /// calls blocked the cycle. A glitch shorter than the lease only delays
+    /// one renewal.
+    pub(super) async fn hold_renewal_until_pg_observed(&mut self) {
+        if !self.holder_pg_unobserved() {
+            return;
+        }
+        let since = tokio::time::Instant::now();
+        warn!(
+            "Leader lock held but PostgreSQL does not answer; not renewing the lock until it does (the lease expires and fences if it stays silent)"
         );
-        let _ = self.fence_for_lost_lease().await;
-        self.pg_observed_at = tokio::time::Instant::now();
-        CycleResult::Error(
-            "PostgreSQL not observable for a whole leader lease; lock not renewed, PostgreSQL fenced"
-                .into(),
-        )
+        while self.holder_pg_unobserved() {
+            tokio::time::sleep(UNOBSERVED_RETRY_INTERVAL).await;
+            self.postgresql.observe_recovery().await;
+        }
+        info!(
+            "PostgreSQL answers again after {:?}; renewing the lock",
+            since.elapsed()
+        );
     }
 
     /// The lease-expiry fence: handled as loss of the lock. standby.signal +

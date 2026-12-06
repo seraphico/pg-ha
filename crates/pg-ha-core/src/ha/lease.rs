@@ -42,17 +42,13 @@ pub(crate) struct LeaderLease {
 impl LeaderLease {
     /// `lock_ttl_secs` must be the TTL written into the lock (`dcs.ttl()`).
     pub(crate) fn new(anchor: LeaseAnchor, lock_ttl_secs: u64, safety_margin_secs: u64) -> Self {
-        let valid = Self::period(lock_ttl_secs, safety_margin_secs);
+        let valid = Duration::from_secs(lock_ttl_secs.saturating_sub(safety_margin_secs));
         Self {
             mono_deadline: anchor.mono + valid,
             wall_deadline: anchor.wall + valid,
         }
     }
 
-    /// How long one successful leader-lock write keeps the lease valid.
-    pub(crate) fn period(lock_ttl_secs: u64, safety_margin_secs: u64) -> Duration {
-        Duration::from_secs(lock_ttl_secs.saturating_sub(safety_margin_secs))
-    }
     pub(crate) fn expired_at(&self, mono_now: Instant, wall_now: SystemTime) -> bool {
         mono_now >= self.mono_deadline || wall_now >= self.wall_deadline
     }

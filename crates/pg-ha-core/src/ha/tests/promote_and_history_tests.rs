@@ -1113,10 +1113,16 @@ async fn test_promote_pending_kept_while_holding_the_lock() {
     let (mut ha, dir) =
         identity_test_ha("test_node", "c4-target-kept", dcs.clone(), Some(true), true);
     ha.promote_pending = Some(some_pending());
+    // Through the bounded entry point, under pause: an unobserved lock holder
+    // would otherwise wait for an answer before renewing; paused it renews
+    // and reaches the Wait decision.
+    dcs.set_cluster(paused_leader_cluster("test_node", "node2"));
 
-    let _ = ha.run_cycle().await;
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(30), ha.run_cycle_bounded())
+        .await
+        .expect("the cycle ended");
 
-    // run_cycle observes again (port 1: unobserved → Wait), pending kept.
+    // The cycle observes again (port 1: unobserved → Wait), pending kept.
     assert_eq!(ha.promote_pending, Some(some_pending()));
     let _ = std::fs::remove_dir_all(&dir);
 }
