@@ -142,15 +142,15 @@ Basic Auth now compares the user name and password in constant time. The undocum
 
 | Route | `reason` on 503 (in check order) |
 |---|---|
-| `/primary`, `/`, `/read-write` | `pg_not_running`, `pg_not_ready`, `shutting_down` (during shutdown), `not_primary` (no leader lock, role is not primary, or recovery is observed or unknown) |
-| `/replica` | `pg_not_running`, `pg_not_ready`, `not_replica`, `rewind_check_pending`, `leaderless_stuck`, `noloadbalance` (tag), `lag_exceeds_threshold` (`?lag=N` and a known lag above N) |
+| `/primary`, `/`, `/read-write` | `ha_loop_stalled`, `pg_not_running`, `pg_not_ready`, `shutting_down` (during shutdown), `not_primary` (no leader lock, role is not primary, or recovery is observed or unknown) |
+| `/replica` | `ha_loop_stalled`, `pg_not_running`, `pg_not_ready`, `not_replica`, `rewind_check_pending`, `leaderless_stuck`, `noloadbalance` (tag), `lag_exceeds_threshold` (`?lag=N` and a known lag above N) |
 | `/health` | `pg_not_running` |
 | `/liveness` | `ha_loop_stalled` (the HA loop has not run within `ttl`) |
-| `/standby-leader` | `not_standby_leader` |
-| `/sync`, `/synchronous` | `pg_not_running`, `pg_not_ready`, `not_replica`, `rewind_check_pending`, `leaderless_stuck`, `not_sync_standby` |
-| `/async`, `/asynchronous` | `pg_not_running`, `pg_not_ready`, `not_replica`, `rewind_check_pending`, `leaderless_stuck`, `is_sync_standby` |
+| `/standby-leader` | `ha_loop_stalled`, `not_standby_leader` |
+| `/sync`, `/synchronous` | `ha_loop_stalled`, `pg_not_running`, `pg_not_ready`, `not_replica`, `rewind_check_pending`, `leaderless_stuck`, `not_sync_standby` |
+| `/async`, `/asynchronous` | `ha_loop_stalled`, `pg_not_running`, `pg_not_ready`, `not_replica`, `rewind_check_pending`, `leaderless_stuck`, `is_sync_standby` |
 
-`pg_not_running` means the PostgreSQL process is not running; `pg_not_ready` means the process is running but `state` is not `running` (it is starting, or pg-ha cannot vouch for it), and `/health` is still 200 then.
+`ha_loop_stalled` means this node's HA loop has not run within `ttl`, by exactly the rule `/liveness` uses. Every role check except `/health`, `/liveness`, `/node` and `/cluster` tests it first and no longer answers 200 from the state the loop published before it stopped (a load balancer now sees 503 and stops sending traffic to a node whose PostgreSQL does not answer). `pg_not_running` means the PostgreSQL process is not running; `pg_not_ready` means the process is running but `state` is not `running` (it is starting, or pg-ha cannot vouch for it), and `/health` is still 200 then.
 Without a DCS handle, or when the DCS read fails, `/sync` is always 503 (`not_sync_standby`) and `/async` can still be 200 (existing behavior; `/sync` stays fail-closed).
 
 #### Management commands

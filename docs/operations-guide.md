@@ -142,15 +142,15 @@ Basic Auth 现在用常量时间比较用户名和密码。没有文档说明的
 
 | 路由 | 503 的 `reason`（按检查顺序） |
 |---|---|
-| `/primary`、`/`、`/read-write` | `pg_not_running`、`pg_not_ready`、`shutting_down`（关停期间）、`not_primary`（没有 leader 锁、角色不是 primary，或观测到在恢复中或未知） |
-| `/replica` | `pg_not_running`、`pg_not_ready`、`not_replica`、`rewind_check_pending`、`leaderless_stuck`、`noloadbalance`（标签）、`lag_exceeds_threshold`（`?lag=N` 且已知 lag 大于 N） |
+| `/primary`、`/`、`/read-write` | `ha_loop_stalled`、`pg_not_running`、`pg_not_ready`、`shutting_down`（关停期间）、`not_primary`（没有 leader 锁、角色不是 primary，或观测到在恢复中或未知） |
+| `/replica` | `ha_loop_stalled`、`pg_not_running`、`pg_not_ready`、`not_replica`、`rewind_check_pending`、`leaderless_stuck`、`noloadbalance`（标签）、`lag_exceeds_threshold`（`?lag=N` 且已知 lag 大于 N） |
 | `/health` | `pg_not_running` |
 | `/liveness` | `ha_loop_stalled`（HA 循环在 `ttl` 内没有运行） |
-| `/standby-leader` | `not_standby_leader` |
-| `/sync`、`/synchronous` | `pg_not_running`、`pg_not_ready`、`not_replica`、`rewind_check_pending`、`leaderless_stuck`、`not_sync_standby` |
-| `/async`、`/asynchronous` | `pg_not_running`、`pg_not_ready`、`not_replica`、`rewind_check_pending`、`leaderless_stuck`、`is_sync_standby` |
+| `/standby-leader` | `ha_loop_stalled`、`not_standby_leader` |
+| `/sync`、`/synchronous` | `ha_loop_stalled`、`pg_not_running`、`pg_not_ready`、`not_replica`、`rewind_check_pending`、`leaderless_stuck`、`not_sync_standby` |
+| `/async`、`/asynchronous` | `ha_loop_stalled`、`pg_not_running`、`pg_not_ready`、`not_replica`、`rewind_check_pending`、`leaderless_stuck`、`is_sync_standby` |
 
-`pg_not_running` 表示 PostgreSQL 进程没有运行；`pg_not_ready` 表示进程在运行，但 `state` 不是 `running`（正在启动，或 pg-ha 无法确认它的状态），这时 `/health` 仍是 200。
+`ha_loop_stalled` 表示这个节点的 HA 循环在 `ttl` 内没有运行，判定与 `/liveness` 完全相同；除 `/health`、`/liveness`、`/node`、`/cluster` 外的角色检查都先判这一条，不再用循环停止前发布的旧状态回答 200（负载均衡器看到 503，不再把读写请求发给一个 PostgreSQL 已经无应答的节点）。`pg_not_running` 表示 PostgreSQL 进程没有运行；`pg_not_ready` 表示进程在运行，但 `state` 不是 `running`（正在启动，或 pg-ha 无法确认它的状态），这时 `/health` 仍是 200。
 没有 DCS 句柄或读 DCS 失败时，`/sync` 总是 503（`not_sync_standby`），`/async` 仍可能是 200（现有行为，对 `/sync` 保持 fail-closed）。
 
 #### 管理命令

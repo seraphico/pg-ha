@@ -284,7 +284,7 @@ fn test_default_bootstrap_config() {
 /// **Validates: Requirements 2.3**
 ///
 /// Verifies that `run_post_bootstrap_sql` wraps the connection spawn with
-/// `tokio::time::timeout`. On unfixed code, the spawn has no timeout —
+/// the shared connect helper. On unfixed code, the spawn has no timeout —
 /// if PG becomes unresponsive, the task leaks forever.
 #[test]
 fn test_bug_condition_bootstrap_connection_has_timeout() {
@@ -317,10 +317,11 @@ fn test_bug_condition_bootstrap_connection_has_timeout() {
     // The fix: connection spawn must contain `tokio::time::timeout`
     // The bug: bare `connection.await` without timeout wrapper
     assert!(
-        body.contains("tokio::time::timeout") || body.contains("time::timeout"),
-        "BUG DETECTED: run_post_bootstrap_sql spawns connection task without timeout.\n\
-             All other connection spawns in postgresql.rs use PG_CONNECTION_TIMEOUT.\n\
-             If PG becomes unresponsive during bootstrap, this task leaks forever.\n\
-             Fix: wrap connection with tokio::time::timeout(PG_CONNECTION_TIMEOUT, connection)"
+        body.contains("connect_pg(&connstr, PG_CONNECTION_TIMEOUT)")
+            && !body.contains("tokio_postgres::connect")
+            && !body.contains("tokio::spawn"),
+        "BUG DETECTED: run_post_bootstrap_sql must connect through pg_conn::connect_pg \
+             (connect timeout, bounded statements, bounded driver task), like every other \
+             PostgreSQL connection."
     );
 }

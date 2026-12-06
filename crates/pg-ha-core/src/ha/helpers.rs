@@ -405,6 +405,41 @@ impl Ha {
         !self.is_paused && self.leader_lease.is_none_or(|l| l.is_expired())
     }
 
+    /// Record this cycle's observation of the local PostgreSQL. The
+    /// unobserved stretch of `pg_unobserved_for_a_lease` starts at the last
+    /// cycle in which PostgreSQL answered; a node that does not hold the lock
+    /// has no stretch.
+    pub(super) fn note_pg_observation(&mut self) {
+        if self.postgresql.observed_in_recovery().is_some() || !self.is_lock_owner() {
+            self.pg_observed_at = tokio::time::Instant::now();
+        }
+    }
+
+    /// The lock holder's PostgreSQL has not answered `pg_is_in_recovery()`
+    /// for one lease period (`ttl - watchdog.safety_margin`, the length the
+    /// L5 lease uses). Not in pause mode (W1).
+    pub(super) fn pg_unobserved_for_a_lease(&self) -> bool {
+        !self.is_paused
+            && self.pg_observed_at.elapsed()
+                >= LeaderLease::period(self.dcs.ttl(), self.config.watchdog.safety_margin)
+    }
+
+    /// The lock holder could not observe its PostgreSQL for a whole lease:
+    /// it does not renew the lock and fences like a lease expiry. Without
+    /// this rule a PostgreSQL that hangs would keep the lock forever, because
+    /// the cycles that cannot observe it still end and renew.
+    pub(super) async fn fence_unobservable_primary(&mut self) -> CycleResult {
+        error!(
+            "PostgreSQL has not answered for a whole leader lease; not renewing the lock, fencing PostgreSQL (immediate stop)"
+        );
+        let _ = self.fence_for_lost_lease().await;
+        self.pg_observed_at = tokio::time::Instant::now();
+        CycleResult::Error(
+            "PostgreSQL not observable for a whole leader lease; lock not renewed, PostgreSQL fenced"
+                .into(),
+        )
+    }
+
     /// The lease-expiry fence: handled as loss of the lock. standby.signal +
     /// rewind-check marker first, then an immediate stop (a failed stop sets
     /// `stop_pending`).

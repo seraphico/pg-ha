@@ -10,6 +10,10 @@ use tracing::{error, info};
 
 use super::{Ha, lease};
 
+/// Upper bound for the CHECKPOINT before the shutdown stop. When it runs out
+/// the stop goes on (`pg_ctl stop -m fast` checkpoints by itself), still raced
+/// against the leader lease.
+const CHECKPOINT_TIMEOUT: Duration = Duration::from_secs(30);
 /// How the graceful shutdown ended. The caller (src/main.rs) exits on every
 /// outcome except [`ShutdownOutcome::KeepRunning`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -162,10 +166,15 @@ impl Ha {
         false
     }
 
+    /// Longest the shutdown CHECKPOINT may take: [`CHECKPOINT_TIMEOUT`], and
+    /// never more than the drain budget (`shutdown.drain_timeout_secs`).
+    pub(super) fn checkpoint_limit(&self) -> Duration {
+        CHECKPOINT_TIMEOUT.min(Duration::from_secs(self.config.shutdown.drain_timeout_secs))
+    }
     async fn checkpoint_and_stop(&mut self) {
         if self.is_leader {
             info!("Leader shutdown: running CHECKPOINT");
-            if let Err(e) = self.postgresql.checkpoint().await {
+            if let Err(e) = self.postgresql.checkpoint(self.checkpoint_limit()).await {
                 error!("CHECKPOINT during shutdown failed: {e} (continuing)");
             }
         } else {

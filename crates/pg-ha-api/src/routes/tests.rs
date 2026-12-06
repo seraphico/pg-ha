@@ -3038,6 +3038,7 @@ async fn health_standby_leader_has_the_fixed_body() {
         .update(|s| {
             s.role = MemberRole::StandbyLeader;
             s.state = MemberState::Running;
+            s.last_loop_at = Some(std::time::Instant::now());
         })
         .await;
     let json = assert_health_route(&state, "/standby-leader", StatusCode::OK, None).await;
@@ -3595,4 +3596,64 @@ async fn node_and_cluster_show_the_identity_as_hex_strings() {
     let (_, cl) = json_of(&state, "/cluster").await;
     assert_keys(&cl, &CLUSTER_KEYS);
     assert_eq!(cl["cluster_id"], CLUSTER_HEX);
+}
+
+/// A stale HA loop (never ran, or last ran longer than the TTL ago) fails
+/// every role check closed with `ha_loop_stalled`, the same rule `/liveness`
+/// uses, instead of answering from state the loop published earlier.
+#[tokio::test]
+async fn role_checks_answer_ha_loop_stalled_when_the_loop_is_stale() {
+    const ROLE_ROUTES: [&str; 11] = [
+        "/primary",
+        "/",
+        "/read-write",
+        "/replica",
+        "/sync",
+        "/synchronous",
+        "/async",
+        "/asynchronous",
+        "/standby-leader",
+        "/replica?lag=1000000",
+        "/replica?lag=0",
+    ];
+    for primary in [true, false] {
+        let state = test_state();
+        let ttl = std::time::Duration::from_secs(state.read().await.ttl_seconds);
+        if primary {
+            set_primary(&state).await;
+        } else {
+            set_replica(&state).await;
+        }
+        let healthy = if primary { "/primary" } else { "/replica" };
+        assert_health_route(&state, healthy, StatusCode::OK, None).await;
+        assert_health_route(&state, "/liveness", StatusCode::OK, None).await;
+        for stale in [
+            None,
+            std::time::Instant::now().checked_sub(ttl + std::time::Duration::from_secs(1)),
+        ] {
+            state.update(|s| s.last_loop_at = stale).await;
+            for uri in ROLE_ROUTES {
+                let json = assert_health_route(
+                    &state,
+                    uri,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Some("ha_loop_stalled"),
+                )
+                .await;
+                assert_eq!(json["name"], "node1", "{uri}");
+            }
+            assert_health_route(
+                &state,
+                "/liveness",
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some("ha_loop_stalled"),
+            )
+            .await;
+            // /health keeps its meaning (the PostgreSQL process is running),
+            // and /node and /cluster still answer.
+            assert_health_route(&state, "/health", StatusCode::OK, None).await;
+            assert_eq!(json_of(&state, "/node").await.0, StatusCode::OK);
+            assert_eq!(json_of(&state, "/cluster").await.0, StatusCode::OK);
+        }
+    }
 }

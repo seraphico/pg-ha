@@ -439,11 +439,14 @@ async fn test_hold_message_is_rate_limited() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Decision 1: CHECKPOINT never returns. At the lease deadline of the
-/// last drain renewal (ttl 30 - safety_margin 5) the tail is dropped and
-/// PostgreSQL fenced as on lease expiry; the lock is not released.
-#[tokio::test(start_paused = true)]
-async fn test_graceful_shutdown_fences_when_checkpoint_outlasts_the_lease() {
+/// CHECKPOINT never answers (a PostgreSQL that accepts the connection and
+/// says nothing). It is dropped after its own bound, which never exceeds the
+/// drain budget (here 1 s), and the shutdown goes on with the stop instead of
+/// waiting for the 25 s lease (the stop's own recovery observation against the
+/// silent server takes its usual 5 s). Real time: the fake `pg_ctl` is a child
+/// process.
+#[tokio::test]
+async fn test_graceful_shutdown_drops_a_checkpoint_that_never_answers() {
     let dcs = Arc::new(MockDcs::with_leader("test_node"));
     let port = silent_pg_port().await;
     let (mut ha, dir, _tx) = shutdown_test_ha(
@@ -452,26 +455,34 @@ async fn test_graceful_shutdown_fences_when_checkpoint_outlasts_the_lease() {
         Some(FakeBin::PgCtlStopOk),
         port,
     );
-    let start = tokio::time::Instant::now();
-
+    ha.config.shutdown.drain_timeout_secs = 1;
+    assert_eq!(ha.checkpoint_limit(), std::time::Duration::from_secs(1));
+    let start = std::time::Instant::now();
     let outcome = ha.graceful_shutdown(std::time::Duration::ZERO).await;
-
     let elapsed = start.elapsed();
-    assert_eq!(outcome, ShutdownOutcome::Fenced);
+    assert_eq!(outcome, ShutdownOutcome::Released);
     assert!(
-        elapsed >= std::time::Duration::from_secs(25)
-            && elapsed <= std::time::Duration::from_secs(26),
+        elapsed >= std::time::Duration::from_secs(1)
+            && elapsed < std::time::Duration::from_secs(20),
         "{elapsed:?}"
     );
-    assert_demoted_files(&dir, &ha, LEASE_EXPIRED_REASON);
-    assert!(!pid_file_exists(&dir), "immediate stop ran");
-    assert!(!ha.stop_pending);
-    assert!(!ha.is_leader());
-    assert_eq!(ha.leader_lease, None);
-    assert_eq!(lock_held_by(&dcs).as_deref(), Some("test_node"));
+    assert!(!pid_file_exists(&dir), "stopped");
+    assert_eq!(lock_held_by(&dcs), None, "lock released after the stop");
     let _ = std::fs::remove_dir_all(&dir);
 }
-
+/// The CHECKPOINT bound is the smaller of its own limit and the drain budget.
+#[test]
+fn test_checkpoint_limit_never_exceeds_the_drain_budget() {
+    let dcs = Arc::new(MockDcs::with_leader("test_node"));
+    let (mut ha, dir, _tx) = shutdown_test_ha("shutdown-ckpt-limit", dcs, None, 1);
+    ha.config.shutdown.drain_timeout_secs = 600;
+    assert_eq!(ha.checkpoint_limit(), std::time::Duration::from_secs(30));
+    ha.config.shutdown.drain_timeout_secs = 12;
+    assert_eq!(ha.checkpoint_limit(), std::time::Duration::from_secs(12));
+    ha.config.shutdown.drain_timeout_secs = 0;
+    assert_eq!(ha.checkpoint_limit(), std::time::Duration::ZERO);
+    let _ = std::fs::remove_dir_all(&dir);
+}
 /// Decision 1: `pg_ctl stop -m fast` hangs past the lease (2 s here):
 /// fenced with `-m immediate`, lock kept. Real time: the stop is a child
 /// process, and a paused clock would jump to the deadline while waiting

@@ -1385,3 +1385,123 @@ async fn test_restart_command_with_stale_is_leader_prepares_standby_start() {
     assert!(ha.stop_pending, "the not-holding branch was taken");
     let _ = std::fs::remove_dir_all(&dir);
 }
+// ─────────── Hung PostgreSQL: bounded calls and the unobserved lock holder ───────────
+/// `touch_member` (which reads the WAL position) and `primary_timeline_id`
+/// were unbounded: against a server that accepts and never answers they
+/// blocked the HA loop. Now they return within the call bound.
+#[tokio::test(start_paused = true)]
+async fn test_touch_member_and_timeline_read_return_when_postgres_never_answers() {
+    let port = silent_pg_port().await;
+    let dcs = Arc::new(MockDcs::with_leader("test_node"));
+    let (ha, dir, _tx) = identity_test_ha_on_port(
+        "test_node",
+        "hung-touch",
+        dcs,
+        Some(false),
+        false,
+        None,
+        port,
+    );
+    let start = tokio::time::Instant::now();
+    assert!(
+        ha.touch_member().await.is_ok(),
+        "the heartbeat is still published"
+    );
+    assert_eq!(start.elapsed(), std::time::Duration::from_secs(5));
+    assert_eq!(
+        ha.wal_sample.lock().unwrap().as_ref().map(|s| s.position),
+        None
+    );
+    let start = tokio::time::Instant::now();
+    assert!(ha.primary_timeline_id().await.is_err());
+    assert_eq!(start.elapsed(), std::time::Duration::from_secs(5));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+fn backdate_observation(ha: &mut Ha, by: std::time::Duration) {
+    ha.pg_observed_at = tokio::time::Instant::now()
+        .checked_sub(by)
+        .expect("clock far enough from its origin");
+}
+fn lease_period(ha: &Ha) -> std::time::Duration {
+    LeaderLease::period(ha.dcs.ttl(), ha.config.watchdog.safety_margin)
+}
+/// The lock holder whose PostgreSQL has not answered for a whole lease stops
+/// renewing and fences, the same fence as a lease expiry.
+#[tokio::test]
+async fn test_lock_holder_unobserved_for_a_lease_stops_renewing_and_fences() {
+    let dcs = Arc::new(MockDcs::with_leader("test_node"));
+    let (mut ha, dir) = lease_test_ha("unobserved-lease", dcs.clone());
+    ha.postgresql.set_observed_in_recovery(None);
+    let period = lease_period(&ha);
+    backdate_observation(&mut ha, period);
+    let result = ha.process_healthy_cluster().await;
+    assert!(
+        matches!(result, CycleResult::Error(ref m) if m.contains("not observable for a whole leader lease")),
+        "got: {result}"
+    );
+    assert_lease_fenced(&dir, &ha);
+    assert_eq!(
+        lock_held_by(&dcs).as_deref(),
+        Some("test_node"),
+        "lock is left to expire"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+/// Shorter than a lease: the holder keeps renewing and waits (the rule of
+/// an unobserved lock holder is unchanged).
+#[tokio::test]
+async fn test_lock_holder_unobserved_for_less_than_a_lease_keeps_renewing() {
+    let dcs = Arc::new(MockDcs::with_leader("test_node"));
+    let (mut ha, dir) = lease_test_ha("unobserved-short", dcs);
+    ha.postgresql.set_observed_in_recovery(None);
+    let period = lease_period(&ha);
+    backdate_observation(&mut ha, period - std::time::Duration::from_secs(3));
+    let result = ha.process_healthy_cluster().await;
+    assert!(
+        matches!(result, CycleResult::Error(ref m) if m.contains("not acting as primary")),
+        "got: {result}"
+    );
+    assert!(ha.leader_lease.is_some(), "the lock was renewed");
+    assert!(ha.is_leader());
+    assert!(!dir.join("standby.signal").exists(), "not fenced");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+/// An observation in between starts the stretch over.
+#[tokio::test]
+async fn test_observation_resets_the_unobserved_stretch() {
+    let dcs = Arc::new(MockDcs::with_leader("test_node"));
+    let (mut ha, dir) = lease_test_ha("unobserved-reset", dcs);
+    let period = lease_period(&ha);
+    backdate_observation(&mut ha, period * 3);
+    ha.postgresql.set_observed_in_recovery(Some(false));
+    ha.note_pg_observation();
+    assert!(!ha.pg_unobserved_for_a_lease());
+    let result = ha.process_healthy_cluster().await;
+    assert!(matches!(result, CycleResult::Leader(_)), "got: {result}");
+    assert!(!dir.join("standby.signal").exists(), "not fenced");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+/// Without the lock the rule does not apply (the follower paths keep their
+/// own handling of an unobserved PostgreSQL), and pause mode (W1) is exempt.
+#[tokio::test]
+async fn test_unobserved_stretch_is_ignored_without_the_lock_and_in_pause() {
+    let dcs = Arc::new(MockDcs::with_leader("node2"));
+    let (mut ha, dir) = identity_test_ha("test_node", "unobserved-follower", dcs, None, true);
+    ha.cluster = leader_cluster("node2", "test_node");
+    let period = lease_period(&ha);
+    backdate_observation(&mut ha, period * 3);
+    ha.note_pg_observation();
+    assert!(
+        !ha.pg_unobserved_for_a_lease(),
+        "not the lock holder: no stretch"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    let dcs = Arc::new(MockDcs::with_leader("test_node"));
+    let (mut ha, dir) = lease_test_ha("unobserved-pause", dcs);
+    ha.postgresql.set_observed_in_recovery(None);
+    ha.is_paused = true;
+    let period = lease_period(&ha);
+    backdate_observation(&mut ha, period * 3);
+    assert!(!ha.pg_unobserved_for_a_lease());
+    let _ = std::fs::remove_dir_all(&dir);
+}
