@@ -1744,6 +1744,7 @@ journalctl -u pg-ha -o cat --no-pager | jq 'select((.fields.message // "") | con
 | `PostgreSQL failed to start` | 数据目录权限、端口冲突 | 检查权限 `chmod 0700 PGDATA`、端口 `ss -tlnp` |
 | API 返回 `401 Unauthorized` | Basic Auth 凭证错误（`code` 为 `unauthorized`） | 检查配置的 username/password |
 | Proxy 6432 连不上 | Primary 不健康或 HA 未就绪 | 检查 `/primary` 端点 |
+| Proxy 上的连接在对端静默消失后约 60 秒才断开；后端连不上时客户端约 5 秒被断开 | Proxy 的 TCP keepalive（空闲 30 秒、间隔 10 秒、3 次探测）和 5 秒后端连接超时，均为固定值 | 见架构文档「连接存活检测」 |
 | `pending_restart = true` | 修改了需要 restart 的 PG 参数 | 执行 `POST /restart` |
 | 节点反复重启，`Configuration error: ttl (...) must be ...` | 配置不满足 `ttl > loop_wait` 或 `ttl >= loop_wait + retry_timeout + watchdog.safety_margin` | 见「HA 时间参数约束」 |
 | `PATCH /config` 返回 400 `Rejected, configuration not changed` | 改动后的 `ttl` / `loop_wait` / `retry_timeout` 不满足约束 | 见「HA 时间参数约束」 |

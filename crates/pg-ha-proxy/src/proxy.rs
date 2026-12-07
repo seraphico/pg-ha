@@ -22,6 +22,90 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{RwLock, Semaphore, watch};
 use tracing::{debug, error, info, warn};
 
+// ─────────────────── Socket liveness ───────────────────
+
+/// Idle time before the first TCP keepalive probe.
+const KEEPALIVE_IDLE: Duration = Duration::from_secs(30);
+/// Time between keepalive probes.
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+/// Unanswered probes before the kernel resets the connection. A silently dead
+/// peer is detected about `IDLE + INTERVAL * RETRIES` = 60 s after the last traffic.
+const KEEPALIVE_RETRIES: u32 = 3;
+/// Upper bound for the TCP handshake with a backend.
+const BACKEND_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Set once the first time the full keepalive settings are rejected.
+static KEEPALIVE_FALLBACK_LOGGED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Enable TCP keepalive (idle 30 s, interval 10 s, 3 probes) on `stream`.
+///
+/// Platform support (via `socket2`): idle time is set everywhere. Interval and
+/// probe count are set on Linux, Android, macOS, iOS, FreeBSD, NetBSD,
+/// DragonFly, illumos and Windows; on other targets only idle time is set and
+/// the kernel defaults apply for the rest. If the OS rejects the full set at
+/// run time, idle time alone is applied. A failure never fails the connection;
+/// it is logged once at debug level.
+fn set_keepalive(stream: &TcpStream) {
+    let sock = socket2::SockRef::from(stream);
+    let idle_only = socket2::TcpKeepalive::new().with_time(KEEPALIVE_IDLE);
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "illumos",
+        target_os = "windows"
+    ))]
+    let full = idle_only
+        .clone()
+        .with_interval(KEEPALIVE_INTERVAL)
+        .with_retries(KEEPALIVE_RETRIES);
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "illumos",
+        target_os = "windows"
+    )))]
+    let full = idle_only.clone();
+    let Err(first) = sock.set_tcp_keepalive(&full) else {
+        return;
+    };
+    let result = sock.set_tcp_keepalive(&idle_only);
+    if !KEEPALIVE_FALLBACK_LOGGED.swap(true, Ordering::Relaxed) {
+        match result {
+            Ok(()) => {
+                debug!("TCP keepalive interval/retries not applied ({first}); idle time only")
+            }
+            Err(e) => debug!("TCP keepalive not applied ({first}; idle only: {e})"),
+        }
+    }
+}
+
+/// Connect to a backend, giving up after `timeout`. The returned socket has
+/// keepalive enabled. A timeout is reported as `io::ErrorKind::TimedOut`.
+async fn connect_backend_with(addr: SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
+    match tokio::time::timeout(timeout, TcpStream::connect(addr)).await {
+        Ok(Ok(stream)) => {
+            set_keepalive(&stream);
+            Ok(stream)
+        }
+        Ok(Err(e)) => Err(e),
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("connect timed out after {}s", timeout.as_secs_f32()),
+        )),
+    }
+}
+
 // ─────────────────── Configuration ───────────────────
 
 /// Health check configuration (mirrors HAProxy `default-server` options)
@@ -617,6 +701,7 @@ async fn handle_connection(
     _max_conn: usize,
     shutdown_on_down: bool,
 ) -> anyhow::Result<()> {
+    set_keepalive(&client_stream);
     // Select backend and acquire connection permit
     let (backend_addr, backend_name, semaphore, mut shutdown_rx) = {
         let state = upstream.read().await;
@@ -673,7 +758,7 @@ async fn handle_connection(
     };
 
     // Connect to backend
-    let backend_stream = match TcpStream::connect(backend_addr).await {
+    let backend_stream = match connect_backend_with(backend_addr, BACKEND_CONNECT_TIMEOUT).await {
         Ok(s) => s,
         Err(e) => {
             debug!(%client_addr, %backend_addr, "Backend connect failed: {e}");
@@ -682,29 +767,21 @@ async fn handle_connection(
     };
     debug!(%client_addr, %backend_addr, backend = %backend_name, ?mode, "Proxying connection");
 
-    // Pipe bidirectionally with shutdown-on-down support
-    let (mut client_read, mut client_write) = client_stream.into_split();
-    let (mut backend_read, mut backend_write) = backend_stream.into_split();
-
-    let client_to_backend = io::copy(&mut client_read, &mut backend_write);
-    let backend_to_client = io::copy(&mut backend_read, &mut client_write);
+    // Pipe bidirectionally. `copy_bidirectional` passes an EOF from one side on
+    // as a write shutdown (FIN) to the other and keeps copying the other
+    // direction, so a half-close does not truncate the reply. An error on
+    // either side (reset, keepalive timeout) ends the session at once; both
+    // sockets are then dropped, which closes the backend connection.
+    let mut client_stream = client_stream;
+    let mut backend_stream = backend_stream;
+    let pipe = io::copy_bidirectional(&mut client_stream, &mut backend_stream);
 
     if shutdown_on_down {
-        // Monitor for shutdown signal while piping bidirectionally.
-        // Use tokio::join! inside select! to ensure both copy directions complete
-        // (preventing data truncation on half-close), while still allowing
-        // forced termination when the backend is marked DOWN.
+        // Also end the session when the backend is marked DOWN or removed.
         tokio::select! {
-            result = async {
-                let (c2b, b2c) = tokio::join!(client_to_backend, backend_to_client);
-                (c2b, b2c)
-            } => {
-                let (c2b, b2c) = result;
-                if let Err(e) = c2b {
-                    debug!(%client_addr, "Client→Backend closed: {e}");
-                }
-                if let Err(e) = b2c {
-                    debug!(%client_addr, "Backend→Client closed: {e}");
+            result = pipe => {
+                if let Err(e) = result {
+                    debug!(%client_addr, "Session closed: {e}");
                 }
             }
             _ = wait_for_shutdown(&mut shutdown_rx) => {
@@ -715,17 +792,8 @@ async fn handle_connection(
                 );
             }
         }
-    } else {
-        // No shutdown monitoring — wait for both directions to complete.
-        // tokio::join! ensures half-close is handled correctly: when one direction
-        // finishes (peer sends FIN), the other continues until it also completes.
-        let (c2b, b2c) = tokio::join!(client_to_backend, backend_to_client);
-        if let Err(e) = c2b {
-            debug!(%client_addr, "Client→Backend closed: {e}");
-        }
-        if let Err(e) = b2c {
-            debug!(%client_addr, "Backend→Client closed: {e}");
-        }
+    } else if let Err(e) = pipe.await {
+        debug!(%client_addr, "Session closed: {e}");
     }
 
     Ok(())
@@ -1314,7 +1382,7 @@ mod tests {
     /// **Validates: Requirements 3.7**
     ///
     /// Code structure preservation: verify that the shutdown_on_down branch
-    /// uses tokio::select! wrapping tokio::join! (not bare join! which would
+    /// uses tokio::select! wrapping copy_bidirectional (not a bare pipe which would
     /// block forever when shutdown fires, and not bare select! which would truncate).
     ///
     /// This is a static analysis test that reads the source file and confirms
@@ -1325,8 +1393,8 @@ mod tests {
 
         // Verify tokio::join! is used (not select!) for bidirectional copy
         assert!(
-            source.contains("tokio::join!(client_to_backend, backend_to_client)"),
-            "Expected tokio::join!(client_to_backend, backend_to_client) in proxy.rs — \
+            source.contains("io::copy_bidirectional(&mut client_stream, &mut backend_stream)"),
+            "Expected io::copy_bidirectional in proxy.rs — \
              this ensures both copy directions complete without truncation"
         );
 
@@ -1662,7 +1730,7 @@ mod tests {
     /// **Validates: Requirements 1.7**
     ///
     /// Static analysis test: verifies that the production `handle_connection` code
-    /// uses `tokio::join!` for bidirectional copy (not `tokio::select!` alone),
+    /// pipes with `io::copy_bidirectional` (not two copies raced in `tokio::select!`),
     /// ensuring TCP half-close is handled correctly without data truncation.
     #[test]
     fn test_code_analysis_join_used_for_bidirectional_copy() {
@@ -1677,11 +1745,10 @@ mod tests {
 
         // Verify tokio::join! is used for the bidirectional copy
         assert!(
-            handle_conn_body.contains("tokio::join!(client_to_backend, backend_to_client)"),
-            "Production code must use tokio::join! for bidirectional copy. \
-             Using tokio::select! alone causes TCP half-close data truncation. \
-             Expected to find 'tokio::join!(client_to_backend, backend_to_client)' \
-             in handle_connection."
+            handle_conn_body
+                .contains("io::copy_bidirectional(&mut client_stream, &mut backend_stream)"),
+            "Production code must pipe with io::copy_bidirectional, which keeps the other \
+             direction running after a half-close (no truncation) and ends on an error."
         );
 
         // Verify there's NO standalone select! that directly races the two copy futures
@@ -1707,6 +1774,110 @@ mod tests {
              and backend_to_client as separate select! arms. This causes TCP half-close \
              truncation. Use tokio::join! to wait for both directions to complete."
         );
+    }
+
+    // ── TCP keepalive and backend connect timeout ──
+
+    /// Read the keepalive settings back from the socket.
+    fn keepalive_of(stream: &TcpStream) -> (bool, Duration, Duration, u32) {
+        let sock = socket2::SockRef::from(stream);
+        (
+            sock.keepalive().unwrap(),
+            sock.tcp_keepalive_time().unwrap(),
+            sock.tcp_keepalive_interval().unwrap(),
+            sock.tcp_keepalive_retries().unwrap(),
+        )
+    }
+
+    fn assert_keepalive_set(stream: &TcpStream, what: &str) {
+        let (on, idle, interval, retries) = keepalive_of(stream);
+        assert!(on, "{what}: SO_KEEPALIVE off");
+        assert_eq!(idle, KEEPALIVE_IDLE, "{what}: idle");
+        assert_eq!(interval, KEEPALIVE_INTERVAL, "{what}: interval");
+        assert_eq!(retries, KEEPALIVE_RETRIES, "{what}: retries");
+    }
+
+    #[test]
+    fn test_keepalive_constants_match_decision() {
+        assert_eq!(KEEPALIVE_IDLE, Duration::from_secs(30));
+        assert_eq!(KEEPALIVE_INTERVAL, Duration::from_secs(10));
+        assert_eq!(KEEPALIVE_RETRIES, 3);
+        assert_eq!(BACKEND_CONNECT_TIMEOUT, Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn test_set_keepalive_applies_to_accepted_socket() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _client = TcpStream::connect(addr).await.unwrap();
+        let (accepted, _) = listener.accept().await.unwrap();
+        let (on, ..) = keepalive_of(&accepted);
+        assert!(!on, "a fresh socket must not have keepalive");
+        set_keepalive(&accepted);
+        assert_keepalive_set(&accepted, "accepted client socket");
+    }
+
+    #[tokio::test]
+    async fn test_connect_backend_sets_keepalive_on_backend_socket() {
+        let addr = silent_backend().await;
+        let stream = connect_backend_with(addr, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_keepalive_set(&stream, "backend socket");
+    }
+
+    /// `handle_connection` must use both helpers: the client socket is set at
+    /// entry, the backend socket is connected through the bounded helper.
+    #[test]
+    fn test_code_analysis_handle_connection_uses_keepalive_and_timeout() {
+        let src = include_str!("proxy.rs");
+        let start = src.find("async fn handle_connection(").unwrap();
+        let end = src[start..].find("\n#[cfg(test)]").unwrap() + start;
+        let body = &src[start..end];
+        assert!(body.contains("set_keepalive(&client_stream)"));
+        assert!(body.contains("connect_backend_with(backend_addr, BACKEND_CONNECT_TIMEOUT)"));
+        assert!(!body.contains("TcpStream::connect("), "unbounded connect");
+    }
+
+    /// A listener whose accept queue is full silently drops further SYNs on
+    /// Linux and macOS, so a connect to it never completes (no refusal, no
+    /// route error), unlike a "non-routable" address, which many CI sandboxes
+    /// reject at once with ENETUNREACH.
+    #[tokio::test]
+    async fn test_connect_to_full_backlog_listener_times_out() {
+        let socket =
+            socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+        socket
+            .bind(&"127.0.0.1:0".parse::<SocketAddr>().unwrap().into())
+            .unwrap();
+        socket.listen(1).unwrap();
+        let addr = socket.local_addr().unwrap().as_socket().unwrap();
+        // listen(0) means "default backlog" (128) on macOS, so use 1: Linux queues 2, macOS 1.
+        // Never accept. Fill the queue until a connect stays pending.
+        let mut held = Vec::new();
+        let mut full = false;
+        for _ in 0..32 {
+            match connect_backend_with(addr, Duration::from_millis(200)).await {
+                Ok(s) => held.push(s),
+                Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+                    full = true;
+                    break;
+                }
+                Err(e) => panic!("unexpected connect error: {e}"),
+            }
+        }
+        assert!(full, "could not fill the accept queue");
+        let started = Instant::now();
+        let err = connect_backend_with(addr, Duration::from_millis(500))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "gave up too late: {:?}",
+            started.elapsed()
+        );
+        drop(held);
     }
 
     // ── Session shutdown on DOWN, removal and a closed channel ──
@@ -1886,5 +2057,112 @@ mod tests {
         assert_stays_live(&mut task, "session started after DOWN then UP").await;
         proxy.update_backends(vec![]).await;
         assert_ends(task, "removal after a DOWN/UP cycle").await;
+    }
+
+    // ── Session end: errors, half-close and backend EOF (real local TCP) ──
+
+    /// A backend that hands each accepted connection to the test.
+    async fn capturing_backend() -> (SocketAddr, tokio::sync::mpsc::UnboundedReceiver<TcpStream>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                if tx.send(stream).is_err() {
+                    break;
+                }
+            }
+        });
+        (addr, rx)
+    }
+
+    /// Read until EOF or error; `Some(bytes)` on a clean EOF, `None` on an error.
+    async fn read_to_close(stream: &mut TcpStream, within: Duration) -> Option<Vec<u8>> {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        match tokio::time::timeout(within, stream.read_to_end(&mut buf)).await {
+            Ok(Ok(_)) => Some(buf),
+            Ok(Err(_)) => None,
+            Err(_) => panic!("connection still open after {within:?}"),
+        }
+    }
+
+    /// A client error (here a reset) must close the backend connection too, even
+    /// though the backend is idle and never sends anything. Before the change the
+    /// session waited for the backend→client direction forever.
+    #[tokio::test]
+    async fn test_client_error_closes_backend_connection() {
+        let (addr, mut accepted) = capturing_backend().await;
+        let proxy = proxy_with(true, vec![primary_backend("n1", addr)]).await;
+        let (client, task) = open_session(&proxy, true).await;
+        let mut backend = accepted.recv().await.unwrap();
+
+        // Abortive close: SO_LINGER 0 makes the drop send RST, so the proxy's
+        // read on the client socket fails (as after a keepalive timeout).
+        socket2::SockRef::from(&client)
+            .set_linger(Some(Duration::ZERO))
+            .unwrap();
+        drop(client);
+
+        read_to_close(&mut backend, Duration::from_secs(2)).await;
+        assert_ends(task, "client reset").await;
+    }
+
+    /// Client half-close: the request reaches the backend followed by EOF, and
+    /// the whole (large, delayed) reply still reaches the client.
+    #[tokio::test]
+    async fn test_client_half_close_keeps_full_reply() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (addr, mut accepted) = capturing_backend().await;
+        let proxy = proxy_with(true, vec![primary_backend("n1", addr)]).await;
+        let (mut client, task) = open_session(&proxy, true).await;
+        let mut backend = accepted.recv().await.unwrap();
+
+        client.write_all(b"request").await.unwrap();
+        client.shutdown().await.unwrap();
+
+        let req = read_to_close(&mut backend, Duration::from_secs(2))
+            .await
+            .expect("backend must see the request and then EOF");
+        assert_eq!(req, b"request");
+
+        let reply: Vec<u8> = (0..1_000_000u32).map(|i| (i % 251) as u8).collect();
+        let sent = reply.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            backend.write_all(&sent).await.unwrap();
+            backend.shutdown().await.unwrap();
+        });
+
+        let mut got = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut got))
+            .await
+            .expect("reply not complete in 5s")
+            .unwrap();
+        assert_eq!(got.len(), reply.len(), "reply truncated");
+        assert_eq!(got, reply);
+        assert_ends(task, "both sides closed").await;
+    }
+
+    /// Backend EOF reaches the client after the remaining data; the session
+    /// ends once the client closes too.
+    #[tokio::test]
+    async fn test_backend_eof_reaches_client() {
+        use tokio::io::AsyncWriteExt;
+        let (addr, mut accepted) = capturing_backend().await;
+        let proxy = proxy_with(true, vec![primary_backend("n1", addr)]).await;
+        let (mut client, task) = open_session(&proxy, true).await;
+        let mut backend = accepted.recv().await.unwrap();
+
+        backend.write_all(b"bye").await.unwrap();
+        backend.shutdown().await.unwrap();
+
+        let got = read_to_close(&mut client, Duration::from_secs(2))
+            .await
+            .expect("client must get the data and then EOF");
+        assert_eq!(got, b"bye");
+        drop(client);
+        assert_ends(task, "backend closed, then client closed").await;
+        drop(backend);
     }
 }

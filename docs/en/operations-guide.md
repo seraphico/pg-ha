@@ -1757,6 +1757,7 @@ journalctl -u pg-ha -o cat --no-pager | jq 'select((.fields.message // "") | con
 | `PostgreSQL failed to start` | Data-directory permissions, or a port conflict | Check the permissions with `chmod 0700 PGDATA`, and the port with `ss -tlnp` |
 | The API returns `401 Unauthorized` | The Basic Auth credentials are wrong (`code` is `unauthorized`) | Check the configured username and password |
 | The proxy on 6432 cannot be connected to | The primary is unhealthy, or HA is not ready | Check the `/primary` endpoint |
+| A proxied connection ends about 60 s after a peer vanished silently; clients are cut off after about 5 s when a backend does not answer | Proxy TCP keepalive (30 s idle, 10 s interval, 3 probes) and a 5 s backend connect timeout, both fixed | See "Connection liveness" in the architecture document |
 | `pending_restart = true` | A PostgreSQL parameter that requires a restart was changed | Run `POST /restart` |
 | The node restarts over and over, with `Configuration error: ttl (...) must be ...` | The configuration does not satisfy `ttl > loop_wait`, or `ttl >= loop_wait + retry_timeout + watchdog.safety_margin` | See "HA timing-parameter constraints" |
 | `PATCH /config` returns 400 `Rejected, configuration not changed` | The resulting `ttl` / `loop_wait` / `retry_timeout` does not satisfy the constraint | See "HA timing-parameter constraints" |

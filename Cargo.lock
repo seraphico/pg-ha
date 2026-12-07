@@ -1432,6 +1432,7 @@ dependencies = [
  "futures",
  "pg-ha-core",
  "reqwest",
+ "socket2",
  "tokio",
  "tracing",
 ]

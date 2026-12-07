@@ -193,6 +193,10 @@ flowchart TD
     FALL -->|on-marked-down| SHUTDOWN[disconnect active connections]
 ```
 
+### Connection liveness
+
+The proxy enables TCP keepalive on both the accepted client connection and the connection to the backend: probing starts after 30 s idle, repeats every 10 s, and the connection is dropped after 3 unanswered probes. A silently vanished peer (power loss, network partition, frozen container) is therefore noticed about 60 s after the last traffic; the session ends and both connections are closed, so the backend session on PostgreSQL goes away too. A normal close (EOF) on one side is passed on to the other side after the remaining data. The TCP handshake with a backend is given at most 5 s; a timeout is handled like any connect failure: that client connection is closed and a debug line is logged. The values are constants, not configuration keys. Interval and probe count apply on Linux, macOS, FreeBSD, NetBSD, DragonFly, illumos and Windows; other platforms set only the idle time and use kernel defaults for the rest. If the kernel rejects the full set, only the idle time is kept, the connection is not affected, and one debug line is logged.
+
 ## Raft Consensus Layer
 
 ```mermaid
