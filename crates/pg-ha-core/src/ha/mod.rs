@@ -155,8 +155,10 @@ pub struct Ha {
     /// While set (and the stop still pending) this node never renews the lock
     /// in its own name: it lets the lock expire, so a node that may still be
     /// writable cannot keep or regain the lock. Cleared once the stop is
-    /// confirmed. A holder whose switchover or shutdown stop failed is not
-    /// covered: it keeps the lock on purpose (`stop_pending` alone).
+    /// confirmed. Also set when any stop (switchover, shutdown, restart) got no
+    /// answer from the postmaster. A holder whose stop was answered and is
+    /// merely slow, or whose `pg_ctl` failed, is not covered: it keeps the lock
+    /// on purpose (`stop_pending` alone).
     fenced_unconfirmed: bool,
 
     /// D6: the pending promote this node recorded in `/timeline` in this
@@ -506,6 +508,7 @@ impl Ha {
             // A fence for a lost lock or lease could not confirm the stop:
             // the lock is not renewed (it expires on its own); keep stopping.
             self.is_leader = false;
+            self.set_leader_lease(None);
             warn!(
                 "Leader lock is still in our name but PostgreSQL was fenced and not confirmed stopped; not renewing the lock, stopping PostgreSQL again (immediate)"
             );

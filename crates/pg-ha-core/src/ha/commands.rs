@@ -305,7 +305,8 @@ impl Ha {
             let result = self.postgresql.stop("fast").await;
             self.publish_not_primary().await;
             self.stop_pending = result.is_err();
-            self.fenced_unconfirmed = false;
+            // A stop the postmaster did not answer must not keep the lock.
+            self.fenced_unconfirmed = result.is_err() && self.stop_left_unanswered();
             result
         } else {
             // Prepare the standby start before touching PostgreSQL; if that

@@ -268,6 +268,9 @@ impl Ha {
         self.publish_not_primary().await;
         if let Err(e) = stopped {
             self.stop_pending = true;
+            if self.stop_left_unanswered() {
+                self.fenced_unconfirmed = true;
+            }
             error!("{fail_prefix}: {e}; pg-ha keeps fencing it until it is confirmed stopped");
             return Err(e);
         }
@@ -462,6 +465,14 @@ impl Ha {
     /// expires on its own) until a stop is confirmed.
     pub(super) fn lock_renewal_forbidden(&self) -> bool {
         self.fenced_unconfirmed && self.stop_pending
+    }
+    /// The last stop was not acknowledged by the postmaster (frozen): this
+    /// node may not keep the lock on the strength of a stop in progress, as
+    /// nothing says one is. Not in pause mode (W1: pause keeps renewing). A
+    /// stop that was answered but is slow, and a `pg_ctl` that failed (the
+    /// signal may not have been sent), do not count: the holder keeps the lock.
+    pub(super) fn stop_left_unanswered(&self) -> bool {
+        !self.is_paused && self.postgresql.last_stop_unacknowledged()
     }
     /// The lease-expiry fence: handled as loss of the lock. standby.signal +
     /// rewind-check marker first, then an immediate stop (a failed stop sets
@@ -663,6 +674,9 @@ impl Ha {
             // recovery ends in a promotion of its own: pg-ha keeps running
             // and keeps stopping it instead of promoting it.
             self.stop_pending = true;
+            if self.stop_left_unanswered() {
+                self.fenced_unconfirmed = true;
+            }
             error!(
                 "Failed to stop PostgreSQL ({}) during shutdown; pg-ha keeps stopping it until it is confirmed stopped",
                 observed.describe()

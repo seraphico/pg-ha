@@ -276,6 +276,14 @@ pub struct Postgresql {
     /// Test-only: replaces [`STOP_ACK_TIMEOUT`] so tests need not wait 5 s.
     #[cfg(test)]
     stop_ack_override: Option<Duration>,
+    /// Test-only: replaces the post-answer wait of a stop (60 s / 15 s).
+    #[cfg(test)]
+    stop_wait_override: Option<Duration>,
+    /// The last [`Postgresql::stop`] ended because the postmaster did not
+    /// acknowledge the request (no `stopping`, no exit within the bound). A
+    /// failed `pg_ctl` or a stop that was answered and then ran too long do
+    /// not set it. Cleared at the start of every stop.
+    last_stop_unacknowledged: bool,
 }
 
 /// Live WAL reader backed by a [`Postgresql`] handle from
@@ -610,6 +618,9 @@ impl Postgresql {
             fake_running: false,
             #[cfg(test)]
             stop_ack_override: None,
+            #[cfg(test)]
+            stop_wait_override: None,
+            last_stop_unacknowledged: false,
         }
     }
 
@@ -628,9 +639,14 @@ impl Postgresql {
     pub(crate) fn set_stop_ack_timeout(&mut self, ack: Duration) {
         self.stop_ack_override = Some(ack);
     }
+    /// Test-only seam: shorten the wait after the postmaster answered.
+    #[cfg(test)]
+    pub(crate) fn set_stop_wait_timeout(&mut self, wait: Duration) {
+        self.stop_wait_override = Some(wait);
+    }
     /// Test-only: the wait phase of a stop with the real bounds for `mode`.
     #[cfg(test)]
-    pub(crate) async fn wait_for_stop_for_test(&self, mode: &str) -> Result<()> {
+    pub(crate) async fn wait_for_stop_for_test(&mut self, mode: &str) -> Result<()> {
         self.wait_for_stop(StopLimits::for_mode(mode)).await
     }
     /// Graceful shutdown began: from now on `start()` fails without doing
@@ -838,11 +854,16 @@ impl Postgresql {
         if let Some(ack) = self.stop_ack_override {
             limits.ack = ack;
         }
+        #[cfg(test)]
+        if let Some(wait) = self.stop_wait_override {
+            limits.wait = wait;
+        }
         self.stop_within(mode, limits).await
     }
     async fn stop_within(&mut self, mode: &str, limits: StopLimits) -> Result<()> {
         info!(mode, "Stopping PostgreSQL");
         self.in_recovery = None;
+        self.last_stop_unacknowledged = false;
         let mut cmd = Command::new(self.pg_ctl());
         cmd.args(["stop", "-D", self.data_dir_str(), "-m", mode, "-W"])
             .stdin(std::process::Stdio::null())
@@ -879,7 +900,7 @@ impl Postgresql {
     /// Wait until the postmaster is gone. Fails when it does not answer the
     /// stop request within `limits.ack` (no exit, no `stopping` status), or
     /// when it answered and then takes longer than `limits.wait`.
-    async fn wait_for_stop(&self, limits: StopLimits) -> Result<()> {
+    async fn wait_for_stop(&mut self, limits: StopLimits) -> Result<()> {
         let started = tokio::time::Instant::now();
         let mut answered_at: Option<tokio::time::Instant> = None;
         loop {
@@ -906,6 +927,7 @@ impl Postgresql {
                         "postmaster did not acknowledge the stop request within {:?} (frozen?); the stop is not confirmed",
                         limits.ack
                     );
+                    self.last_stop_unacknowledged = true;
                     return Err(Error::Postgres(
                         "pg_ctl stop failed: postmaster did not acknowledge the stop request"
                             .to_string(),
@@ -915,6 +937,13 @@ impl Postgresql {
             }
             tokio::time::sleep(STOP_POLL_INTERVAL).await;
         }
+    }
+    /// True when the last stop failed because the postmaster never answered
+    /// (frozen): the signal was delivered but nothing says it was acted on.
+    /// False for a `pg_ctl` that failed or timed out, and for a postmaster
+    /// that answered and then took too long.
+    pub(crate) fn last_stop_unacknowledged(&self) -> bool {
+        self.last_stop_unacknowledged
     }
     /// `postmaster.pid` line 8 is `stopping` once the postmaster has acted on
     /// a shutdown request (smart, fast and immediate alike).
