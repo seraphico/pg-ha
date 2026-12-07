@@ -620,6 +620,133 @@ measure_failover_time() {
     echo "$elapsed"
 }
 
+# --- Topology-aware helpers (3 or 5 nodes), used by the soak test ---
+# The older scripts keep their own copies (qrc_* / qsh_*); these are the shared
+# versions for new scripts. e2e_set_topology 3|5 selects the compose file, the
+# container prefix and the host port scheme (REST 8007+N, PostgreSQL 5431+N,
+# RW proxy 6430+2N, RO proxy 6431+2N for nodeN).
+E2E_NODE_COUNT=3
+E2E_CPFX=pg-ha-node
+E2E_COMPOSE_FILE=docker-compose.yml
+E2E_NODES=(node1 node2 node3)
+E2E_PGDATA=/var/lib/postgresql/data
+e2e_set_topology() { # <3|5>
+    local i
+    case "$1" in
+        3) E2E_CPFX=pg-ha-node;  E2E_COMPOSE_FILE=docker-compose.yml ;;
+        5) E2E_CPFX=pg-ha5-node; E2E_COMPOSE_FILE=docker-compose.5node.yml ;;
+        *) echo "node count must be 3 or 5" >&2; return 2 ;;
+    esac
+    E2E_NODE_COUNT="$1"
+    E2E_NODES=()
+    for i in $(seq 1 "$1"); do E2E_NODES+=("node$i"); done
+}
+e2e_container() { echo "$E2E_CPFX${1#node}"; }
+e2e_url() { echo "$SCHEME://localhost:$((8007 + ${1#node}))"; }
+e2e_pg_port() { echo $((5431 + ${1#node})); }
+e2e_rw_port() { echo $((6430 + 2 * ${1#node})); }
+e2e_ro_port() { echo $((6431 + 2 * ${1#node})); }
+e2e_now() { perl -MTime::HiRes=time -e 'printf "%.2f\n", time'; }
+e2e_iso() { perl -MPOSIX -e 'print strftime("%Y-%m-%dT%H:%M:%SZ", gmtime(int($ARGV[0])))' "$1"; }
+e2e_alarm() { # <seconds> <command...>: run with a hard time limit (no coreutils timeout on macOS)
+    local secs="$1"; shift
+    perl -e 'alarm shift; exec @ARGV or exit 127' "$secs" "$@"
+}
+e2e_running() { # <node>: container is running and not paused
+    [ "$(docker inspect -f '{{.State.Running}} {{.State.Paused}}' "$(e2e_container "$1")" 2>/dev/null)" = "true false" ]
+}
+e2e_code() { # <node> <path> [max-time]: HTTP status of a REST path, 000 when unreachable
+    curl "${CURL_OPTS[@]}" -m "${3:-3}" -o /dev/null -w '%{http_code}' "$(e2e_url "$1")/$2" 2>/dev/null || echo 000
+}
+e2e_get() { # <node> <path>: body of a REST GET (with credentials)
+    curl "${CURL_OPTS[@]}" "${REST_AUTH[@]}" -m 5 "$(e2e_url "$1")/$2" 2>/dev/null
+}
+e2e_pg_state() { # <node>: w = writable primary, r = in recovery, x = no answer
+    local out
+    out=$(PGPASSWORD="$PG_PASSWORD" PGCONNECT_TIMEOUT=1 e2e_alarm 4 psql -X -h localhost -p "$(e2e_pg_port "$1")" \
+        -U "$PG_USER" -d postgres -Atc 'select pg_is_in_recovery()' 2>/dev/null)
+    case "$out" in f) echo w ;; t) echo r ;; *) echo x ;; esac
+}
+e2e_dpsql() { # <node> <sql>: psql inside the node's container (bounded)
+    e2e_alarm "${E2E_DPSQL_TIMEOUT:-15}" docker exec "$(e2e_container "$1")" psql -X -U "$PG_USER" -d postgres -Atc "$2" 2>/dev/null
+}
+e2e_sweep_line() {
+    # One look at every node, in parallel so a frozen node costs one timeout,
+    # not one per node. Prints: <ts> <n_api200> <n_writable> <api200 names> <writable names>
+    # (names comma separated, "-" for none). A node that does not answer counts
+    # in neither column, so a frozen or partitioned node is invisible here.
+    local d n pids=() api="" pgw="" na=0 nw=0 a w
+    d=$(mktemp -d)
+    for n in "${E2E_NODES[@]}"; do
+        ( echo "$(e2e_code "$n" primary 2) $(e2e_pg_state "$n")" > "$d/$n" ) &
+        pids+=("$!")
+    done
+    wait "${pids[@]}" 2>/dev/null
+    for n in "${E2E_NODES[@]}"; do
+        read -r a w < "$d/$n" 2>/dev/null || { a=000; w=x; }
+        [ "$a" = 200 ] && { na=$((na + 1)); api="$api,$n"; }
+        [ "$w" = w ] && { nw=$((nw + 1)); pgw="$pgw,$n"; }
+    done
+    rm -rf "$d"
+    api="${api#,}"; pgw="${pgw#,}"
+    echo "$(e2e_now) $na $nw ${api:--} ${pgw:--}"
+}
+E2E_SAMPLER_PID=""
+e2e_sampler_start() { # <logfile> <stopfile> [pause between sweeps, default 0.5]
+    local log="$1" stop="$2" gap="${3:-0.5}"
+    rm -f "$stop"; : > "$log"
+    (
+        while [ ! -f "$stop" ]; do
+            e2e_sweep_line >> "$log"
+            sleep "$gap"
+        done
+    ) &
+    E2E_SAMPLER_PID=$!
+}
+e2e_sampler_stop() { # <stopfile>
+    touch "$1"
+    [ -n "$E2E_SAMPLER_PID" ] && wait "$E2E_SAMPLER_PID" 2>/dev/null
+    E2E_SAMPLER_PID=""
+}
+# Ledger writer: one INSERT per connection through the RW proxies (round robin,
+# the next proxy after an error), every id that psql returned with exit 0 and an
+# empty stderr is appended to <dir>/acked.ids. A commit whose synchronous wait
+# was cancelled returns its id with a WARNING and is NOT acknowledged: it goes
+# to <dir>/rejected.log with the proxy and the error text.
+# Files in <dir>: writer.stop (create to stop), acked.ids, rejected.log.
+e2e_writer_loop() { # <dir> <table>
+    local dir="$1" table="$2" i=0 n=${#E2E_NODES[@]} port id rc
+    while [ ! -f "$dir/writer.stop" ]; do
+        port=$(e2e_rw_port "${E2E_NODES[$((i % n))]}")
+        id=$(PGAPPNAME=soak PGPASSWORD="$PG_PASSWORD" PGCONNECT_TIMEOUT=3 e2e_alarm 15 psql -X -v ON_ERROR_STOP=1 \
+            -h localhost -p "$port" -U "$PG_USER" -d postgres -qAtc "insert into $table default values returning id" 2>"$dir/writer.err")
+        rc=$?
+        if [ "$rc" = 0 ] && [ ! -s "$dir/writer.err" ] && [ -n "$id" ]; then
+            echo "$id" >> "$dir/acked.ids"
+        else
+            echo "$(e2e_now) port=$port rc=$rc id=${id:-none} $(head -c 200 "$dir/writer.err" | tr '\n\t' '  ')" >> "$dir/rejected.log"
+            i=$((i + 1))
+        fi
+        sleep 0.05
+    done
+}
+# Reader: SELECT through the RO proxies, a fresh connection each time.
+# <dir>/reads.log gets "<ts> ok|err".
+e2e_reader_loop() { # <dir> <table>
+    local dir="$1" table="$2" i=0 n=${#E2E_NODES[@]} port
+    while [ ! -f "$dir/writer.stop" ]; do
+        port=$(e2e_ro_port "${E2E_NODES[$((i % n))]}")
+        if PGAPPNAME=soak PGPASSWORD="$PG_PASSWORD" PGCONNECT_TIMEOUT=3 e2e_alarm 15 psql -X -v ON_ERROR_STOP=1 \
+            -h localhost -p "$port" -U "$PG_USER" -d postgres -qAtc "select count(*) from $table" > /dev/null 2>&1; then
+            echo "$(e2e_now) ok" >> "$dir/reads.log"
+        else
+            echo "$(e2e_now) err" >> "$dir/reads.log"
+            i=$((i + 1))
+        fi
+        sleep 0.2
+    done
+}
+
 # --- Test result summary ---
 print_results() {
     echo ""

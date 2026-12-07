@@ -708,6 +708,23 @@ curl -s http://localhost:8008/cluster | jq .
 
 For the development cluster, run `make up` directly and do not use this example. `make down` deletes the Raft and PGDATA volumes.
 
+### Long soak test
+
+Before a release, `tests/e2e/test_soak.sh` can keep the development cluster under load for hours (for example overnight). It runs a writer (one insert per connection through the RW proxy, recording every acknowledged id), a reader (through the RO proxy) and a dual-primary sampler (at every sample at most one node answers 200 on `/primary` and at most one PostgreSQL is writable). It injects one random fault at a time and gives the cluster a bounded time to recover: kill -9 of the primary's or a replica's postmaster, `docker kill` followed by `docker start`, `docker pause`, SIGSTOP/SIGCONT of the postmaster (longer than the lease and shorter than the lease), a REST switchover, and disconnecting the primary from the Docker network. Faults are drawn from a shuffled bag, so a long run covers every kind. Resources are sampled periodically: the number of test connections on the primary, the CPU of pg-ha in each container, container restart counts, and ERROR lines per node per hour.
+
+At the end it waits for a stable cluster and reads every acknowledged id from the final primary. FAIL: an acknowledged id is missing, any dual-primary sample, a fault that did not recover within its bound, a connection leak, or a sustained CPU spin. INVALID, which is not a pass: a precondition failed (the cluster was not healthy at the start, a probe returned nothing, too few acknowledged ids). Exit code 0 is a pass, 1 a failure, 3 INVALID. The summary is written as Markdown and JSON to `SOAK_RESULTS_DIR` (default `/tmp/pg-ha-soak`, never inside the repository).
+
+```bash
+make up
+# 8 hours in quorum mode; the seed is printed, SOAK_SEED=<seed> repeats the same sequence of faults
+SOAK_DURATION=8h SYNC_MODE=quorum ./tests/e2e/run_tests.sh --no-build --no-setup soak
+# 5 nodes: start docker-compose.5node.yml by hand first, then add SOAK_NODES=5
+# negative control: inject a missing id, a second primary and other defects into the recorded data; the checker must FAIL on each (run it once first)
+SOAK_SELFTEST=1 ./tests/e2e/run_tests.sh --no-build --no-setup soak
+```
+
+More parameters: `SOAK_FAULT_MIN` / `SOAK_FAULT_MAX` (seconds of quiet between two faults, default 30/120), `SOAK_FAULTS` (run only the listed faults, comma separated), `SOAK_FAILOVER_BOUND` (limit to a new primary, default 90 s), `SOAK_SETTLE_BOUND` (limit from the end of a fault to all nodes healthy, default 300 s); the rest are described at the top of the script. It is not in the default suite and runs by name only. A paused container, a partitioned node and a frozen postmaster cannot be seen from the host while they are frozen, so the sampler does not see that node during that time.
+
 ---
 
 ## Ports
