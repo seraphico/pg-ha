@@ -272,6 +272,7 @@ impl Ha {
             return Err(e);
         }
         self.stop_pending = false;
+        self.fenced_unconfirmed = false;
         // W2: confirmed stopped, so the watchdog can go now, before anything
         // else is started.
         self.reconcile_watchdog().await;
@@ -456,6 +457,12 @@ impl Ha {
         None
     }
 
+    /// A fence for a lost lock or lease has not confirmed that PostgreSQL
+    /// stopped: nothing may renew the lock in this node's name (the lock
+    /// expires on its own) until a stop is confirmed.
+    pub(super) fn lock_renewal_forbidden(&self) -> bool {
+        self.fenced_unconfirmed && self.stop_pending
+    }
     /// The lease-expiry fence: handled as loss of the lock. standby.signal +
     /// rewind-check marker first, then an immediate stop (a failed stop sets
     /// `stop_pending`).
@@ -465,6 +472,7 @@ impl Ha {
         let stopped = self
             .fence_primary("immediate", LEASE_EXPIRED_REASON, None)
             .await;
+        self.fenced_unconfirmed = stopped.is_err();
         self.postgresql.set_role(MemberRole::Replica);
         // W2: disarmed only if the stop succeeded; otherwise kept armed.
         self.reconcile_watchdog().await;
@@ -507,6 +515,9 @@ impl Ha {
     /// False when there is no lock to renew or the renewal did not land. The
     /// caller keeps PostgreSQL fenced and does not delete the lock.
     pub(super) async fn renew_held_lock(&mut self) -> bool {
+        if self.lock_renewal_forbidden() {
+            return false;
+        }
         let Some(leader) = self.cluster.leader.clone() else {
             return false;
         };

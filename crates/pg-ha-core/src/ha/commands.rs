@@ -305,6 +305,7 @@ impl Ha {
             let result = self.postgresql.stop("fast").await;
             self.publish_not_primary().await;
             self.stop_pending = result.is_err();
+            self.fenced_unconfirmed = false;
             result
         } else {
             // Prepare the standby start before touching PostgreSQL; if that

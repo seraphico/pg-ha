@@ -30,7 +30,7 @@
 | L2 | 持有 leader lock 的节点上，PostgreSQL **不在** recovery（可写 Primary）。 | 持有 |
 | L3 | 未持有 lock、且对外以副本身份服务的节点，PostgreSQL **处于** recovery；或处于文档定义的过渡态（rewind / rejoin / bootstrap），过渡态不得对外宣称 Primary。 | 持有 |
 | L4 | DCS `members/{name}.role`（及 HA 内存视图）与该节点真实 PG 角色一致；允许至多约一个 HA cycle 的传播延迟，延迟上限应可观测。 | 持有 |
-| L5 | 节点失去 leader lock 后，不得继续以可写 Primary 对外服务（须停库、拒绝写、或进入 rejoin 路径之一；具体策略以实现为准，但结果必须满足本条）。**时间界**：锁持有者最晚在「最后一次成功的抢锁 / 续锁**开始前**的时刻 + 写入锁的 TTL − `watchdog.safety_margin`」变为不可写，不论 DCS 调用是否返回（见 1a「leader 租约」）。前提：节点间墙钟偏差小于 `safety_margin`（再减去约 0.1 秒的围栏耗时）。pause 下豁免（W1）。优雅关停的收尾（CHECKPOINT + 停库）同样受这个时间界约束（1a「leader 租约」）。 | 持有 |
+| L5 | 节点失去 leader lock 后，不得继续以可写 Primary 对外服务（须停库、拒绝写、或进入 rejoin 路径之一；具体策略以实现为准，但结果必须满足本条）。**时间界**：锁持有者最晚在「最后一次成功的抢锁 / 续锁**开始前**的时刻 + 写入锁的 TTL − `watchdog.safety_margin`」变为不可写，不论 DCS 调用是否返回（见 1a「leader 租约」）。前提：节点间墙钟偏差小于 `safety_margin`（再减去约 0.1 秒的围栏耗时）。pause 下豁免（W1）。优雅关停的收尾（CHECKPOINT + 停库）同样受这个时间界约束（1a「leader 租约」）。因锁或租约丢失而围栏、却没能确认停库的节点，在确认之前不续锁（1a「leader 租约」）。 | 持有 |
 
 **稳态检查（示例）**
 
@@ -110,6 +110,7 @@
 - 参数约束：`ttl ≥ loop_wait + retry_timeout + watchdog.safety_margin`，并且 `retry_timeout ≥ 1`。健康的主库要在租约内完成一轮 HA 周期加一次有界的续锁写（这次写包含等待新的 Raft leader）。静态配置（包括环境变量覆盖后的值和 `bootstrap.dcs`）不满足时拒绝启动；`PATCH` / `PUT /config` 改动 `ttl`、`loop_wait` 或 `retry_timeout` 后不满足时返回 400，配置不写入。动态配置缺省的项按接收请求的节点的静态值计算。
 - 代价：PG 或 DCS 慢到一轮续锁来不及在租约内完成时（例如 docker 配置下 `pg_is_in_recovery()` 接近 5 秒的超时），健康的主库也会被围栏，集群多一次 failover。这是用可用性换 L5。
 - PostgreSQL 无应答：pg-ha 对 PostgreSQL 的每一次调用（连接、启动和认证、每条语句）都有时间上限（连接 5 秒，一次调用共 5 秒；关停时的 CHECKPOINT 取 30 秒与 `shutdown.drain_timeout_secs` 中较小者），超时按该调用原有的错误处理，所以 PostgreSQL 卡死不会再卡住 HA 循环。持锁节点在某个周期里观测不到自己的 PostgreSQL（`pg_is_in_recovery()` 没有回答）时不续锁：这个周期留在原地，每秒重新观测一次，观测成功后立刻续锁。周期仍在上面的租约竞速之内，所以 PostgreSQL 一直不回答时，锁不再被续，租约在最后一次续锁后 `ttl − watchdog.safety_margin` 到期并执行同一个租约到期围栏，围栏时刻、锁到期时刻与此前调用无上限时相同，其他节点在锁到期后接管。短于租约的无应答只推迟一次续锁，不围栏。持锁但本进程还没有租约的节点（例如 pg-ha 重启后锁仍在 DCS 里）没有可等的到期时间，PostgreSQL 无应答时立即按租约到期围栏，不等待。没有这条规则时，调用有了上限后周期会正常结束并一直续锁，卡死的主库永远持有锁，不发生 failover。不持锁的节点不受影响；pause 下照常续锁（pause 下没有租约围栏，等待只会无限持锁）；停库失败（优雅关停或 switchover 的 PG 停不掉，`stop_pending`）以及关停期间的持锁节点也照常续锁：它故意保住锁，免得其他节点在这个 PG 可能仍可写时提升。
+- 停库有界、围栏未确认：`pg_ctl stop` 只发信号（`-W`），之后 pg-ha 自己查看 `postmaster.pid` 等待，pg_ctl 不再阻塞 HA 循环。postmaster 退出（pid 文件消失）即停库确认。postmaster 响应了请求（`postmaster.pid` 第 8 行为 `stopping`）之后，最多再等 60 秒（`immediate` 为 15 秒），与此前 `pg_ctl -w` 的上限一致，所以健康但很慢的停库不会变成失败。5 秒内既没退出也没响应（postmaster 被 SIGSTOP 冻结、虚拟机挂起）时，返回「停库未确认」，与此前 pg_ctl 超时是同一个错误，走同样的 `stop_pending` 和每轮重试；停止信号在放弃等待之前已发出，postmaster 恢复运行后立即生效，不需要重发。**规则**：因锁或租约丢失而围栏（租约到期围栏、续锁失败或 DCS 不可达的降级）时，停库未确认就设 `fenced_unconfirmed`。在停库确认之前，本节点不以自己的名义续锁，即使 DCS 视图里锁还写着本节点；锁自然过期。每轮仍以 `immediate` 重试停库，确认后清除标志。选举侧不变：`stop_pending` 期间不参选、不 promote、不跟随。此前这一点靠停库阻塞 60 秒、锁早已过期，碰巧成立；停库有界之后，由这条规则保证。**不适用**：switchover 降级和优雅关停的停库失败（`stop_pending`）仍然持锁、续锁、重试，见上面「PostgreSQL 无应答」一条与第 9 节。
 - pause 下豁免：与 pause 下续锁失败保持主库一致（W1，pause 时其他节点不会自动抢锁），租约到期不围栏。
 - 优雅关停（`Ha::graceful_shutdown`，`src/main.rs` 只调用它）：
   1. 收到第一个 SIGTERM / SIGINT 时标记关停：`/primary` 从此 503（H1），pg-ha 不再启动 PG（启动规则），管理命令一律拒绝（`Graceful shutdown in progress; command rejected`）。REST API 在整个关停期间继续服务。
@@ -377,7 +378,7 @@
 | ~~动态修改 `ttl` 不改变写入锁的 TTL~~ | L5 / C1 | **已闭合（2026-10-30）**：`process_dynamic_config` 在应用 HA 参数后调用 `DcsAdapter::set_lock_timing`；`RaftDcs` 用原子值更新锁 TTL 与写超时，租约继续读 `dcs.ttl()` |
 | TTL 过期仍受 Raft leader 墙钟影响 | L5 | 写入日志前由 Raft leader 用自己的时钟覆盖 `now`（`stamp_leader_time`），发起节点的时钟不再决定锁是否过期。本地读取仍用读取节点的墙钟，所以时钟快的节点可能在本地视图里认为锁已过期，但抢锁要经过 leader 的 `now`，在 leader 认为锁还在时会失败。Raft leader 的时钟比锁持有者快超过 `safety_margin`（减去约 0.1 秒）时，新主仍可能在旧主围栏前出现 |
 | ~~Raft RPC 的身份检查尚未实现~~ | P6 | **已闭合（2026-12-03）**：每个 Raft RPC 都要带目标 ID 和 `cluster_id` 头，缺头、目标 ID 不符、`cluster_id` 不符一律 409；启动时与可达对端比对 `cluster_id`，并检查本节点地址在成员表里；丢了数据目录的节点不再采纳 leader 的 `cluster_id`，它的 identify 发现集群已存在而自己不在成员表里后退出。此前登记的两个过渡风险（丢了数据目录的节点可能采纳 leader 的 `cluster_id`；持有别的 `cluster_id` 的节点仍处理别的集群的 RPC）都已闭合 |
-| 停库一直失败时锁一直被占（switchover 与优雅关停） | L5 / S1 | 用可用性换安全：持锁节点每轮续锁、重试停库，集群不换主，没有可写主对外（`/primary` 503）。运维处理见运维指南「关停卡住」「switchover 卡住」 |
+| 停库一直失败时锁一直被占（switchover 与优雅关停） | L5 / S1 | 用可用性换安全：持锁节点每轮续锁、重试停库，集群不换主，没有可写主对外（`/primary` 503）。运维处理见运维指南「关停卡住」「switchover 卡住」。postmaster 被冻结（SIGSTOP、虚拟机挂起）而停库未确认时同样如此：停库每轮 5 秒就返回，持锁者继续续锁，直到 PostgreSQL 恢复或运维处理。停库有界之前，阻塞的 pg_ctl 超过租约，租约围栏让锁过期后会 failover，现在不会 |
 | 主库正常关停期间写不可用 | H4 / S1 | drain（默认 30 秒，只等待，不看连接是否清零）+ CHECKPOINT + 停库期间 `/primary` 503 且锁被续着，别的节点不接管。先 switchover 再停主库，或把主库的 `drain_timeout_secs` 调短 |
 | `maximum_lag_on_failover` 已接入选举（已接入） | S5 / S2 | `is_healthiest_node` 读取该阈值：参照是当轮已通过资格/running/sync 闸门的候选集合（含自身）里最大的 `wal_position`，落后该最大值超过阈值的候选（含自身）不参选；`wal_position` 未知的候选保守排除；阈值为 `None`（默认）时功能关闭、行为与接入前一致。与同步侧的 `maximum_lag_on_syncnode` 一致，也用 `None` 作唯一 off-state |
 | `replication_lag` 是相对 leader 上次发布位置的近似值（近似值） | H2 | lag 按 leader 最后发布的 `wal_position` 计算，写入很重时偏小，最多约少一个 `loop_wait` 的 WAL；衡量的是已收到（`max(receive, replay)`）而非已应用；没有 leader 记录或位置缺失时为未知（`null` / 指标省略），`/replica?lag=` 对未知 fail-open |
@@ -388,6 +389,7 @@
 
 | 日期 | PR | 说明 |
 |------|----|------|
+| 2026-12-07 | #143 | 1a「leader 租约」新增「停库有界、围栏未确认」一条；L5 同步。`pg_ctl stop` 改为只发信号（`-W`），pg-ha 自己等待：postmaster 5 秒内既不退出也不响应（`postmaster.pid` 第 8 行 `stopping`）即返回停库未确认（与此前 pg_ctl 超时是同一个错误），响应之后最多等 60 秒（`immediate` 15 秒），HA 循环不再被冻结的 postmaster 阻塞 60 秒。新增规则：因锁或租约丢失而围栏且停库未确认时，确认之前不续本节点名下的锁，让它自然过期，每轮重试停库；此前靠阻塞 60 秒让锁碰巧过期。switchover 与优雅关停停库失败的持锁节点规则不变（持锁、续锁、重试）；postmaster 冻结时它们会一直占锁到 PostgreSQL 恢复或运维处理（第 9 节同步，运维指南写明处理方法） |
 | 2026-12-06 | #141 | 1a「leader 租约」新增「PostgreSQL 无应答」一条：对 PostgreSQL 的每次调用都有时间上限；持锁节点观测不到自己的 PostgreSQL 时不续锁（周期留在租约竞速之内，每秒重新观测，成功后立刻续锁），PostgreSQL 一直不回答时由既有租约到期围栏在原来的时刻围栏，短于租约的无应答只推迟一次续锁。此前持锁主库的 PostgreSQL 卡死时，HA 循环因没有上限的调用卡住，既不续锁，租约到期围栏才偶然生效；调用有上限后循环会继续续锁，这条规则把原来的结果（停止续锁、同一时刻围栏、锁到期后 failover）固定为规则。L5 和租约的判定不变。健康检查在 HA 循环停滞时返回 503（`ha_loop_stalled`，见运维指南） |
 | 2026-12-04 | #130 | 关停规则里「不覆盖」一段更正：docker 里容器的 PID 1 现在是 tini，pg-ha 是它的子进程（原写 PID 1 是 pg-ha）；pg-ha 退出时 tini 随之退出，PG 仍与容器一起被杀。不变量本身不变 |
 | 2026-12-03 | #127 | P6 补充并关闭第 9 节登记的两个过渡风险：每个 Raft RPC 带 `x-pg-ha-cluster-id` 和 `x-pg-ha-target-id`，缺头、目标 ID 不是本节点、`cluster_id` 不一致、本节点有 Raft 状态却没有 `cluster_id` 一律 409（目标 ID 先于采纳，丢了数据目录的节点不会采纳 leader 的 `cluster_id`）；服务端 ERROR 每个对端每 30 秒最多一条，客户端先读状态码并记 WARN；启动时与可达对端比对 `cluster_id`，检查本节点地址与成员表一致，数据目录丢失的节点退出。`/raft/identify` 不受这些头约束，仍在 P5 的 mTLS 之后。P5 正文不变 |

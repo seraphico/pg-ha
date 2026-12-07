@@ -13,6 +13,40 @@ use std::time::Duration;
 use tokio::process::Command;
 use tracing::{debug, error, info, warn};
 
+/// How long a stop request may go unanswered: the postmaster neither exits nor
+/// writes `stopping` to `postmaster.pid`. Same bound as `PG_CALL_TIMEOUT` (a
+/// postmaster that does not answer), below the default `loop_wait`.
+pub(crate) const STOP_ACK_TIMEOUT: Duration = Duration::from_secs(5);
+/// After the postmaster answered, how long the stop may take (`pg_ctl -w`
+/// default). A large database can legitimately need this long to checkpoint.
+const STOP_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
+/// `immediate` kills the children after at most 5 s (`SIGKILL_CHILDREN_AFTER_SECS`
+/// in PostgreSQL), so it never needs the full wait.
+const STOP_IMMEDIATE_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
+const STOP_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Time bounds of one stop.
+#[derive(Debug, Clone, Copy)]
+struct StopLimits {
+    /// Until the postmaster must have answered (exited or written `stopping`).
+    ack: Duration,
+    /// From the answer until the postmaster must be gone.
+    wait: Duration,
+}
+
+impl StopLimits {
+    fn for_mode(mode: &str) -> Self {
+        Self {
+            ack: STOP_ACK_TIMEOUT,
+            wait: if mode == "immediate" {
+                STOP_IMMEDIATE_WAIT_TIMEOUT
+            } else {
+                STOP_WAIT_TIMEOUT
+            },
+        }
+    }
+}
+
 /// Redact password from a libpq-style connection string for safe logging.
 /// Replaces the whole value of every `password` key (quoted or not, with
 /// spaces, quotes and backslashes inside) with `***`; everything else is kept.
@@ -239,6 +273,9 @@ pub struct Postgresql {
     /// unchanged.
     #[cfg(test)]
     fake_running: bool,
+    /// Test-only: replaces [`STOP_ACK_TIMEOUT`] so tests need not wait 5 s.
+    #[cfg(test)]
+    stop_ack_override: Option<Duration>,
 }
 
 /// Live WAL reader backed by a [`Postgresql`] handle from
@@ -571,6 +608,8 @@ impl Postgresql {
             last_received_wal: std::sync::Arc::new(std::sync::Mutex::new(None)),
             #[cfg(test)]
             fake_running: false,
+            #[cfg(test)]
+            stop_ack_override: None,
         }
     }
 
@@ -584,6 +623,16 @@ impl Postgresql {
         self.fake_running = running;
     }
 
+    /// Test-only seam: shorten the stop acknowledgement bound.
+    #[cfg(test)]
+    pub(crate) fn set_stop_ack_timeout(&mut self, ack: Duration) {
+        self.stop_ack_override = Some(ack);
+    }
+    /// Test-only: the wait phase of a stop with the real bounds for `mode`.
+    #[cfg(test)]
+    pub(crate) async fn wait_for_stop_for_test(&self, mode: &str) -> Result<()> {
+        self.wait_for_stop(StopLimits::for_mode(mode)).await
+    }
     /// Graceful shutdown began: from now on `start()` fails without doing
     /// anything (one check for every start path).
     pub fn block_starts(&mut self) {
@@ -772,29 +821,108 @@ impl Postgresql {
         ))
     }
 
-    /// Stop PostgreSQL with the specified mode (smart, fast, immediate)
+    /// Stop PostgreSQL with the specified mode (smart, fast, immediate).
+    ///
+    /// Bounded: `pg_ctl stop -W` only sends the signal, then pg-ha watches
+    /// `postmaster.pid` itself (see [`StopLimits`]). A postmaster that neither
+    /// exits nor reports `stopping` within [`STOP_ACK_TIMEOUT`] (frozen by
+    /// SIGSTOP, a hung VM) is reported as an unconfirmed stop, the same error
+    /// a pg_ctl timeout gave before. The signal is already delivered by then
+    /// and takes effect when the postmaster runs again. A stop that is still
+    /// running is never turned into a failure earlier than before: once the
+    /// postmaster answered, the wait lasts as long as `pg_ctl -w` did.
     pub async fn stop(&mut self, mode: &str) -> Result<()> {
+        #[allow(unused_mut)]
+        let mut limits = StopLimits::for_mode(mode);
+        #[cfg(test)]
+        if let Some(ack) = self.stop_ack_override {
+            limits.ack = ack;
+        }
+        self.stop_within(mode, limits).await
+    }
+    async fn stop_within(&mut self, mode: &str, limits: StopLimits) -> Result<()> {
         info!(mode, "Stopping PostgreSQL");
         self.in_recovery = None;
-
-        let status = Command::new(self.pg_ctl())
-            .args(["stop", "-D", self.data_dir_str(), "-m", mode, "-w"])
+        let mut cmd = Command::new(self.pg_ctl());
+        cmd.args(["stop", "-D", self.data_dir_str(), "-m", mode, "-W"])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .status()
-            .await?;
-
-        if status.success() {
-            self.state = PgState::Stopped;
-            info!("PostgreSQL stopped");
-            Ok(())
-        } else {
+            .kill_on_drop(true);
+        let mut child = cmd.spawn()?;
+        // `pg_ctl stop -W` returns at once. The deadline is on the OS clock
+        // (not tokio's), so a paused test clock cannot expire it while the
+        // child process really runs.
+        let deadline = std::time::Instant::now() + limits.ack;
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            if std::time::Instant::now() >= deadline {
+                warn!("pg_ctl stop did not return within {:?}", limits.ack);
+                let _ = child.kill().await;
+                return Err(Error::Postgres(
+                    "pg_ctl stop did not return in time".to_string(),
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        if !status.success() {
             warn!("pg_ctl stop returned non-zero (exit: {:?})", status.code());
-            Err(Error::Postgres("pg_ctl stop failed".to_string()))
+            return Err(Error::Postgres("pg_ctl stop failed".to_string()));
+        }
+        self.wait_for_stop(limits).await?;
+        self.state = PgState::Stopped;
+        info!("PostgreSQL stopped");
+        Ok(())
+    }
+    /// Wait until the postmaster is gone. Fails when it does not answer the
+    /// stop request within `limits.ack` (no exit, no `stopping` status), or
+    /// when it answered and then takes longer than `limits.wait`.
+    async fn wait_for_stop(&self, limits: StopLimits) -> Result<()> {
+        let started = tokio::time::Instant::now();
+        let mut answered_at: Option<tokio::time::Instant> = None;
+        loop {
+            if !self.is_running() {
+                return Ok(());
+            }
+            let now = tokio::time::Instant::now();
+            if answered_at.is_none() && self.postmaster_status_is_stopping() {
+                answered_at = Some(now);
+            }
+            match answered_at {
+                Some(at) if now - at >= limits.wait => {
+                    warn!(
+                        "PostgreSQL did not finish stopping within {:?}",
+                        limits.wait
+                    );
+                    return Err(Error::Postgres(
+                        "pg_ctl stop failed: PostgreSQL did not finish stopping in time"
+                            .to_string(),
+                    ));
+                }
+                None if now - started >= limits.ack => {
+                    warn!(
+                        "postmaster did not acknowledge the stop request within {:?} (frozen?); the stop is not confirmed",
+                        limits.ack
+                    );
+                    return Err(Error::Postgres(
+                        "pg_ctl stop failed: postmaster did not acknowledge the stop request"
+                            .to_string(),
+                    ));
+                }
+                _ => {}
+            }
+            tokio::time::sleep(STOP_POLL_INTERVAL).await;
         }
     }
-
+    /// `postmaster.pid` line 8 is `stopping` once the postmaster has acted on
+    /// a shutdown request (smart, fast and immediate alike).
+    fn postmaster_status_is_stopping(&self) -> bool {
+        std::fs::read_to_string(self.postmaster_pid_path())
+            .map(|c| c.lines().nth(7).is_some_and(|l| l.trim() == "stopping"))
+            .unwrap_or(false)
+    }
     /// Promote a standby to primary using pg_ctl promote.
     ///
     /// Success means `pg_ctl promote -w` reported completion. It does not set
