@@ -383,7 +383,7 @@ curl -u admin:secret -X POST http://localhost:8008/switchover \
 3. 续一次 leader lock（命令执行期间 HA 循环不跑）；续锁失败则按租约到期围栏，返回 error `Switchover aborted: leader lock renewal failed; ...`
 4. 写入 `standby.signal` 并 fsync；有 candidate 时把 `postgresql.auto.conf` 的 `primary_conninfo` 指到候选，没有时删除 `primary_conninfo`；`postgresql.auto.conf` 的其他设置保留
 5. `pg_ctl stop -m fast`，角色改为 Replica
-6. 确认停库后才删除本节点 leader lock。停库失败时锁留下，返回 error `Switchover initiated, but stopping PostgreSQL failed: ...; pg-ha keeps fencing it and holds the leader lock`，之后每轮续锁并重试停库（见下文「switchover 卡住」）。删除锁失败时也留下锁，并且不启动 PostgreSQL（`Not starting PostgreSQL: the leader lock may still be ours ...`），下一轮重试删除；确认锁已不是自己的之后才以备库启动
+6. 确认停库后才删除本节点 leader lock。停库失败时锁留下，返回 error `Switchover initiated, but stopping PostgreSQL failed: ...; pg-ha keeps fencing it and holds the leader lock`，之后每轮续锁并重试停库（见下文「switchover 卡住」；postmaster 被冻结时见「关停卡住」末尾）。删除锁失败时也留下锁，并且不启动 PostgreSQL（`Not starting PostgreSQL: the leader lock may still be ours ...`），下一轮重试删除；确认锁已不是自己的之后才以备库启动
 
 ```mermaid
 sequenceDiagram
@@ -1106,7 +1106,7 @@ pg-ha 收到第一个 SIGTERM 或 SIGINT 后（`Ha::graceful_shutdown`）：
 
 **先 switchover 再停主库。** 直接停主库时，drain + CHECKPOINT + 停库整段时间（默认 30 秒以上）都没有可写主：锁被续着，别的节点不接管，`/primary` 处处 503。switchover 之后再停旧主（现在是 Replica）没有这段写不可用；做不到时，可把主库的 `drain_timeout_secs` 调短。
 
-**systemd `TimeoutStopSec`** 必须大于 `drain_timeout_secs` + CHECKPOINT + 停库 + 删除锁的时间：持锁节点的 CHECKPOINT + 停库不超过 `ttl − safety_margin`，不持锁的节点停库最多约 2 × 60 秒（`pg_ctl stop -w` 的等待，快速一次、立即一次），删除锁最多 `retry_timeout`。默认配置下 30 + 25 + 10 = 65 秒，不持锁节点 30 + 120 秒，部署指南的示例用 180 秒。超时后 systemd 发 SIGKILL，pg-ha 被杀，上面的规则就无法执行：`KillMode=mixed` 时 SIGKILL 会杀掉 unit cgroup 里的所有进程，包括 pg-ha 启动的 PostgreSQL（它崩溃而不是留着可写）；PostgreSQL 不在 pg-ha 的 cgroup 里时会继续可写，锁过期后没人围栏它。Docker 同理：`docker stop -t <秒>` 要大于上面的时间，容器的 PID 1 是 tini，pg-ha 是它的子进程；pg-ha 被杀时 tini 随之退出，PostgreSQL 一起被杀。停不掉 PostgreSQL 时 pg-ha 会一直不退出，systemd / Docker 最终会 SIGKILL 它，所以出现「关停卡住」的 ERROR 时要在超时前按下面的步骤处理。
+**systemd `TimeoutStopSec`** 必须大于 `drain_timeout_secs` + CHECKPOINT + 停库 + 删除锁的时间：持锁节点的 CHECKPOINT + 停库不超过 `ttl − safety_margin`，不持锁的节点停库最多约 2 × 60 秒（postmaster 响应后的等待，快速一次、立即一次；postmaster 不响应时每次 5 秒就放弃），删除锁最多 `retry_timeout`。默认配置下 30 + 25 + 10 = 65 秒，不持锁节点 30 + 120 秒，部署指南的示例用 180 秒。超时后 systemd 发 SIGKILL，pg-ha 被杀，上面的规则就无法执行：`KillMode=mixed` 时 SIGKILL 会杀掉 unit cgroup 里的所有进程，包括 pg-ha 启动的 PostgreSQL（它崩溃而不是留着可写）；PostgreSQL 不在 pg-ha 的 cgroup 里时会继续可写，锁过期后没人围栏它。Docker 同理：`docker stop -t <秒>` 要大于上面的时间，容器的 PID 1 是 tini，pg-ha 是它的子进程；pg-ha 被杀时 tini 随之退出，PostgreSQL 一起被杀。停不掉 PostgreSQL 时 pg-ha 会一直不退出，systemd / Docker 最终会 SIGKILL 它，所以出现「关停卡住」的 ERROR 时要在超时前按下面的步骤处理。
 
 关停相关日志：
 
@@ -1148,6 +1148,8 @@ sudo -u postgres kill -QUIT $(head -1 $PGDATA/postmaster.pid)
 ```
 
 不要在 PostgreSQL 还在跑时 `kill -9` pg-ha。
+
+**postmaster 被冻结时**（SIGSTOP、虚拟机挂起）：停库每次最多 5 秒就返回，HA 循环不会被卡住，`/liveness` 不会因此变 503。postmaster 5 秒内既不退出也不响应时，日志 WARN `postmaster did not acknowledge the stop request within 5s (frozen?); the stop is not confirmed`，停库按失败处理，pg-ha 每轮重试。停止信号已经送达，postmaster 一恢复运行就会执行。持锁节点（关停或 switchover 的停库）在此期间继续占锁、续锁，集群没有可写主，也不会换主：这是上面「故意的」取舍，冻结时同样适用。处理：恢复 postmaster（`kill -CONT <postmaster pid>`，或恢复虚拟机），排队的停止信号随即生效；确实无法恢复时，在机器层面结束整个 PostgreSQL 进程（postmaster 和它的后端，或重启主机），pg-ha 发现 PostgreSQL 已停就释放锁。只结束 postmaster 不够：已建立的后端连接在它们自己退出前仍可能写入。
 
 #### switchover 卡住
 

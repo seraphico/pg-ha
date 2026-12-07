@@ -150,6 +150,14 @@ pub struct Ha {
     /// unobserved server is fenced again every cycle, and a primary is fenced
     /// instead of campaigning.
     stop_pending: bool,
+    /// A fence for a lost lock or lease (lease expiry, a demotion after a failed
+    /// renewal or an unreachable DCS) could not confirm that PostgreSQL stopped.
+    /// While set (and the stop still pending) this node never renews the lock
+    /// in its own name: it lets the lock expire, so a node that may still be
+    /// writable cannot keep or regain the lock. Cleared once the stop is
+    /// confirmed. A holder whose switchover or shutdown stop failed is not
+    /// covered: it keeps the lock on purpose (`stop_pending` alone).
+    fenced_unconfirmed: bool,
 
     /// D6: the pending promote this node recorded in `/timeline` in this
     /// lock term. Retries after a failed promote reuse it; cleared when the
@@ -258,6 +266,7 @@ impl Ha {
             applied_sync_standby_names: None,
             sync_pg_list_changed_flush_lsn: None,
             stop_pending: false,
+            fenced_unconfirmed: false,
             promote_pending: None,
             pending_history: None,
             timeline_problem_logged: None,
@@ -442,6 +451,7 @@ impl Ha {
         if !self.postgresql.is_running() {
             // Confirmed stopped: a pending demotion stop is no longer pending.
             self.stop_pending = false;
+            self.fenced_unconfirmed = false;
             if self.shutting_down {
                 // The shutdown releases the lock (after this check) and
                 // exits; nothing here may delete the lock or start PostgreSQL.
@@ -492,6 +502,18 @@ impl Ha {
             .map(|l| l.name.as_str())
             .unwrap_or("");
 
+        if lock_owner == self.config.name && self.lock_renewal_forbidden() {
+            // A fence for a lost lock or lease could not confirm the stop:
+            // the lock is not renewed (it expires on its own); keep stopping.
+            self.is_leader = false;
+            warn!(
+                "Leader lock is still in our name but PostgreSQL was fenced and not confirmed stopped; not renewing the lock, stopping PostgreSQL again (immediate)"
+            );
+            let _ = self.retry_pending_stop("immediate").await;
+            return CycleResult::Error(
+                "fenced PostgreSQL not confirmed stopped; leader lock not renewed".into(),
+            );
+        }
         if lock_owner == self.config.name {
             // I hold the lock — renew it, but not while my own PostgreSQL
             // is unobserved (the lease then runs out and fences).
@@ -1071,7 +1093,8 @@ impl Ha {
             );
         }
         // A failed stop is logged and recorded in stop_pending.
-        let _ = self.stop_after_demotion_write("immediate").await;
+        let stopped = self.stop_after_demotion_write("immediate").await;
+        self.fenced_unconfirmed = stopped.is_err();
         self.postgresql.set_role(MemberRole::Replica);
         match written {
             Ok(()) => CycleResult::Follower(
@@ -1289,7 +1312,8 @@ impl Ha {
                     "Failed to write standby configuration before DCS-error demotion: {e}; stopping PostgreSQL anyway"
                 );
             }
-            let _ = self.stop_after_demotion_write("fast").await;
+            let stopped = self.stop_after_demotion_write("fast").await;
+            self.fenced_unconfirmed = stopped.is_err();
             self.postgresql.set_role(MemberRole::Replica);
             match written {
                 Ok(()) => {

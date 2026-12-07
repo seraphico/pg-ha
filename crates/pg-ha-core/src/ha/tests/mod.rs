@@ -7,6 +7,7 @@ mod promote_and_history_tests;
 mod quorum_vote_tests;
 mod quorum_win_tests;
 mod rejoin_and_shutdown_tests;
+mod stop_bounded_tests;
 use super::*;
 use crate::cluster::{
     ClusterTimeline, Failover, Leader, Member, MemberRole, MemberState, TimelineRecord,
@@ -955,6 +956,15 @@ enum FakeBin {
     /// As `PgCtlRecords`, and `promote` creates `pg_wal/00000003.history`
     /// like a real promote of a timeline 2 standby (begin 0/3000).
     PgCtlPromotes,
+    /// pg_ctl stop: the signal is "sent" (exit 0, mode recorded) but a
+    /// frozen postmaster does nothing: `postmaster.pid` stays, unless
+    /// `pg-ha-test.stop_works` exists (the postmaster runs again).
+    PgCtlStopSilent,
+    /// pg_ctl stop: the call itself never returns (sleeps 30 s).
+    PgCtlStopSendHangs,
+    /// pg_ctl stop: the postmaster answers (`stopping` on line 8 of
+    /// `postmaster.pid`) and finishes 2.5 s later: a healthy slow stop.
+    PgCtlStopSlowButAnswers,
 }
 
 /// pg_rewind --target-pgdata <dir> ...: $2 is the data directory.
@@ -963,7 +973,7 @@ const FAKE_REWIND_OK: &str =
 const FAKE_PSQL_PRIMARY: &str = "echo f\nexit 0\n";
 
 impl FakeBin {
-    const ALL: [FakeBin; 16] = [
+    const ALL: [FakeBin; 19] = [
         FakeBin::ControldataInProduction,
         FakeBin::ControldataShutDownInRecovery,
         FakeBin::ControldataFromFile,
@@ -980,6 +990,9 @@ impl FakeBin {
         FakeBin::UncleanTargetSingleUserFails,
         FakeBin::PgCtlRecords,
         FakeBin::PgCtlPromotes,
+        FakeBin::PgCtlStopSilent,
+        FakeBin::PgCtlStopSendHangs,
+        FakeBin::PgCtlStopSlowButAnswers,
     ];
 
     fn dir_name(self) -> &'static str {
@@ -1000,6 +1013,9 @@ impl FakeBin {
             FakeBin::UncleanTargetSingleUserFails => "unclean-target-single-user-fails",
             FakeBin::PgCtlRecords => "pg-ctl-records",
             FakeBin::PgCtlPromotes => "pg-ctl-promotes",
+            FakeBin::PgCtlStopSilent => "pg-ctl-stop-silent",
+            FakeBin::PgCtlStopSendHangs => "pg-ctl-stop-send-hangs",
+            FakeBin::PgCtlStopSlowButAnswers => "pg-ctl-stop-slow-but-answers",
         }
     }
 
@@ -1076,6 +1092,19 @@ impl FakeBin {
                 "pg_ctl",
                 "echo \"$*\" >> \"$3/pg-ha-test.pg_ctl_calls\"\n\
                      if [ \"$1\" = promote ]; then printf '2\\t0/3000\\tno recovery target specified\\n' > \"$3/pg_wal/00000003.history\"; fi\nexit 0\n",
+            )],
+            // stop -D <dir> -m <mode> -W: $3 is the data directory, $5 the mode.
+            FakeBin::PgCtlStopSilent => vec![(
+                "pg_ctl",
+                "[ \"$1\" = stop ] || exit 1\necho \"$5\" >> \"$3/pg-ha-test.stop_modes\"\n[ -e \"$3/pg-ha-test.stop_works\" ] && rm -f \"$3/postmaster.pid\"\nexit 0\n",
+            )],
+            FakeBin::PgCtlStopSendHangs => vec![(
+                "pg_ctl",
+                "[ \"$1\" = stop ] || exit 1\necho \"$5\" >> \"$3/pg-ha-test.stop_modes\"\nexec sleep 30\n",
+            )],
+            FakeBin::PgCtlStopSlowButAnswers => vec![(
+                "pg_ctl",
+                "[ \"$1\" = stop ] || exit 1\necho \"$5\" >> \"$3/pg-ha-test.stop_modes\"\nprintf '%s\\n%s\\n1\\n5432\\n/tmp\\n*\\n1\\nstopping\\n' \"$PPID\" \"$3\" > \"$3/postmaster.pid\"\n(sleep 2.5; rm -f \"$3/postmaster.pid\") >/dev/null 2>&1 &\nexit 0\n",
             )],
         }
     }
