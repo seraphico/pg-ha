@@ -711,18 +711,18 @@ curl -s http://localhost:8008/cluster | jq .
 
 发版前可以用 `tests/e2e/test_soak.sh` 让开发集群连续跑几个小时（例如过夜）。它同时跑一个写入器（经 RW 代理逐条插入，记录每个已确认的 id）、一个读取器（经 RO 代理）和一个双主采样器（每次采样至多一个节点对 `/primary` 返回 200、至多一个 PostgreSQL 可写），并且每次只注入一个随机故障，给集群一个有上限的恢复时间：kill -9 主库或备库的 postmaster、`docker kill` 后再 `docker start`、`docker pause`、对 postmaster 发 SIGSTOP/SIGCONT（长于租约和短于租约两种）、REST 切换、断开主库的 Docker 网络。故障从打乱的袋子里抽取，长时间运行会覆盖每一种。同时周期性采样资源：测试连接在主库上的数量、每个容器里 pg-ha 的 CPU、容器重启次数、各节点每小时 ERROR 行数。
 
-结束时等集群稳定，从最终主库读出所有已确认的 id。判定：已确认的 id 缺失、任何一次双主、某个故障没有在上限内恢复、连接泄漏或 CPU 持续打满，都是 FAIL；前提不成立（起点集群不健康、采样为空、已确认 id 太少）是 INVALID，不算通过。退出码 0 通过、1 失败、3 INVALID。摘要写成 Markdown 和 JSON，放在 `SOAK_RESULTS_DIR`（默认 `/tmp/pg-ha-soak`，不能在仓库内）。
+结束时等集群稳定，从最终主库读出所有已确认的 id。判定：已确认的 id 缺失、任何一次双主、某个故障没有在上限内恢复、连接泄漏、CPU 持续打满、读取器最后两分钟没有成功读过一次，都是 FAIL；前提不成立（起点集群不健康、采样为空、已确认 id 太少）是 INVALID，不算通过。直接运行 `test_soak.sh` 时退出码 0 通过、1 失败、3 INVALID；`run_tests.sh` 会把所有非零退出码变成 1，经过它运行时请看摘要里的结论。摘要写成 Markdown 和 JSON，放在 `SOAK_RESULTS_DIR`（默认 `/tmp/pg-ha-soak`，不能在仓库内）。
 
 ```bash
 make up
 # 8 小时，quorum 模式；种子会打印出来，SOAK_SEED=<种子> 可重复同一串故障
-SOAK_DURATION=8h SYNC_MODE=quorum ./tests/e2e/run_tests.sh --no-build --no-setup soak
+SOAK_DURATION=8h SYNC_MODE=quorum ./tests/e2e/run_tests.sh --no-build --no-setup --no-teardown soak
 # 5 节点：先手动启动 docker-compose.5node.yml，再加 SOAK_NODES=5
-# 负向对照：向记录里注入缺失的 id、第二个主库等缺陷，检查器必须逐项 FAIL（建议先跑一次）
-SOAK_SELFTEST=1 ./tests/e2e/run_tests.sh --no-build --no-setup soak
+# 负向对照：向记录的副本里注入缺失的 id、第二个主库、过慢的恢复等缺陷，检查器必须逐项 FAIL，全部抓到才退出 0（建议先跑一次）
+SOAK_SELFTEST=1 ./tests/e2e/run_tests.sh --no-build --no-setup --no-teardown soak
 ```
 
-其他参数：`SOAK_FAULT_MIN`/`SOAK_FAULT_MAX`（两次故障之间的静默秒数，默认 30/120）、`SOAK_FAULTS`（只跑指定的几种故障，逗号分隔）、`SOAK_FAILOVER_BOUND`（到新主库的上限，默认 90 秒）、`SOAK_SETTLE_BOUND`（故障结束到全部节点健康的上限，默认 300 秒），其余见脚本开头的注释。它不在默认测试集里，只能按名字运行。容器暂停、断网和被冻结的 postmaster 在冻结期间从宿主机看不到，采样器在这段时间看不到该节点。
+其他参数：`SOAK_FAULT_MIN`/`SOAK_FAULT_MAX`（两次故障之间的静默秒数，默认 30/120）、`SOAK_FAULTS`（只跑指定的几种故障，逗号分隔）、`SOAK_FAILOVER_BOUND`（到新主库的上限，默认 90 秒）、`SOAK_SETTLE_BOUND`（故障结束到全部节点健康的上限，默认 300 秒），其余见脚本开头的注释。必须带 `--no-teardown`：否则运行器结束时会执行 `docker compose down -v`，把集群删掉。脚本不在默认测试集里，只能按名字运行。过夜之前，先对每种故障各做一次短跑（例如 `SOAK_DURATION=10m SOAK_FAULTS=partition_primary`），因为采集部分依赖 Docker 环境。容器暂停、断网和被冻结的 postmaster 在冻结期间从宿主机看不到，采样器在这段时间看不到该节点。
 
 ---
 
