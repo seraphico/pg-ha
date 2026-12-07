@@ -767,29 +767,21 @@ async fn handle_connection(
     };
     debug!(%client_addr, %backend_addr, backend = %backend_name, ?mode, "Proxying connection");
 
-    // Pipe bidirectionally with shutdown-on-down support
-    let (mut client_read, mut client_write) = client_stream.into_split();
-    let (mut backend_read, mut backend_write) = backend_stream.into_split();
-
-    let client_to_backend = io::copy(&mut client_read, &mut backend_write);
-    let backend_to_client = io::copy(&mut backend_read, &mut client_write);
+    // Pipe bidirectionally. `copy_bidirectional` passes an EOF from one side on
+    // as a write shutdown (FIN) to the other and keeps copying the other
+    // direction, so a half-close does not truncate the reply. An error on
+    // either side (reset, keepalive timeout) ends the session at once; both
+    // sockets are then dropped, which closes the backend connection.
+    let mut client_stream = client_stream;
+    let mut backend_stream = backend_stream;
+    let pipe = io::copy_bidirectional(&mut client_stream, &mut backend_stream);
 
     if shutdown_on_down {
-        // Monitor for shutdown signal while piping bidirectionally.
-        // Use tokio::join! inside select! to ensure both copy directions complete
-        // (preventing data truncation on half-close), while still allowing
-        // forced termination when the backend is marked DOWN.
+        // Also end the session when the backend is marked DOWN or removed.
         tokio::select! {
-            result = async {
-                let (c2b, b2c) = tokio::join!(client_to_backend, backend_to_client);
-                (c2b, b2c)
-            } => {
-                let (c2b, b2c) = result;
-                if let Err(e) = c2b {
-                    debug!(%client_addr, "Client→Backend closed: {e}");
-                }
-                if let Err(e) = b2c {
-                    debug!(%client_addr, "Backend→Client closed: {e}");
+            result = pipe => {
+                if let Err(e) = result {
+                    debug!(%client_addr, "Session closed: {e}");
                 }
             }
             _ = wait_for_shutdown(&mut shutdown_rx) => {
@@ -800,17 +792,8 @@ async fn handle_connection(
                 );
             }
         }
-    } else {
-        // No shutdown monitoring — wait for both directions to complete.
-        // tokio::join! ensures half-close is handled correctly: when one direction
-        // finishes (peer sends FIN), the other continues until it also completes.
-        let (c2b, b2c) = tokio::join!(client_to_backend, backend_to_client);
-        if let Err(e) = c2b {
-            debug!(%client_addr, "Client→Backend closed: {e}");
-        }
-        if let Err(e) = b2c {
-            debug!(%client_addr, "Backend→Client closed: {e}");
-        }
+    } else if let Err(e) = pipe.await {
+        debug!(%client_addr, "Session closed: {e}");
     }
 
     Ok(())
@@ -1399,7 +1382,7 @@ mod tests {
     /// **Validates: Requirements 3.7**
     ///
     /// Code structure preservation: verify that the shutdown_on_down branch
-    /// uses tokio::select! wrapping tokio::join! (not bare join! which would
+    /// uses tokio::select! wrapping copy_bidirectional (not a bare pipe which would
     /// block forever when shutdown fires, and not bare select! which would truncate).
     ///
     /// This is a static analysis test that reads the source file and confirms
@@ -1410,8 +1393,8 @@ mod tests {
 
         // Verify tokio::join! is used (not select!) for bidirectional copy
         assert!(
-            source.contains("tokio::join!(client_to_backend, backend_to_client)"),
-            "Expected tokio::join!(client_to_backend, backend_to_client) in proxy.rs — \
+            source.contains("io::copy_bidirectional(&mut client_stream, &mut backend_stream)"),
+            "Expected io::copy_bidirectional in proxy.rs — \
              this ensures both copy directions complete without truncation"
         );
 
@@ -1747,7 +1730,7 @@ mod tests {
     /// **Validates: Requirements 1.7**
     ///
     /// Static analysis test: verifies that the production `handle_connection` code
-    /// uses `tokio::join!` for bidirectional copy (not `tokio::select!` alone),
+    /// pipes with `io::copy_bidirectional` (not two copies raced in `tokio::select!`),
     /// ensuring TCP half-close is handled correctly without data truncation.
     #[test]
     fn test_code_analysis_join_used_for_bidirectional_copy() {
@@ -1762,11 +1745,10 @@ mod tests {
 
         // Verify tokio::join! is used for the bidirectional copy
         assert!(
-            handle_conn_body.contains("tokio::join!(client_to_backend, backend_to_client)"),
-            "Production code must use tokio::join! for bidirectional copy. \
-             Using tokio::select! alone causes TCP half-close data truncation. \
-             Expected to find 'tokio::join!(client_to_backend, backend_to_client)' \
-             in handle_connection."
+            handle_conn_body
+                .contains("io::copy_bidirectional(&mut client_stream, &mut backend_stream)"),
+            "Production code must pipe with io::copy_bidirectional, which keeps the other \
+             direction running after a half-close (no truncation) and ends on an error."
         );
 
         // Verify there's NO standalone select! that directly races the two copy futures
@@ -2075,5 +2057,112 @@ mod tests {
         assert_stays_live(&mut task, "session started after DOWN then UP").await;
         proxy.update_backends(vec![]).await;
         assert_ends(task, "removal after a DOWN/UP cycle").await;
+    }
+
+    // ── Session end: errors, half-close and backend EOF (real local TCP) ──
+
+    /// A backend that hands each accepted connection to the test.
+    async fn capturing_backend() -> (SocketAddr, tokio::sync::mpsc::UnboundedReceiver<TcpStream>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                if tx.send(stream).is_err() {
+                    break;
+                }
+            }
+        });
+        (addr, rx)
+    }
+
+    /// Read until EOF or error; `Some(bytes)` on a clean EOF, `None` on an error.
+    async fn read_to_close(stream: &mut TcpStream, within: Duration) -> Option<Vec<u8>> {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        match tokio::time::timeout(within, stream.read_to_end(&mut buf)).await {
+            Ok(Ok(_)) => Some(buf),
+            Ok(Err(_)) => None,
+            Err(_) => panic!("connection still open after {within:?}"),
+        }
+    }
+
+    /// A client error (here a reset) must close the backend connection too, even
+    /// though the backend is idle and never sends anything. Before the change the
+    /// session waited for the backend→client direction forever.
+    #[tokio::test]
+    async fn test_client_error_closes_backend_connection() {
+        let (addr, mut accepted) = capturing_backend().await;
+        let proxy = proxy_with(true, vec![primary_backend("n1", addr)]).await;
+        let (client, task) = open_session(&proxy, true).await;
+        let mut backend = accepted.recv().await.unwrap();
+
+        // Abortive close: SO_LINGER 0 makes the drop send RST, so the proxy's
+        // read on the client socket fails (as after a keepalive timeout).
+        socket2::SockRef::from(&client)
+            .set_linger(Some(Duration::ZERO))
+            .unwrap();
+        drop(client);
+
+        read_to_close(&mut backend, Duration::from_secs(2)).await;
+        assert_ends(task, "client reset").await;
+    }
+
+    /// Client half-close: the request reaches the backend followed by EOF, and
+    /// the whole (large, delayed) reply still reaches the client.
+    #[tokio::test]
+    async fn test_client_half_close_keeps_full_reply() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (addr, mut accepted) = capturing_backend().await;
+        let proxy = proxy_with(true, vec![primary_backend("n1", addr)]).await;
+        let (mut client, task) = open_session(&proxy, true).await;
+        let mut backend = accepted.recv().await.unwrap();
+
+        client.write_all(b"request").await.unwrap();
+        client.shutdown().await.unwrap();
+
+        let req = read_to_close(&mut backend, Duration::from_secs(2))
+            .await
+            .expect("backend must see the request and then EOF");
+        assert_eq!(req, b"request");
+
+        let reply: Vec<u8> = (0..1_000_000u32).map(|i| (i % 251) as u8).collect();
+        let sent = reply.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            backend.write_all(&sent).await.unwrap();
+            backend.shutdown().await.unwrap();
+        });
+
+        let mut got = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut got))
+            .await
+            .expect("reply not complete in 5s")
+            .unwrap();
+        assert_eq!(got.len(), reply.len(), "reply truncated");
+        assert_eq!(got, reply);
+        assert_ends(task, "both sides closed").await;
+    }
+
+    /// Backend EOF reaches the client after the remaining data; the session
+    /// ends once the client closes too.
+    #[tokio::test]
+    async fn test_backend_eof_reaches_client() {
+        use tokio::io::AsyncWriteExt;
+        let (addr, mut accepted) = capturing_backend().await;
+        let proxy = proxy_with(true, vec![primary_backend("n1", addr)]).await;
+        let (mut client, task) = open_session(&proxy, true).await;
+        let mut backend = accepted.recv().await.unwrap();
+
+        backend.write_all(b"bye").await.unwrap();
+        backend.shutdown().await.unwrap();
+
+        let got = read_to_close(&mut client, Duration::from_secs(2))
+            .await
+            .expect("client must get the data and then EOF");
+        assert_eq!(got, b"bye");
+        drop(client);
+        assert_ends(task, "backend closed, then client closed").await;
+        drop(backend);
     }
 }
