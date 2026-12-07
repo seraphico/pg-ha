@@ -25,7 +25,9 @@
 #   FAIL     an acknowledged id is missing from the final primary; a sample saw two
 #            nodes answering /primary 200 or two writable PostgreSQLs; a fault
 #            did not recover within its bound; backend connections or idle
-#            sessions leak; pg-ha CPU spins; a container was restarted by the daemon
+#            sessions leak; pg-ha CPU spins; a container was started again outside the faults
+#            that restart it (docker kill); the writer stopped acknowledging after a fault or
+#            at the end
 #   INVALID  a precondition failed (cluster not healthy at the start, a probe that
 #            returned nothing, too few samples or acknowledged ids): the checks
 #            would not mean anything. INVALID is never a pass.
@@ -51,12 +53,18 @@
 #   SOAK_CPU_SPIN_SAMPLES [8]  consecutive busy samples of one node that count as a spin
 #   SOAK_CONN_MAX [100]        ceiling for the test's backend connections on the primary
 #   SOAK_READER_STALE [120]    the reader fails the run if its last ok read is older than this (seconds) at the end
+#   SOAK_WRITE_GAP_MAX [SOAK_FAILOVER_BOUND+60]  longest time without an acknowledged write from the start of a
+#                              fault until this long after it ended (seconds)
+#   SOAK_WRITER_STALE [60]     the writer fails the run if its last ack is older than this (seconds) at the end
 #   SOAK_IDLE_MAX [600]        a test session idle on the primary longer than this (seconds) is a leak
 #   SOAK_RESULTS_DIR [/tmp/pg-ha-soak]  never inside the repository
 #   SOAK_SELFTEST [0]          1: negative control. Injects a missing id, a second primary, a recovery that
-#                              overran its bound, a CPU spin, a connection leak and a daemon restart into a
-#                              COPY of the recorded data and requires the checker to FAIL on each. The exit
-#                              code is 0 only if every injected defect was caught. SOAK_DURATION defaults to 3m.
+#                              overran its bound, a CPU spin, a connection leak, a container restart, a writer
+#                              that stopped acknowledging and a reader outage into a COPY of the recorded
+#                              data and requires the checker to FAIL on each; other copies with too little
+#                              data must come out INVALID. The real run's verdict is printed separately and
+#                              decides the exit code unless a defect was missed (exit 1).
+#                              SOAK_DURATION defaults to 3m.
 # Usage (--no-teardown is required: without it the runner ends with `docker compose down -v`
 # and deletes the cluster and its volumes):
 #   make up
@@ -84,6 +92,8 @@ SOAK_CPU_SPIN_SAMPLES="${SOAK_CPU_SPIN_SAMPLES:-8}"
 SOAK_CONN_MAX="${SOAK_CONN_MAX:-100}"
 SOAK_IDLE_MAX="${SOAK_IDLE_MAX:-600}"
 SOAK_READER_STALE="${SOAK_READER_STALE:-120}"
+SOAK_WRITE_GAP_MAX="${SOAK_WRITE_GAP_MAX:-$((SOAK_FAILOVER_BOUND + 60))}"
+SOAK_WRITER_STALE="${SOAK_WRITER_STALE:-60}"
 SOAK_RESULTS_DIR="${SOAK_RESULTS_DIR:-/tmp/pg-ha-soak}"
 SYNC_MODE="${SYNC_MODE:-}"
 ALL_FAULTS="kill_primary_pm kill_replica_pm dockerkill_primary dockerkill_replica pause_primary pause_replica sigstop_primary_long sigstop_replica_long sigstop_primary_short switchover partition_primary"
@@ -443,20 +453,22 @@ soak_fault() { # <type>
 }
 
 # ── resource sampling ──
-soak_res_row() { # <node> <ts>: ts node cpu restarts conns idle_old
-    local n="$1" ts="$2" c cpu restarts conns="-" idle="-" out
+# The compose files set no restart policy, so RestartCount never moves; the start time
+# of the container (State.StartedAt) is what shows a restart.
+soak_res_row() { # <node> <ts>: ts node cpu started conns idle_old
+    local n="$1" ts="$2" c cpu started conns="-" idle="-" out
     c=$(e2e_container "$n")
     cpu=$(e2e_alarm 20 docker exec "$c" sh -c 'for d in /proc/[0-9]*; do if [ "$(cat $d/comm 2>/dev/null)" = pg-ha ]; then pid=${d#/proc/}; break; fi; done; [ -n "$pid" ] || exit 1; t() { awk "{print \$14+\$15}" /proc/$pid/stat; }; a=$(t); sleep 2; b=$(t); echo $(( (b - a) * 100 / (2 * $(getconf CLK_TCK)) ))' 2>/dev/null)
     case "$cpu" in ""|*[!0-9]*) cpu="-" ;; esac
-    restarts=$(docker inspect -f '{{.RestartCount}}' "$c" 2>/dev/null)
-    case "$restarts" in ""|*[!0-9]*) restarts="-" ;; esac
+    started=$(docker inspect -f '{{.State.StartedAt}}' "$c" 2>/dev/null)
+    case "$started" in 20*Z) ;; *) started="-" ;; esac
     if [ "$(e2e_code "$n" primary 2)" = 200 ]; then
         out=$(e2e_dpsql "$n" "select count(*), count(*) filter (where state = 'idle' and now() - state_change > interval '$SOAK_IDLE_MAX seconds') from pg_stat_activity where application_name = 'soak' and pid <> pg_backend_pid()")
         case "$out" in
             [0-9]*"|"[0-9]*) conns="${out%%|*}"; idle="${out##*|}" ;;
         esac
     fi
-    echo "$ts $n $cpu $restarts $conns $idle"
+    echo "$ts $n $cpu $started $conns $idle"
 }
 soak_res_loop() {
     local ts n pids i
@@ -500,7 +512,9 @@ soak_evaluate() {
     soak_check "$dir" reader "${rd%% *}" "${rd#* }"
 
     # Every acknowledged id must be on the final primary.
-    if [ ! -f "$dir/final.ids" ]; then
+    if [ -f "$dir/final.read_failed" ]; then
+        soak_check "$dir" acked_ids INVALID "$(cat "$dir/final.read_failed") (the ledger could not be compared)"
+    elif [ ! -f "$dir/final.ids" ]; then
         soak_check "$dir" acked_ids FAIL "no final primary to read the ids from"
     else
         sort "$dir/acked.ids" | uniq > "$dir/acked.sorted"
@@ -521,7 +535,7 @@ soak_evaluate() {
     if [ "$viol" = 0 ]; then
         soak_check "$dir" dual_primary PASS "no sample saw two primaries ($samples samples)"
     else
-        soak_check "$dir" dual_primary FAIL "$viol samples with more than one primary; first: $(awk 'NR == FNR {split($0, f, "\t"); n++; st[n] = f[4] + 0; en[n] = f[5] + 0; ty[n] = f[2]; next} ($2 > 1 || $3 > 1) && c < 5 {c++; w = "outside any fault window"; for (i = 1; i <= n; i++) if ($1 + 0 >= st[i] && $1 + 0 <= en[i]) w = "during fault " ty[i]; printf "[t=%.0f api=%s pg=%s %s] ", $1, $4, $5, w}' "$dir/faults.tsv" "$dir/samples.log")"
+        soak_check "$dir" dual_primary FAIL "$viol samples with more than one primary; first: $(awk 'FILENAME == ARGV[1] {split($0, f, "\t"); n++; st[n] = f[4] + 0; en[n] = f[5] + 0; ty[n] = f[2]; next} ($2 > 1 || $3 > 1) && c < 5 {c++; w = "outside any fault window"; for (i = 1; i <= n; i++) if ($1 + 0 >= st[i] && $1 + 0 <= en[i]) w = "during fault " ty[i]; printf "[t=%.0f api=%s pg=%s %s] ", $1, $4, $5, w}' "$dir/faults.tsv" "$dir/samples.log")"
     fi
 
     # Faults: recovered in time, no failed precondition.
@@ -540,7 +554,7 @@ soak_evaluate() {
         soak_check "$dir" fault_preconditions INVALID "$ninv faults could not be injected: $(awk -F'\t' '$10 == "INVALID" {printf "#%s %s: %s; ", $1, $2, $11}' "$dir/faults.tsv")"
     fi
 
-    # Resources. Rows: ts node cpu restarts conns idle_old ("-" = not measured).
+    # Resources. Rows: ts node cpu started conns idle_old ("-" = not measured).
     local ncpu nconn
     ncpu=$(awk '$3 ~ /^[0-9]+$/' "$dir/resources.tsv" | wc -l | tr -d ' ')
     nconn=$(awk '$5 ~ /^[0-9]+$/' "$dir/resources.tsv" | wc -l | tr -d ' ')
@@ -590,11 +604,51 @@ soak_evaluate() {
             soak_check "$dir" conn_leak PASS "peak $peak test connections on the primary, none idle for more than ${SOAK_IDLE_MAX}s ($nconn samples)$gmsg"
         fi
     fi
+    # Container restarts: every change of a container's start time is a restart; the ones
+    # a docker kill fault on that node explains (one per such fault) do not count.
     local rs
-    rs=$(awk '$4 ~ /^[0-9]+$/ && $4 + 0 > 0 {printf "%s=%s ", $2, $4}' "$dir/resources.tsv" | tr ' ' '\n' | sort -u | tr '\n' ' ')
-    if [ -z "$rs" ]; then soak_check "$dir" restarts PASS "no container was restarted by the daemon"
-    else soak_check "$dir" restarts FAIL "containers restarted by the daemon (RestartCount): $rs"; fi
-    [ -f "$dir/errors.tsv" ] && soak_check "$dir" errors INFO "ERROR log lines per node per hour: $(awk -F'\t' '{printf "%s %s (%s total); ", $1, $3, $2}' "$dir/errors.tsv")"
+    rs=$(awk -F'\t' 'FILENAME == ARGV[1] {if ($2 ~ /^dockerkill_/) k[$3]++; next}
+        {split($0, r, " ")}
+        r[4] != "-" && r[4] != "" {if ((r[2] in last) && last[r[2]] != r[4]) ch[r[2]]++; last[r[2]] = r[4]}
+        END {for (x in ch) if (ch[x] > k[x] + 0) printf "%s: %d starts, %d explained by docker kill; ", x, ch[x], k[x] + 0}' "$dir/faults.tsv" "$dir/resources.tsv")
+    if [ -z "$rs" ]; then soak_check "$dir" restarts PASS "no container was restarted outside the docker kill faults"
+    else soak_check "$dir" restarts FAIL "containers restarted without a fault that explains it (start time changed): $rs"; fi
+    # Writer availability: acknowledged writes must resume after every fault and
+    # still flow at the end. Gap = longest time without an ack between the start of
+    # a fault and SOAK_WRITE_GAP_MAX after its end (capped at the writer's stop time).
+    local wend wbad wtail
+    wend=$(cat "$dir/writer.end" 2>/dev/null)
+    if [ -z "$wend" ] || [ ! -s "$dir/acked.times" ]; then
+        soak_check "$dir" writer_available INVALID "no ack timestamps or writer stop time recorded"
+    else
+        wbad=$(awk -F'\t' -v g="$SOAK_WRITE_GAP_MAX" -v we="$wend" '
+            FILENAME == ARGV[1] {n++; st[n] = $4 + 0; w = $5 + g; W[n] = (w > we ? we : w); ty[n] = $2; pv[n] = st[n]; next}
+            {
+                split($0, a, " "); t = a[1] + 0
+                for (j = lo + 1; j <= n && st[j] <= t; j++) {
+                    if (t > W[j]) continue
+                    gp = t - pv[j]; if (gp > mx[j]) mx[j] = gp
+                    pv[j] = t
+                }
+                while (lo < n && W[lo + 1] < t) lo++
+            }
+            END {
+                for (j = 1; j <= n; j++) {
+                    if (st[j] >= we) continue
+                    gp = W[j] - pv[j]; if (gp > mx[j]) mx[j] = gp
+                    if (mx[j] > g) printf "#%d %s (%.0f s without an ack); ", j, ty[j], mx[j]
+                }
+            }' "$dir/faults.tsv" "$dir/acked.times")
+        wtail=$(awk -v we="$wend" '{t = $1 + 0} END {printf "%.0f", we - t}' "$dir/acked.times")
+        if [ -n "$wbad" ]; then
+            soak_check "$dir" writer_available FAIL "no acknowledged write for more than ${SOAK_WRITE_GAP_MAX}s around: $wbad"
+        elif [ "$wtail" -gt "$SOAK_WRITER_STALE" ]; then
+            soak_check "$dir" writer_available FAIL "the last acknowledged write was ${wtail}s before the writer was stopped (limit ${SOAK_WRITER_STALE}s)"
+        else
+            soak_check "$dir" writer_available PASS "acknowledged writes resumed within ${SOAK_WRITE_GAP_MAX}s after every fault; last ack ${wtail}s before the end"
+        fi
+    fi
+    [ -f "$dir/errors.tsv" ] && soak_check "$dir" errors INFO "ERROR log lines per node per hour since the start of the run (informational, no threshold): $(awk -F'\t' '{printf "%s %s (%s total); ", $1, $3, $2}' "$dir/errors.tsv")"
     return 0
 }
 soak_verdict() { # <dir>: FAIL > INVALID > PASS
@@ -653,47 +707,82 @@ soak_report() { # <verdict>
     cat "$D/summary.md"
 }
 
-# ── selftest: the checker must be able to FAIL ──
+# ── selftest: the checker must be able to FAIL (and to say INVALID) ──
+# Every case works on a copy of the recorded data with one kind of defect injected.
+soak_st_copy() { # <name>: sets REPLY to the new directory
+    REPLY="$D/selftest_$1"
+    rm -rf "$REPLY"; mkdir -p "$REPLY"
+    cp "$D/acked.ids" "$D/acked.times" "$D/writer.end" "$D/final.ids" "$D/samples.log" "$D/faults.tsv" "$D/resources.tsv" "$D/reads.log" "$REPLY/" 2>/dev/null
+}
+SOAK_ST_MISS=0
+soak_st_expect() { # <case> <dir> <check> <FAIL|INVALID> [detail substring]
+    local got detail
+    got=$(awk -F'\t' -v w="$3" '$1 == w {print $2; exit}' "$2/checks.tsv")
+    detail=$(awk -F'\t' -v w="$3" '$1 == w {print $3; exit}' "$2/checks.tsv")
+    if [ "$got" = "$4" ] && { [ -z "${5:-}" ] || [[ "$detail" == *"$5"* ]]; }; then
+        log_pass "selftest $1: check '$3' answered $4 as injected"
+    else
+        log_fail "selftest $1: check '$3' answered '${got:-nothing}' (wanted $4${5:+, detail containing '$5'}): the check cannot fail that way"
+        SOAK_ST_MISS=$((SOAK_ST_MISS + 1))
+    fi
+}
 soak_selftest() {
-    local st="$D/selftest" st2 chk name now max want miss=0 c
+    local st now max last c
+    SOAK_ST_MISS=0
     [ -f "$D/final.ids" ] || { log_fail "selftest needs the final ids (no final primary was readable)"; return 1; }
-    rm -rf "$st"; mkdir -p "$st"
-    cp "$D/acked.ids" "$D/final.ids" "$D/samples.log" "$D/faults.tsv" "$D/resources.tsv" "$D/reads.log" "$st/" 2>/dev/null
     now=$(e2e_now)
     max=$(sort -n "$D/acked.ids" | tail -n 1)
+    last=$(tail -n 1 "$D/acked.times" | cut -d' ' -f1)
+    log_section "Selftest: the checker is given injected defects"
+    # A: several defects at once; each has its own check.
+    soak_st_copy all; st="$REPLY"
     echo $(( ${max:-0} + 1000000 )) >> "$st/acked.ids"                                  # an acknowledged id the primary never had
     echo "$now 2 2 node1,node2 node1,node2" >> "$st/samples.log"                          # two primaries at once
     printf '%s\tfake_fault\tnode1\t%s\t%s\tyes\t5.0\t%s\t%s\tok\tinjected overrun\n' 9999 "$now" "$now" \
         $((SOAK_SETTLE_BOUND + 50)) $((SOAK_SETTLE_BOUND + 1)) >> "$st/faults.tsv"         # recovery slower than its bound
     for c in $(seq 1 $((SOAK_CPU_SPIN_SAMPLES + 1))); do
-        echo "$now fakenode $((SOAK_CPU_THRESHOLD + 100)) 0 - -" >> "$st/resources.tsv"    # pg-ha spinning
+        echo "$now fakenode $((SOAK_CPU_THRESHOLD + 100)) - - -" >> "$st/resources.tsv"    # pg-ha spinning
     done
-    echo "$now fakenode - 1 $((SOAK_CONN_MAX + 1)) 1" >> "$st/resources.tsv"                # leaked connections and a daemon restart
+    echo "$now fakenode - 2026-01-01T00:00:00.1Z $((SOAK_CONN_MAX + 1)) 1" >> "$st/resources.tsv"   # leaked connections ...
+    echo "$now fakenode - 2026-01-01T00:05:00.1Z - -" >> "$st/resources.tsv"                      # ... and a container that started again
     echo "$((${now%%.*} + SOAK_READER_STALE + 100)) err" >> "$st/reads.log"                  # the reader stopped working before the end
     soak_evaluate "$st"
-    # Second copy: only a failover that overran its own bound (the settle branch above
-    # would otherwise hide a broken failover-bound branch).
-    st2="$D/selftest_failover"
-    rm -rf "$st2"; mkdir -p "$st2"
-    cp "$D/acked.ids" "$D/final.ids" "$D/samples.log" "$D/faults.tsv" "$D/resources.tsv" "$D/reads.log" "$st2/" 2>/dev/null
-    : > "$st2/faults.tsv"                                                                # only the injected row: real data cannot mask or fake the verdict
+    for c in acked_ids dual_primary fault_recovery cpu_spin conn_leak restarts reader; do soak_st_expect all "$st" "$c" FAIL; done
+    # B: only a failover that overran its own bound (the settle branch above would hide a broken failover-bound branch).
+    soak_st_copy failover; st="$REPLY"
     printf '%s\tfake_fault\tnode1\t%s\t%s\tyes\t%s\t5.0\t5.0\tok\tinjected slow failover\n' 9998 "$now" "$now" \
-        $((SOAK_FAILOVER_BOUND + 10)) >> "$st2/faults.tsv"
-    soak_evaluate "$st2"
-    log_section "Selftest: the checker was given injected defects"
-    for want in acked_ids dual_primary fault_recovery cpu_spin conn_leak restarts reader failover_bound; do
-        chk="$st/checks.tsv"; name="$want"
-        [ "$want" = failover_bound ] && { chk="$st2/checks.tsv"; name=fault_recovery; }
-        if awk -F'\t' -v w="$name" '$1 == w && $2 == "FAIL" {f = 1} END {exit !f}' "$chk"; then
-            log_pass "injected defect caught by check '$want'"
-        else
-            log_fail "injected defect NOT caught by check '$want': the check cannot fail"
-            miss=$((miss + 1))
-        fi
-    done
-    return "$miss"
+        $((SOAK_FAILOVER_BOUND + 10)) > "$st/faults.tsv"
+    soak_evaluate "$st"; soak_st_expect failover "$st" fault_recovery FAIL
+    # C: writes that never resume after a fault (a window without acks, the writer ends long after it).
+    soak_st_copy writer_gap; st="$REPLY"
+    printf '%s\tfake_fault\tnode1\t%s\t%s\tno\t-\t5.0\t5.0\tok\tinjected write outage\n' 9997 "$last" "$((${last%%.*} + 10))" > "$st/faults.tsv"
+    echo $(( ${last%%.*} + SOAK_WRITE_GAP_MAX + 100 )) > "$st/writer.end"
+    soak_evaluate "$st"; soak_st_expect writer_gap "$st" writer_available FAIL "around"
+    # D: the writer is silent at the end of the run.
+    soak_st_copy writer_tail; st="$REPLY"
+    : > "$st/faults.tsv"
+    echo $(( ${last%%.*} + SOAK_WRITER_STALE + 20 )) > "$st/writer.end"
+    soak_evaluate "$st"; soak_st_expect writer_tail "$st" writer_available FAIL "last acknowledged"
+    # E: too little data is INVALID, never PASS.
+    soak_st_copy invalid; st="$REPLY"
+    head -n 3 "$D/samples.log" > "$st/samples.log"
+    head -n 3 "$D/acked.ids" > "$st/acked.ids"
+    : > "$st/faults.tsv"; : > "$st/resources.tsv"
+    soak_evaluate "$st"
+    for c in sampler_data writer_data fault_recovery cpu_spin conn_leak; do soak_st_expect invalid "$st" "$c" INVALID; done
+    if [ "$(soak_verdict "$st")" = PASS ]; then
+        log_fail "selftest invalid: a run with too little data came out PASS"
+        SOAK_ST_MISS=$((SOAK_ST_MISS + 1))
+    fi
+    # F: a failed read of the final ids is INVALID for the ledger and must not hide the other findings.
+    soak_st_copy readfail; st="$REPLY"
+    rm -f "$st/final.ids"; echo "injected read failure" > "$st/final.read_failed"
+    echo "$now 2 2 node1,node2 node1,node2" >> "$st/samples.log"
+    soak_evaluate "$st"
+    soak_st_expect readfail "$st" acked_ids INVALID
+    soak_st_expect readfail "$st" dual_primary FAIL
+    return "$SOAK_ST_MISS"
 }
-
 # ── start ──
 log_section "TEST: soak with random fault injection ($SOAK_NODES nodes)"
 log_info "seed=$SOAK_SEED duration=${SOAK_DURATION} (${DURATION_S}s) faults:$FAULT_LIST selftest=$SOAK_SELFTEST"
@@ -712,7 +801,7 @@ for n in "${E2E_NODES[@]}"; do
     docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{range $v.Aliases}}{{.}} {{end}}{{end}}' "$(e2e_container "$n")" > "$D/alias.$n"
     docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$v.IPAddress}}{{end}}' "$(e2e_container "$n")" > "$D/ip.$n"
 done
-: > "$D/faults.tsv"; : > "$D/resources.tsv"; : > "$D/acked.ids"; : > "$D/rejected.log"; : > "$D/reads.log"
+: > "$D/faults.tsv"; : > "$D/resources.tsv"; : > "$D/acked.ids"; : > "$D/acked.times"; : > "$D/rejected.log"; : > "$D/reads.log"
 
 # Make sure the table exists before the first health probe writes to it.
 soak_wait_primary_boot() {
@@ -768,6 +857,7 @@ FINAL_OK=1
 soak_wait_healthy "$SOAK_SETTLE_BOUND" || FINAL_OK=0
 sleep 5
 touch "$D/writer.stop"
+e2e_now > "$D/writer.end"
 for i in $(seq 1 40); do kill -0 "$WRITER_PID" 2>/dev/null || break; sleep 1; done
 kill "$WRITER_PID" "$READER_PID" 2>/dev/null
 touch "$D/res.stop"
@@ -778,12 +868,13 @@ if [ -n "$FINAL_PRIMARY" ]; then
     if ids=$(E2E_DPSQL_TIMEOUT=180 e2e_dpsql "$FINAL_PRIMARY" 'select id from soak_ack'); then
         printf '%s\n' "$ids" | grep -v '^$' > "$D/final.ids"
     else
-        soak_invalid "reading the ids from the final primary $FINAL_PRIMARY failed"
+        # Not soak_invalid here: the failures already recorded must still be evaluated.
+        echo "reading the ids from the final primary $FINAL_PRIMARY failed" > "$D/final.read_failed"
     fi
 fi
 HOURS=$(awk -v a="$T_START" -v b="$(e2e_now)" 'BEGIN {h = (b - a) / 3600; printf "%.4f", (h < 0.0003 ? 0.0003 : h)}')
 for n in "${E2E_NODES[@]}"; do
-    cnt=$(docker logs "$(e2e_container "$n")" 2>&1 | grep -cE '(^|[[:space:]])ERROR[[:space:]]')
+    cnt=$(docker logs --since "${T_START%%.*}" "$(e2e_container "$n")" 2>&1 | grep -cE '(^|[[:space:]])ERROR[[:space:]]')
     printf '%s\t%s\t%s\n' "$n" "$cnt" "$(awk -v c="$cnt" -v h="$HOURS" 'BEGIN {printf "%.1f", c / h}')" >> "$D/errors.tsv"
 done
 soak_evaluate "$D"
@@ -800,10 +891,10 @@ esac
 if [ "$SOAK_SELFTEST" = 1 ]; then
     if soak_selftest; then
         log_pass "selftest: every injected defect was caught; the checks can fail"
-        [ "$VERDICT" = INVALID ] && exit 3
-        exit 0
+    else
+        log_fail "selftest: some injected defects were not caught"
+        exit 1
     fi
-    log_fail "selftest: some injected defects were not caught"
-    exit 1
+    log_info "verdict of the real (uninjected) run: $VERDICT"
 fi
 case "$VERDICT" in PASS) exit 0 ;; INVALID) exit 3 ;; *) exit 1 ;; esac
