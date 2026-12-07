@@ -965,6 +965,10 @@ enum FakeBin {
     /// pg_ctl stop: the postmaster answers (`stopping` on line 8 of
     /// `postmaster.pid`) and finishes 2.5 s later: a healthy slow stop.
     PgCtlStopSlowButAnswers,
+    /// pg_ctl stop: the postmaster answers (`stopping` on line 8 of
+    /// `postmaster.pid`) and never finishes (until the test removes the
+    /// file): a stop that is answered and stuck.
+    PgCtlStopAnswersNeverFinishes,
 }
 
 /// pg_rewind --target-pgdata <dir> ...: $2 is the data directory.
@@ -973,7 +977,7 @@ const FAKE_REWIND_OK: &str =
 const FAKE_PSQL_PRIMARY: &str = "echo f\nexit 0\n";
 
 impl FakeBin {
-    const ALL: [FakeBin; 19] = [
+    const ALL: [FakeBin; 20] = [
         FakeBin::ControldataInProduction,
         FakeBin::ControldataShutDownInRecovery,
         FakeBin::ControldataFromFile,
@@ -993,6 +997,7 @@ impl FakeBin {
         FakeBin::PgCtlStopSilent,
         FakeBin::PgCtlStopSendHangs,
         FakeBin::PgCtlStopSlowButAnswers,
+        FakeBin::PgCtlStopAnswersNeverFinishes,
     ];
 
     fn dir_name(self) -> &'static str {
@@ -1016,6 +1021,7 @@ impl FakeBin {
             FakeBin::PgCtlStopSilent => "pg-ctl-stop-silent",
             FakeBin::PgCtlStopSendHangs => "pg-ctl-stop-send-hangs",
             FakeBin::PgCtlStopSlowButAnswers => "pg-ctl-stop-slow-but-answers",
+            FakeBin::PgCtlStopAnswersNeverFinishes => "pg-ctl-stop-answers-never-finishes",
         }
     }
 
@@ -1105,6 +1111,10 @@ impl FakeBin {
             FakeBin::PgCtlStopSlowButAnswers => vec![(
                 "pg_ctl",
                 "[ \"$1\" = stop ] || exit 1\necho \"$5\" >> \"$3/pg-ha-test.stop_modes\"\nprintf '%s\\n%s\\n1\\n5432\\n/tmp\\n*\\n1\\nstopping\\n' \"$PPID\" \"$3\" > \"$3/postmaster.pid\"\n(sleep 2.5; rm -f \"$3/postmaster.pid\") >/dev/null 2>&1 &\nexit 0\n",
+            )],
+            FakeBin::PgCtlStopAnswersNeverFinishes => vec![(
+                "pg_ctl",
+                "[ \"$1\" = stop ] || exit 1\necho \"$5\" >> \"$3/pg-ha-test.stop_modes\"\nprintf '%s\\n%s\\n1\\n5432\\n/tmp\\n*\\n1\\nstopping\\n' \"$PPID\" \"$3\" > \"$3/postmaster.pid\"\n[ -e \"$3/pg-ha-test.stop_works\" ] && rm -f \"$3/postmaster.pid\"\nexit 0\n",
             )],
         }
     }

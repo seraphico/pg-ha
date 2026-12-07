@@ -383,7 +383,7 @@ curl -u admin:secret -X POST http://localhost:8008/switchover \
 3. 续一次 leader lock（命令执行期间 HA 循环不跑）；续锁失败则按租约到期围栏，返回 error `Switchover aborted: leader lock renewal failed; ...`
 4. 写入 `standby.signal` 并 fsync；有 candidate 时把 `postgresql.auto.conf` 的 `primary_conninfo` 指到候选，没有时删除 `primary_conninfo`；`postgresql.auto.conf` 的其他设置保留
 5. `pg_ctl stop -m fast`，角色改为 Replica
-6. 确认停库后才删除本节点 leader lock。停库失败时锁留下，返回 error `Switchover initiated, but stopping PostgreSQL failed: ...; pg-ha keeps fencing it and holds the leader lock`，之后每轮续锁并重试停库（见下文「switchover 卡住」；postmaster 被冻结时见「关停卡住」末尾）。删除锁失败时也留下锁，并且不启动 PostgreSQL（`Not starting PostgreSQL: the leader lock may still be ours ...`），下一轮重试删除；确认锁已不是自己的之后才以备库启动
+6. 确认停库后才删除本节点 leader lock。停库失败时锁留下，返回 error `Switchover initiated, but stopping PostgreSQL failed: ...; pg-ha keeps fencing it and holds the leader lock`，之后每轮续锁并重试停库（见下文「switchover 卡住」）。postmaster 对停库请求没有应答（被冻结）时不续锁、锁过期、别的节点接管，见「关停卡住」末尾。删除锁失败时也留下锁，并且不启动 PostgreSQL（`Not starting PostgreSQL: the leader lock may still be ours ...`），下一轮重试删除；确认锁已不是自己的之后才以备库启动
 
 ```mermaid
 sequenceDiagram
@@ -1130,7 +1130,7 @@ pg-ha 收到第一个 SIGTERM 或 SIGINT 后（`Ha::graceful_shutdown`）：
 
 现象：
 
-- 每个 `loop_wait` 一条 ERROR：`Graceful shutdown could not stop PostgreSQL; pg-ha keeps running instead of exiting while PostgreSQL may be writable (it keeps renewing the leader lock while it holds it, so no other node promotes). Stop PostgreSQL manually as the PostgreSQL OS user: <bin_dir>/pg_ctl stop -D <data_dir> -m immediate; pg-ha then releases the lock and exits`
+- 每个 `loop_wait` 一条 ERROR：`Graceful shutdown could not stop PostgreSQL; pg-ha keeps running instead of exiting while PostgreSQL may be writable (while the postmaster answers the stop request it keeps renewing the leader lock, so no other node promotes; if it does not answer, the lock is no longer renewed and expires). Stop PostgreSQL manually as the PostgreSQL OS user: <bin_dir>/pg_ctl stop -D <data_dir> -m immediate; pg-ha then releases the lock and exits`
 - pg-ha 进程（容器）不退出；本节点还持锁时，`/cluster` 仍显示它是 leader，所有节点的 `/primary` 都是 503，集群没有可写主，也不会换主。
 - 再发 SIGTERM / SIGINT 不会让它退出，只会让下一轮立即重试停库。
 
@@ -1149,11 +1149,11 @@ sudo -u postgres kill -QUIT $(head -1 $PGDATA/postmaster.pid)
 
 不要在 PostgreSQL 还在跑时 `kill -9` pg-ha。
 
-**postmaster 被冻结时**（SIGSTOP、虚拟机挂起）：停库每次最多 5 秒就返回，HA 循环不会被卡住，`/liveness` 不会因此变 503。postmaster 5 秒内既不退出也不响应时，日志 WARN `postmaster did not acknowledge the stop request within 5s (frozen?); the stop is not confirmed`，停库按失败处理，pg-ha 每轮重试。停止信号已经送达，postmaster 一恢复运行就会执行。持锁节点（关停或 switchover 的停库）在此期间继续占锁、续锁，集群没有可写主，也不会换主：这是上面「故意的」取舍，冻结时同样适用。处理：恢复 postmaster（`kill -CONT <postmaster pid>`，或恢复虚拟机），排队的停止信号随即生效；确实无法恢复时，在机器层面结束整个 PostgreSQL 进程（postmaster 和它的后端，或重启主机），pg-ha 发现 PostgreSQL 已停就释放锁。只结束 postmaster 不够：已建立的后端连接在它们自己退出前仍可能写入。
+**postmaster 被冻结时**（SIGSTOP、虚拟机挂起）：停库每次最多 5 秒就返回，HA 循环不会被卡住，`/liveness` 不会因此变 503。postmaster 5 秒内既不退出也不响应时，日志 WARN `postmaster did not acknowledge the stop request within 5s (frozen?); the stop is not confirmed`，停库按失败处理，pg-ha 每轮以 `immediate` 重试。停止信号已经送达，postmaster 一恢复运行就会执行。此时持锁节点（关停或 switchover 的停库）**不再续锁**：锁在 `ttl` 内过期，别的节点接管（关停时节点仍继续运行并重试停库，不退出）。上面「故意的」取舍只适用于 postmaster 已应答的慢停库和 `pg_ctl` 自己失败的情形，这两种仍然占锁、续锁。冻结情形的代价：`watchdog.mode: off` 下，冻结 postmaster 的已建立后端连接在 postmaster 恢复运行前仍可能写入，async 下新主 promote 之后的这些已确认写入会在旧主 rewind 时丢失（与没有挂起停库的冻结主库被接管是同一个取舍）；看门狗开启（`automatic` / `required`）时，不再喂狗，主机在狗超时后被重置，所有后端一起死。处理：恢复 postmaster（`kill -CONT <postmaster pid>`，或恢复虚拟机），排队的停止信号随即生效；确实无法恢复时，在机器层面结束整个 PostgreSQL 进程（postmaster 和它的后端，或重启主机），pg-ha 发现 PostgreSQL 已停就收尾。只结束 postmaster 不够：已建立的后端连接在它们自己退出前仍可能写入。旧主之后以备库启动并做 rewind 检查。
 
 #### switchover 卡住
 
-现象：`POST /switchover` 返回 error `Switchover initiated, but stopping PostgreSQL failed: ...; pg-ha keeps fencing it and holds the leader lock`；之后每轮日志 WARN `PostgreSQL stop is still pending; holding the leader lock and fencing again`，`/cluster` 仍显示旧主持锁，候选不会 promote，`/primary` 处处 503。pg-ha 每轮续锁并重试 `pg_ctl stop -m fast`，保证这台可能可写的 PostgreSQL 停掉之前没有别的节点 promote。
+现象：`POST /switchover` 返回 error `Switchover initiated, but stopping PostgreSQL failed: ...; pg-ha keeps fencing it and holds the leader lock`；之后每轮日志 WARN `PostgreSQL stop is still pending; holding the leader lock and fencing again`，`/cluster` 仍显示旧主持锁，候选不会 promote，`/primary` 处处 503。postmaster 已应答、只是停得慢，或 `pg_ctl` 自己失败时，pg-ha 每轮续锁并重试 `pg_ctl stop -m fast`，保证这台可能可写的 PostgreSQL 停掉之前没有别的节点 promote。postmaster 对停库请求没有应答（被冻结）时不是这样：pg-ha 立即停止续锁，每轮以 `immediate` 重试停库，锁在 `ttl` 内过期，候选（候选不在线时由其他备库）按 `/failover` 接管，细节与代价见「关停卡住」末尾。
 
 处理与「关停卡住」相同：看 `$PGDATA/pg_log.log`，以 PostgreSQL 的 OS 用户执行 `pg_ctl stop -D $PGDATA -m immediate`（或 `kill -QUIT`）。下一轮 pg-ha 发现 PostgreSQL 已停，释放锁，候选按 `/failover` 接管；旧主之后以备库启动并做 rewind 检查。
 

@@ -226,7 +226,7 @@ impl Ha {
     fn log_shutdown_stuck(&self) {
         let pg = &self.config.postgresql;
         error!(
-            "Graceful shutdown could not stop PostgreSQL; pg-ha keeps running instead of exiting while PostgreSQL may be writable (it keeps renewing the leader lock while it holds it, so no other node promotes). Stop PostgreSQL manually as the PostgreSQL OS user: {} stop -D {} -m immediate; pg-ha then releases the lock and exits",
+            "Graceful shutdown could not stop PostgreSQL; pg-ha keeps running instead of exiting while PostgreSQL may be writable (while the postmaster answers the stop request it keeps renewing the leader lock, so no other node promotes; if it does not answer, the lock is no longer renewed and expires). Stop PostgreSQL manually as the PostgreSQL OS user: {} stop -D {} -m immediate; pg-ha then releases the lock and exits",
             pg.bin_dir.join("pg_ctl").display(),
             pg.data_dir.display()
         );
