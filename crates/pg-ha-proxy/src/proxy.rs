@@ -22,6 +22,90 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{RwLock, Semaphore, watch};
 use tracing::{debug, error, info, warn};
 
+// ─────────────────── Socket liveness ───────────────────
+
+/// Idle time before the first TCP keepalive probe.
+const KEEPALIVE_IDLE: Duration = Duration::from_secs(30);
+/// Time between keepalive probes.
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+/// Unanswered probes before the kernel resets the connection. A silently dead
+/// peer is detected about `IDLE + INTERVAL * RETRIES` = 60 s after the last traffic.
+const KEEPALIVE_RETRIES: u32 = 3;
+/// Upper bound for the TCP handshake with a backend.
+const BACKEND_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Set once the first time the full keepalive settings are rejected.
+static KEEPALIVE_FALLBACK_LOGGED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Enable TCP keepalive (idle 30 s, interval 10 s, 3 probes) on `stream`.
+///
+/// Platform support (via `socket2`): idle time is set everywhere. Interval and
+/// probe count are set on Linux, Android, macOS, iOS, FreeBSD, NetBSD,
+/// DragonFly, illumos and Windows; on other targets only idle time is set and
+/// the kernel defaults apply for the rest. If the OS rejects the full set at
+/// run time, idle time alone is applied. A failure never fails the connection;
+/// it is logged once at debug level.
+fn set_keepalive(stream: &TcpStream) {
+    let sock = socket2::SockRef::from(stream);
+    let idle_only = socket2::TcpKeepalive::new().with_time(KEEPALIVE_IDLE);
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "illumos",
+        target_os = "windows"
+    ))]
+    let full = idle_only
+        .clone()
+        .with_interval(KEEPALIVE_INTERVAL)
+        .with_retries(KEEPALIVE_RETRIES);
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "illumos",
+        target_os = "windows"
+    )))]
+    let full = idle_only.clone();
+    let Err(first) = sock.set_tcp_keepalive(&full) else {
+        return;
+    };
+    let result = sock.set_tcp_keepalive(&idle_only);
+    if !KEEPALIVE_FALLBACK_LOGGED.swap(true, Ordering::Relaxed) {
+        match result {
+            Ok(()) => {
+                debug!("TCP keepalive interval/retries not applied ({first}); idle time only")
+            }
+            Err(e) => debug!("TCP keepalive not applied ({first}; idle only: {e})"),
+        }
+    }
+}
+
+/// Connect to a backend, giving up after `timeout`. The returned socket has
+/// keepalive enabled. A timeout is reported as `io::ErrorKind::TimedOut`.
+async fn connect_backend_with(addr: SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
+    match tokio::time::timeout(timeout, TcpStream::connect(addr)).await {
+        Ok(Ok(stream)) => {
+            set_keepalive(&stream);
+            Ok(stream)
+        }
+        Ok(Err(e)) => Err(e),
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("connect timed out after {}s", timeout.as_secs_f32()),
+        )),
+    }
+}
+
 // ─────────────────── Configuration ───────────────────
 
 /// Health check configuration (mirrors HAProxy `default-server` options)
@@ -617,6 +701,7 @@ async fn handle_connection(
     _max_conn: usize,
     shutdown_on_down: bool,
 ) -> anyhow::Result<()> {
+    set_keepalive(&client_stream);
     // Select backend and acquire connection permit
     let (backend_addr, backend_name, semaphore, mut shutdown_rx) = {
         let state = upstream.read().await;
@@ -673,7 +758,7 @@ async fn handle_connection(
     };
 
     // Connect to backend
-    let backend_stream = match TcpStream::connect(backend_addr).await {
+    let backend_stream = match connect_backend_with(backend_addr, BACKEND_CONNECT_TIMEOUT).await {
         Ok(s) => s,
         Err(e) => {
             debug!(%client_addr, %backend_addr, "Backend connect failed: {e}");
@@ -1707,6 +1792,110 @@ mod tests {
              and backend_to_client as separate select! arms. This causes TCP half-close \
              truncation. Use tokio::join! to wait for both directions to complete."
         );
+    }
+
+    // ── TCP keepalive and backend connect timeout ──
+
+    /// Read the keepalive settings back from the socket.
+    fn keepalive_of(stream: &TcpStream) -> (bool, Duration, Duration, u32) {
+        let sock = socket2::SockRef::from(stream);
+        (
+            sock.keepalive().unwrap(),
+            sock.tcp_keepalive_time().unwrap(),
+            sock.tcp_keepalive_interval().unwrap(),
+            sock.tcp_keepalive_retries().unwrap(),
+        )
+    }
+
+    fn assert_keepalive_set(stream: &TcpStream, what: &str) {
+        let (on, idle, interval, retries) = keepalive_of(stream);
+        assert!(on, "{what}: SO_KEEPALIVE off");
+        assert_eq!(idle, KEEPALIVE_IDLE, "{what}: idle");
+        assert_eq!(interval, KEEPALIVE_INTERVAL, "{what}: interval");
+        assert_eq!(retries, KEEPALIVE_RETRIES, "{what}: retries");
+    }
+
+    #[test]
+    fn test_keepalive_constants_match_decision() {
+        assert_eq!(KEEPALIVE_IDLE, Duration::from_secs(30));
+        assert_eq!(KEEPALIVE_INTERVAL, Duration::from_secs(10));
+        assert_eq!(KEEPALIVE_RETRIES, 3);
+        assert_eq!(BACKEND_CONNECT_TIMEOUT, Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn test_set_keepalive_applies_to_accepted_socket() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _client = TcpStream::connect(addr).await.unwrap();
+        let (accepted, _) = listener.accept().await.unwrap();
+        let (on, ..) = keepalive_of(&accepted);
+        assert!(!on, "a fresh socket must not have keepalive");
+        set_keepalive(&accepted);
+        assert_keepalive_set(&accepted, "accepted client socket");
+    }
+
+    #[tokio::test]
+    async fn test_connect_backend_sets_keepalive_on_backend_socket() {
+        let addr = silent_backend().await;
+        let stream = connect_backend_with(addr, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_keepalive_set(&stream, "backend socket");
+    }
+
+    /// `handle_connection` must use both helpers: the client socket is set at
+    /// entry, the backend socket is connected through the bounded helper.
+    #[test]
+    fn test_code_analysis_handle_connection_uses_keepalive_and_timeout() {
+        let src = include_str!("proxy.rs");
+        let start = src.find("async fn handle_connection(").unwrap();
+        let end = src[start..].find("\n#[cfg(test)]").unwrap() + start;
+        let body = &src[start..end];
+        assert!(body.contains("set_keepalive(&client_stream)"));
+        assert!(body.contains("connect_backend_with(backend_addr, BACKEND_CONNECT_TIMEOUT)"));
+        assert!(!body.contains("TcpStream::connect("), "unbounded connect");
+    }
+
+    /// A listener whose accept queue is full silently drops further SYNs on
+    /// Linux and macOS, so a connect to it never completes (no refusal, no
+    /// route error), unlike a "non-routable" address, which many CI sandboxes
+    /// reject at once with ENETUNREACH.
+    #[tokio::test]
+    async fn test_connect_to_full_backlog_listener_times_out() {
+        let socket =
+            socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+        socket
+            .bind(&"127.0.0.1:0".parse::<SocketAddr>().unwrap().into())
+            .unwrap();
+        socket.listen(1).unwrap();
+        let addr = socket.local_addr().unwrap().as_socket().unwrap();
+        // listen(0) means "default backlog" (128) on macOS, so use 1: Linux queues 2, macOS 1.
+        // Never accept. Fill the queue until a connect stays pending.
+        let mut held = Vec::new();
+        let mut full = false;
+        for _ in 0..32 {
+            match connect_backend_with(addr, Duration::from_millis(200)).await {
+                Ok(s) => held.push(s),
+                Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+                    full = true;
+                    break;
+                }
+                Err(e) => panic!("unexpected connect error: {e}"),
+            }
+        }
+        assert!(full, "could not fill the accept queue");
+        let started = Instant::now();
+        let err = connect_backend_with(addr, Duration::from_millis(500))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "gave up too late: {:?}",
+            started.elapsed()
+        );
+        drop(held);
     }
 
     // ── Session shutdown on DOWN, removal and a closed channel ──
