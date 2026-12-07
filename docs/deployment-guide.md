@@ -707,6 +707,30 @@ curl -s http://localhost:8008/cluster | jq .
 
 开发集群直接 `make up`，不要套这份示例。`make down` 会删掉 Raft 和 PGDATA 卷。
 
+### 长时间浸泡测试（soak）
+
+发版前可以用 `tests/e2e/test_soak.sh` 让开发集群连续跑几个小时（例如过夜）。它同时跑一个写入器（经 RW 代理逐条插入，记录每个已确认的 id）、一个读取器（经 RO 代理）和一个双主采样器（每次采样至多一个节点对 `/primary` 返回 200、至多一个 PostgreSQL 可写），并且每次只注入一个随机故障，给集群一个有上限的恢复时间：kill -9 主库或备库的 postmaster、`docker kill` 后再 `docker start`、`docker pause`、对 postmaster 发 SIGSTOP/SIGCONT（长于租约和短于租约两种）、REST 切换、断开主库的 Docker 网络。故障从打乱的袋子里抽取，长时间运行会覆盖每一种。同时周期性采样资源：测试连接在主库上的数量、每个容器里 pg-ha 的 CPU、容器启动时间（用来发现容器被重启；开发集群没有重启策略，`RestartCount` 永远是 0）、各节点自本次运行开始每小时 ERROR 行数（只记录，没有阈值）。
+
+结束时等集群稳定，从最终主库读出所有已确认的 id（读取失败记为 INVALID，不会掩盖已记录的 FAIL）。判定：在 `sync` 或 `quorum` 模式下已确认的 id 缺失（`async` 不保证已确认的提交在 failover 后保留，见下）、任何一次两个节点同时对 `/primary` 返回 200 或两个 PostgreSQL 同时可写（已知限制除外，见下）、某个故障没有在上限内恢复、连接泄漏、CPU 持续打满、读取器最后两分钟没有成功读过一次、故障之后写入器在 `SOAK_WRITE_GAP_MAX`（默认 `SOAK_FAILOVER_BOUND` + 60 秒）内没有恢复确认写入或结束前最后一次确认超过 `SOAK_WRITER_STALE`（默认 60 秒）、除 `docker kill` 故障之外容器被重新启动，都是 FAIL；前提不成立（起点集群不健康、采样为空、已确认 id 太少）是 INVALID，不算通过。按模式区分的规则：
+
+- **已确认 id（`SYNC_MODE`）**：`sync` / `quorum` 下缺失的 id 是 FAIL，并列出 id 和对应的故障。`async` 下缺失的 id 不是 FAIL，单独一行 `expected_async_loss` 报告数量、id 和对应的故障（按确认时间归到当时最近开始的故障）。
+- **两个 PostgreSQL 同时可写**：只有同时满足以下条件才记为“已知限制命中”（`known_limitation` 一行写出次数和时间戳，总结论写成 `PASS (with known-limitation hits: N)`），否则是 FAIL：watchdog 关闭（`SOAK_WATCHDOG=off`，默认；REST 不暴露 watchdog 模式，所以用环境变量声明，开启 watchdog 的集群设为 `on`，此时不再有已知限制）；最近的故障是冻结类（`pause_primary`、`pause_replica`、`sigstop_primary_long`、`sigstop_replica_long`），采样发生在该节点解冻之后至多 `SOAK_RESUME_WINDOW` 秒内（默认 5 秒，实测窗口约 0.5 秒）；恰好两个 PostgreSQL 可写，其中之一是刚解冻的节点，且它没有对 `/primary` 返回 200；窗口内没有两个节点同时对 `/primary` 返回 200；窗口内没有一次已确认的写入由刚解冻的节点处理（写入器随每次确认记录 `inet_server_addr()`，对应不上任何节点的也算不通过）。两个节点同时对 `/primary` 返回 200 永远是 FAIL，冻结窗口之外的双可写也是 FAIL。
+
+过夜运行建议使用 `quorum` 模式（`SYNC_MODE=quorum`）：`async` 下 failover 本来就可能丢掉已确认的提交，只能给出信息，不能当作验收依据。watchdog 关闭时（默认），被冻结的主库（容器 pause、SIGSTOP、虚拟机冻结）在解冻后、pg-ha 发现租约过期并停库之前，有一个很短的窗口（实测约 0.5 秒）仍可写，这是文档化的限制，见 `docs/invariants.md`。
+
+直接运行 `test_soak.sh` 时退出码 0 通过、1 失败、3 INVALID；`run_tests.sh` 会把所有非零退出码变成 1，经过它运行时请看摘要里的结论。摘要写成 Markdown 和 JSON，放在 `SOAK_RESULTS_DIR`（默认 `/tmp/pg-ha-soak`，不能在仓库内）。
+
+```bash
+make up
+# 8 小时，quorum 模式；种子会打印出来，SOAK_SEED=<种子> 可重复同一串故障
+SOAK_DURATION=8h SYNC_MODE=quorum ./tests/e2e/run_tests.sh --no-build --no-setup --no-teardown soak
+# 5 节点：先手动启动 docker-compose.5node.yml，再加 SOAK_NODES=5
+# 负向对照：向记录的副本里注入缺失的 id、第二个主库、过慢的恢复等缺陷，检查器必须逐项 FAIL，数据太少的副本必须得到 INVALID；另外还验证上面两条按模式区分的规则两个方向都成立（`async` 的丢失不是 FAIL、`quorum` / `sync` 的丢失是 FAIL，已知限制命中，以及每个条件被违反时的 FAIL）；有缺陷没抓到就退出 1，否则按真实运行的结论退出，并单独打印该结论（建议先跑一次）
+SOAK_SELFTEST=1 ./tests/e2e/run_tests.sh --no-build --no-setup --no-teardown soak
+```
+
+其他参数：`SOAK_FAULT_MIN`/`SOAK_FAULT_MAX`（两次故障之间的静默秒数，默认 30/120）、`SOAK_FAULTS`（只跑指定的几种故障，逗号分隔）、`SOAK_FAILOVER_BOUND`（到新主库的上限，默认 90 秒）、`SOAK_SETTLE_BOUND`（故障结束到全部节点健康的上限，默认 300 秒），其余见脚本开头的注释。必须带 `--no-teardown`：否则运行器结束时会执行 `docker compose down -v`，把集群删掉。脚本不在默认测试集里，只能按名字运行。过夜之前，先对每种故障各做一次短跑（例如 `SOAK_DURATION=10m SOAK_FAULTS=partition_primary`），因为采集部分依赖 Docker 环境。容器暂停、断网和被冻结的 postmaster 在冻结期间从宿主机看不到，采样器在这段时间看不到该节点。
+
 ---
 
 ## 端口说明
