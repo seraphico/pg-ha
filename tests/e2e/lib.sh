@@ -713,17 +713,22 @@ e2e_sampler_stop() { # <stopfile>
 # empty stderr is appended to <dir>/acked.ids. A commit whose synchronous wait
 # was cancelled returns its id with a WARNING and is NOT acknowledged: it goes
 # to <dir>/rejected.log with the proxy and the error text.
-# Files in <dir>: writer.stop (create to stop), acked.ids, acked.times ("<ts> <id>"), rejected.log.
+# Each ack also records inet_server_addr() of the backend that served the insert,
+# so a later check can tell which node accepted the write ("-" when PostgreSQL
+# reported no address, e.g. a Unix socket).
+# Files in <dir>: writer.stop (create to stop), acked.ids, acked.times ("<ts> <id> <backend address>"), rejected.log.
 e2e_writer_loop() { # <dir> <table>
-    local dir="$1" table="$2" i=0 n=${#E2E_NODES[@]} port id rc
+    local dir="$1" table="$2" i=0 n=${#E2E_NODES[@]} port id rc out addr
     while [ ! -f "$dir/writer.stop" ]; do
         port=$(e2e_rw_port "${E2E_NODES[$((i % n))]}")
-        id=$(PGAPPNAME=soak PGPASSWORD="$PG_PASSWORD" PGCONNECT_TIMEOUT=3 e2e_alarm 15 psql -X -v ON_ERROR_STOP=1 \
-            -h localhost -p "$port" -U "$PG_USER" -d postgres -qAtc "insert into $table default values returning id" 2>"$dir/writer.err")
+        out=$(PGAPPNAME=soak PGPASSWORD="$PG_PASSWORD" PGCONNECT_TIMEOUT=3 e2e_alarm 15 psql -X -v ON_ERROR_STOP=1 \
+            -h localhost -p "$port" -U "$PG_USER" -d postgres -qAtc "insert into $table default values returning id, inet_server_addr()" 2>"$dir/writer.err")
         rc=$?
+        id="${out%%|*}"; addr="${out#*|}"
+        [ "$addr" = "$out" ] && addr=""
         if [ "$rc" = 0 ] && [ ! -s "$dir/writer.err" ] && [ -n "$id" ]; then
             echo "$id" >> "$dir/acked.ids"
-            echo "$(e2e_now) $id" >> "$dir/acked.times"
+            echo "$(e2e_now) $id ${addr:--}" >> "$dir/acked.times"
         else
             echo "$(e2e_now) port=$port rc=$rc id=${id:-none} $(head -c 200 "$dir/writer.err" | tr '\n\t' '  ')" >> "$dir/rejected.log"
             i=$((i + 1))

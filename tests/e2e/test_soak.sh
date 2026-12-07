@@ -22,8 +22,11 @@
 # postmaster.
 #
 # Verdict:
-#   FAIL     an acknowledged id is missing from the final primary; a sample saw two
-#            nodes answering /primary 200 or two writable PostgreSQLs; a fault
+#   FAIL     an acknowledged id is missing from the final primary (synchronous_mode sync or
+#            quorum only: async does not guarantee acknowledged commits, so there the missing
+#            ids are reported on their own line, "expected async loss", and are not a failure);
+#            a sample saw two nodes answering /primary 200 (always), or two writable
+#            PostgreSQLs (except a known limitation hit, below); a fault
 #            did not recover within its bound; backend connections or idle
 #            sessions leak; pg-ha CPU spins; a container was started again outside the faults
 #            that restart it (docker kill); the writer stopped acknowledging after a fault or
@@ -31,7 +34,18 @@
 #   INVALID  a precondition failed (cluster not healthy at the start, a probe that
 #            returned nothing, too few samples or acknowledged ids): the checks
 #            would not mean anything. INVALID is never a pass.
-#   PASS     none of the above.
+#   PASS     none of the above. "PASS (with known-limitation hits: N)" when N windows of two writable
+#            PostgreSQLs were classified as the known limitation.
+# Known limitation: with the watchdog off, a frozen primary (docker pause, SIGSTOP of the postmaster) is
+# writable for a short time after it resumes, until pg-ha notices the expired lease and fences it. Two
+# writable PostgreSQLs in a sample are a "known limitation hit" ONLY when all of these hold, else FAIL:
+#   - the watchdog is off (SOAK_WATCHDOG=off);
+#   - the latest fault is pause_primary, pause_replica, sigstop_primary_long or sigstop_replica_long, the
+#     sample was taken from its resume until SOAK_RESUME_WINDOW seconds after it, exactly two PostgreSQLs
+#     were writable, one of them the resumed node, and that node did not answer /primary 200;
+#   - no sample in that window had two nodes answering /primary 200;
+#   - no write acknowledged in that window was served by the resumed node (the writer records the
+#     backend address with every ack; an ack whose backend cannot be matched to a node counts against it).
 # Exit code of this script run directly: 0 PASS, 1 FAIL, 2 usage, 3 INVALID. run_tests.sh maps any
 # non-zero code to 1, so through the runner read the verdict from the summary. Summary: <results dir>/summary.md and summary.json.
 #
@@ -58,6 +72,13 @@
 #   SOAK_WRITER_STALE [60]     the writer fails the run if its last ack is older than this (seconds) at the end
 #   SOAK_IDLE_MAX [600]        a test session idle on the primary longer than this (seconds) is a leak
 #   SOAK_RESULTS_DIR [/tmp/pg-ha-soak]  never inside the repository
+#   SOAK_WATCHDOG [off]        off|on: the watchdog mode of the cluster under test (the REST API does not
+#                              expose it; the dev cluster runs with it off). Anything but off disables the
+#                              known-limitation classification: two writable PostgreSQLs are then always FAIL
+#   SOAK_RESUME_WINDOW [5]     seconds after the resume of a frozen node in which two writable PostgreSQLs can
+#                              be a known limitation hit. Measured: about 0.5 s (a node resumed, pg-ha saw the
+#                              expired lease and stopped PostgreSQL 0.5 s later); the sampler needs up to 4 s
+#                              for one sweep when another node is frozen, hence 5 s
 #   SOAK_SELFTEST [0]          1: negative control. Injects a missing id, a second primary, a recovery that
 #                              overran its bound, a CPU spin, a connection leak, a container restart, a writer
 #                              that stopped acknowledging and a reader outage into a COPY of the recorded
@@ -96,6 +117,8 @@ SOAK_WRITE_GAP_MAX="${SOAK_WRITE_GAP_MAX:-$((SOAK_FAILOVER_BOUND + 60))}"
 SOAK_WRITER_STALE="${SOAK_WRITER_STALE:-60}"
 SOAK_RESULTS_DIR="${SOAK_RESULTS_DIR:-/tmp/pg-ha-soak}"
 SYNC_MODE="${SYNC_MODE:-}"
+SOAK_WATCHDOG="${SOAK_WATCHDOG:-off}"
+SOAK_RESUME_WINDOW="${SOAK_RESUME_WINDOW:-5}"
 ALL_FAULTS="kill_primary_pm kill_replica_pm dockerkill_primary dockerkill_replica pause_primary pause_replica sigstop_primary_long sigstop_replica_long sigstop_primary_short switchover partition_primary"
 
 usage_error() { echo "test_soak.sh: $*" >&2; exit 2; }
@@ -113,6 +136,8 @@ DURATION_S=$(soak_seconds "$SOAK_DURATION")
 case "$DURATION_S" in ""|*[!0-9]*) usage_error "invalid SOAK_DURATION='$SOAK_DURATION' (use 90s, 30m, 8h or seconds)" ;; esac
 case "$SOAK_SEED" in ""|*[!0-9]*) usage_error "SOAK_SEED must be a number" ;; esac
 case "$SYNC_MODE" in ""|async|sync|quorum) ;; *) usage_error "invalid SYNC_MODE='$SYNC_MODE' (async|sync|quorum)" ;; esac
+case "$SOAK_WATCHDOG" in off|on) ;; *) usage_error "invalid SOAK_WATCHDOG='$SOAK_WATCHDOG' (off|on)" ;; esac
+[[ "$SOAK_RESUME_WINDOW" =~ ^[0-9]+$ ]] || usage_error "SOAK_RESUME_WINDOW must be a whole number of seconds"
 case "$SOAK_SELFTEST" in 0|1) ;; *) usage_error "SOAK_SELFTEST must be 0 or 1" ;; esac
 e2e_set_topology "$SOAK_NODES" || usage_error "SOAK_NODES must be 3 or 5"
 [ "$SOAK_FAULT_MIN" -le "$SOAK_FAULT_MAX" ] 2>/dev/null || usage_error "SOAK_FAULT_MIN must be <= SOAK_FAULT_MAX (numbers)"
@@ -210,9 +235,11 @@ soak_net_ensure() { # <node>: reconnect to the cluster network when it was cut o
     [ -n "$ip" ] && args+=(--ip "$ip")
     docker network connect ${args[@]+"${args[@]}"} "$SOAK_NET" "$c" > /dev/null 2>&1
 }
-soak_release_unpause() { docker unpause "$(e2e_container "$1")" > /dev/null 2>&1; }
+SOAK_RESUME_T=""   # time at which the last freeze was lifted (taken before the command, so a sample is never "before" it)
+soak_release_unpause() { SOAK_RESUME_T=$(e2e_now); docker unpause "$(e2e_container "$1")" > /dev/null 2>&1; }
 soak_release_start() { docker start "$(e2e_container "$1")" > /dev/null 2>&1; }
 soak_release_cont() { # <node:pid>
+    SOAK_RESUME_T=$(e2e_now)
     docker exec "$(e2e_container "${1%%:*}")" kill -CONT "${1##*:}" > /dev/null 2>&1
 }
 soak_release_reconnect() { soak_net_ensure "$1"; }
@@ -356,7 +383,7 @@ soak_fault() { # <type>
     case "$type" in
         *replica*) [ -n "$r" ] || { printf '%s\t%s\t-\t%s\t%s\t-\t-\t-\t-\tINVALID\tno replica before the fault\n' "$FAULT_IDX" "$type" "$(e2e_now)" "$(e2e_now)" >> "$D/faults.tsv"; return; } ;;
     esac
-    SOAK_T_PRIMARY=""; SOAK_FO_ERR=""
+    SOAK_T_PRIMARY=""; SOAK_FO_ERR=""; SOAK_RESUME_T=""
     t0=$(e2e_now)
     soak_log "fault #$FAULT_IDX $type (primary $p${r:+, replica $r})"
     case "$type" in
@@ -429,6 +456,11 @@ soak_fault() { # <type>
             [ "$status" = ok ] && { soak_wait_failover "$p" "$t0" "$SOAK_FAILOVER_BOUND" "$SOAK_LONG_FREEZE" soak_release_reconnect "$p" || { status=FAIL; note="$SOAK_FO_ERR"; }; }
             ;;
     esac
+    # Freeze faults: remember when the node resumed (the known-limitation window starts there).
+    case "$type" in
+        pause_primary|pause_replica|sigstop_primary_long|sigstop_replica_long)
+            [ -z "$SOAK_RESUME_T" ] || printf '%s\t%s\t%s\t%s\n' "$FAULT_IDX" "$type" "$target" "$SOAK_RESUME_T" >> "$D/resumes.tsv" ;;
+    esac
     [ "$fo" = no ] && SOAK_T_PRIMARY="-"
     [ -n "$SOAK_T_PRIMARY" ] || SOAK_T_PRIMARY="-"
     local settle="-" t_healthy="-"
@@ -488,9 +520,89 @@ soak_res_loop() {
 # soak_evaluate <dir>: reads acked.ids, final.ids, samples.log, faults.tsv,
 # resources.tsv, reads.log and writes checks.tsv (name, PASS|FAIL|INVALID|INFO, detail).
 soak_check() { printf '%s\t%s\t%s\n' "$2" "$3" "$4" >> "$1/checks.tsv"; }
+# Missing ids with the fault each one was acknowledged during (the latest fault that had
+# started by the ack time; "after its end" when that fault was already over).
+# soak_missing_detail <dir>: reads faults.tsv, acked.times, missing.ids; prints "<n> ids ...".
+soak_missing_detail() {
+    sort -n "$1/missing.ids" > "$1/missing.sorted"
+    awk -v cap=50 '
+        FILENAME == ARGV[1] {split($0, f, "\t"); n++; st[n] = f[4] + 0; en[n] = f[5] + 0; lb[n] = "#" f[1] " " f[2]; next}
+        FILENAME == ARGV[2] {at[$2] = $1 + 0; next}
+        {
+            m++; lab = "no fault had started"
+            if (!($1 in at)) lab = "ack time unknown"
+            else {
+                t = at[$1]; j = 0
+                for (i = 1; i <= n; i++) if (st[i] <= t) j = i
+                if (j) lab = lb[j] (t > en[j] ? " (after its end)" : "")
+            }
+            by[lab]++
+            if (m <= cap) ids = ids (ids == "" ? "" : ", ") $1 " [" lab "]"
+        }
+        END {
+            s = ""; for (k in by) s = s (s == "" ? "" : "; ") k " x" by[k]
+            printf "%d ids: %s%s; by fault: %s", m, ids, (m > cap ? ", ... (all in missing.ids)" : ""), s
+        }' "$1/faults.tsv" "$1/acked.times" "$1/missing.sorted"
+}
+# Two writable PostgreSQLs with at most one node answering /primary 200: the known limitation
+# (a frozen node writable for a moment after it resumed, watchdog off) or a failure. See the
+# header for the rules. soak_scan_overlap <dir> prints one line per finding:
+#   FAIL<TAB><time><TAB><reason>
+#   KNOWN<TAB><fault index><TAB><type><TAB><node><TAB><first sample><TAB><last sample><TAB><samples><TAB><resume time>
+soak_scan_overlap() {
+    local dir="$1" f n
+    : > "$dir/ipmap.tmp"
+    for f in "$dir"/ip.*; do
+        [ -f "$f" ] || continue
+        n="${f##*/ip.}"
+        printf '%s %s\n' "$(tr -d '[:space:]' < "$f")" "$n" >> "$dir/ipmap.tmp"
+    done
+    touch "$dir/resumes.tsv"
+    awk -v b="$SOAK_RESUME_WINDOW" -v wd="$SOAK_WATCHDOG" '
+        function has(list, x,    a, i, k) { k = split(list, a, ","); for (i = 1; i <= k; i++) if (a[i] == x) return 1; return 0 }
+        FILENAME == ARGV[1] {split($0, f, "\t"); n++; st[n] = f[4] + 0; idx[n] = f[1]; ty[n] = f[2]; tg[n] = f[3]; next}
+        FILENAME == ARGV[2] {split($0, f, "\t"); res[f[1]] = f[4] + 0; next}
+        FILENAME == ARGV[3] {ipn[$1] = $2; nip[$2] = $1; next}
+        FILENAME == ARGV[4] {na++; at[na] = $1 + 0; aa[na] = $3; next}
+        $2 > 1 {a2++; a2t[a2] = $1 + 0; next}
+        $3 > 1 {k++; ot[k] = $1 + 0; onw[k] = $3 + 0; oapi[k] = $4; opg[k] = $5}
+        END {
+            for (s = 1; s <= k; s++) {
+                t = ot[s]; j = 0
+                for (i = 1; i <= n; i++) if (st[i] <= t) j = i
+                r = ""
+                if (wd != "off") r = "the watchdog is not off"
+                else if (!j) r = "no fault had started"
+                else if (ty[j] !~ /^(pause_primary|pause_replica|sigstop_primary_long|sigstop_replica_long)$/) r = "latest fault #" idx[j] " " ty[j] " is not a freeze fault"
+                else if (!(idx[j] in res)) r = "fault #" idx[j] " " ty[j] " has no recorded resume time"
+                else {
+                    R = res[idx[j]]
+                    if (t < R) r = sprintf("%.1f s before the resume of fault #%s %s", R - t, idx[j], ty[j])
+                    else if (t - R > b) r = sprintf("%.1f s after the resume of fault #%s %s (bound %s s)", t - R, idx[j], ty[j], b)
+                    else if (onw[s] != 2) r = onw[s] " writable PostgreSQLs (" opg[s] ")"
+                    else if (!has(opg[s], tg[j])) r = "the resumed node " tg[j] " is not one of the writable ones (" opg[s] ")"
+                    else if (has(oapi[s], tg[j])) r = "the resumed node " tg[j] " answered /primary 200"
+                }
+                if (r != "") {printf "FAIL\t%.2f\ttwo writable PostgreSQLs (%s), %s\n", t, opg[s], r; bad[j] = 1; continue}
+                c[j]++; if (!(j in first)) first[j] = t; last[j] = t
+            }
+            for (j = 1; j <= n; j++) {
+                if (!c[j]) continue
+                R = res[idx[j]]; r = ""
+                for (i = 1; i <= a2; i++) if (a2t[i] >= R && a2t[i] <= R + b) {r = sprintf("two nodes answered /primary 200 at t=%.2f, inside the window of fault #%s %s", a2t[i], idx[j], ty[j]); break}
+                if (r == "") for (i = 1; i <= na; i++) if (at[i] >= R && at[i] <= R + b) {
+                    if (aa[i] == nip[tg[j]]) {r = sprintf("the old primary %s acknowledged a write at t=%.2f, inside the window of fault #%s %s", tg[j], at[i], idx[j], ty[j]); break}
+                    if (!(aa[i] in ipn)) {r = sprintf("a write acknowledged at t=%.2f (backend address %s) cannot be matched to a node, inside the window of fault #%s %s", at[i], aa[i], idx[j], ty[j]); break}
+                }
+                if (r != "") printf "FAIL\t%.2f\ttwo writable PostgreSQLs on %s after the resume, %s\n", first[j], tg[j], r
+                else printf "KNOWN\t%s\t%s\t%s\t%.2f\t%.2f\t%d\t%.2f\n", idx[j], ty[j], tg[j], first[j], last[j], c[j], R
+            }
+        }' "$dir/faults.tsv" "$dir/resumes.tsv" "$dir/ipmap.tmp" "$dir/acked.times" "$dir/samples.log"
+    rm -f "$dir/ipmap.tmp"
+}
 soak_evaluate() {
     local dir="$1" n missing samples viol acked nbad rd
-    : > "$dir/checks.tsv"
+    : > "$dir/checks.tsv"; : > "$dir/known_limitation.tsv"
     # Floors first: a run that recorded nothing proves nothing.
     samples=$(wc -l < "$dir/samples.log" | tr -d ' ')
     acked=$(wc -l < "$dir/acked.ids" | tr -d ' ')
@@ -525,17 +637,35 @@ soak_evaluate() {
             soak_check "$dir" acked_ids INVALID "the final primary returned no ids at all (read failed?)"
         elif [ "$missing" = 0 ]; then
             soak_check "$dir" acked_ids PASS "all $(wc -l < "$dir/acked.sorted" | tr -d ' ') acknowledged ids are on the final primary ($(wc -l < "$dir/final.sorted" | tr -d ' ') rows)"
+        elif [ "$SOAK_MODE" = async ]; then
+            # async does not guarantee that an acknowledged commit survives a failover: reported, not a failure.
+            soak_check "$dir" acked_ids INFO "$missing acknowledged ids missing on the final primary; not a failure in async mode (see expected_async_loss)"
+            soak_check "$dir" expected_async_loss INFO "$(soak_missing_detail "$dir")"
         else
-            soak_check "$dir" acked_ids FAIL "$missing acknowledged ids missing on the final primary, first: $(head -n 5 "$dir/missing.ids" | tr '\n' ' ')"
+            soak_check "$dir" acked_ids FAIL "$missing acknowledged ids missing on the final primary in $SOAK_MODE mode, which must not lose any: $(soak_missing_detail "$dir")"
         fi
     fi
 
-    # Dual primary: two nodes on /primary 200, or two writable PostgreSQLs.
+    # Dual primary: two nodes on /primary 200 is always a failure. Two writable PostgreSQLs are a failure
+    # unless they are the known limitation (frozen node writable for a moment after it resumed, watchdog off).
+    local apiv scan nfail nknown
+    apiv=$(awk '$2 > 1' "$dir/samples.log" | wc -l | tr -d ' ')
     viol=$(awk '$2 > 1 || $3 > 1' "$dir/samples.log" | wc -l | tr -d ' ')
-    if [ "$viol" = 0 ]; then
-        soak_check "$dir" dual_primary PASS "no sample saw two primaries ($samples samples)"
+    scan=$(soak_scan_overlap "$dir")
+    nfail=$(printf '%s\n' "$scan" | grep -c '^FAIL')
+    nknown=$(printf '%s\n' "$scan" | grep -c '^KNOWN')
+    printf '%s\n' "$scan" | awk -F'\t' '$1 == "KNOWN"' > "$dir/known_limitation.tsv"
+    if [ "$apiv" -gt 0 ] || [ "$nfail" -gt 0 ]; then
+        soak_check "$dir" dual_primary FAIL "$viol samples with more than one primary ($apiv with two nodes answering /primary 200); first: $(awk 'FILENAME == ARGV[1] {split($0, f, "\t"); n++; st[n] = f[4] + 0; en[n] = f[5] + 0; ty[n] = f[2]; next} ($2 > 1 || $3 > 1) && c < 5 {c++; w = "outside any fault window"; for (i = 1; i <= n; i++) if ($1 + 0 >= st[i] && $1 + 0 <= en[i]) w = "during fault " ty[i]; printf "[t=%.0f api=%s pg=%s %s] ", $1, $4, $5, w}' "$dir/faults.tsv" "$dir/samples.log")$(printf '%s\n' "$scan" | awk -F'\t' '$1 == "FAIL" && c < 3 {c++; printf " not a known limitation: %s;", $3}')"
+    elif [ "$nknown" -gt 0 ]; then
+        soak_check "$dir" dual_primary PASS "no sample saw two nodes answering /primary 200; the $viol samples with two writable PostgreSQLs are all known limitation hits (see known_limitation)"
+        local kl="" k1 k2 k3 k4 k5 k6 k7 k8
+        while IFS=$'\t' read -r k1 k2 k3 k4 k5 k6 k7 k8; do
+            kl="$kl#$k2 $k3 on $k4: $k7 samples between $(e2e_iso "$k5") and $(e2e_iso "$k6") (t=$k5..$k6), node resumed at t=$k8; "
+        done < "$dir/known_limitation.tsv"
+        soak_check "$dir" known_limitation INFO "known limitation hits: $nknown (watchdog off, window ${SOAK_RESUME_WINDOW}s after the resume, no dual /primary 200, no write served by the resumed node): $kl"
     else
-        soak_check "$dir" dual_primary FAIL "$viol samples with more than one primary; first: $(awk 'FILENAME == ARGV[1] {split($0, f, "\t"); n++; st[n] = f[4] + 0; en[n] = f[5] + 0; ty[n] = f[2]; next} ($2 > 1 || $3 > 1) && c < 5 {c++; w = "outside any fault window"; for (i = 1; i <= n; i++) if ($1 + 0 >= st[i] && $1 + 0 <= en[i]) w = "during fault " ty[i]; printf "[t=%.0f api=%s pg=%s %s] ", $1, $4, $5, w}' "$dir/faults.tsv" "$dir/samples.log")"
+        soak_check "$dir" dual_primary PASS "no sample saw two primaries ($samples samples)"
     fi
 
     # Faults: recovered in time, no failed precondition.
@@ -657,6 +787,17 @@ soak_verdict() { # <dir>: FAIL > INVALID > PASS
     else echo PASS; fi
 }
 
+soak_known_hits() { # <dir>: number of known-limitation windows (0 when none)
+    local c
+    c=$(wc -l < "$1/known_limitation.tsv" 2>/dev/null | tr -d ' ')
+    echo "${c:-0}"
+}
+soak_verdict_text() { # <verdict> <dir>: "PASS (with known-limitation hits: N)" or the bare verdict
+    local hits
+    hits=$(soak_known_hits "$2")
+    if [ "$1" = PASS ] && [ "$hits" -gt 0 ]; then echo "PASS (with known-limitation hits: $hits)"; else echo "$1"; fi
+}
+
 # ── reporting ──
 soak_report() { # <verdict>
     local verdict="$1" ver img mins
@@ -664,7 +805,7 @@ soak_report() { # <verdict>
     img=$(docker inspect -f '{{.Image}}' "$(e2e_container node1)" 2>/dev/null | cut -c1-19)
     mins=$(awk -v a="$T_START" -v b="$(e2e_now)" 'BEGIN {printf "%.1f", (b - a) / 60}')
     {
-        echo "# pg-ha soak test: $verdict"
+        echo "# pg-ha soak test: $(soak_verdict_text "$verdict" "$D")"
         echo
         echo "- Seed: $SOAK_SEED (SOAK_DURATION=$SOAK_DURATION, ran $mins min), nodes: $SOAK_NODES, synchronous_mode: $SOAK_MODE"
         echo "- PostgreSQL: ${ver:-unknown}; image: ${img:-unknown}"
@@ -700,9 +841,11 @@ soak_report() { # <verdict>
     jq -n --arg verdict "$verdict" --argjson seed "$SOAK_SEED" --arg duration "$SOAK_DURATION" --arg mode "$SOAK_MODE" \
         --argjson nodes "$SOAK_NODES" --arg pg "${ver:-unknown}" --arg image "${img:-unknown}" --arg dir "$D" --arg started "$(e2e_iso "$T_START")" \
         --argjson acked "$(wc -l < "$D/acked.ids" | tr -d ' ')" \
+        --argjson hits "$(soak_known_hits "$D")" --argjson loss "$(if [ "$SOAK_MODE" = async ]; then wc -l < "$D/missing.ids" 2>/dev/null | tr -d ' ' | grep . || echo 0; else echo 0; fi)" \
+        --arg watchdog "$SOAK_WATCHDOG" \
         --slurpfile checks <(jq -R -s -c 'split("\n") | map(select(length > 0) | split("\t") | {name: .[0], result: .[1], detail: .[2]})' "$D/checks.tsv") \
         --slurpfile faults <(jq -R -s -c 'split("\n") | map(select(length > 0) | split("\t") | {index: .[0], type: .[1], target: .[2], start_epoch: .[3], end_epoch: .[4], failover_expected: (.[5] == "yes"), seconds_to_new_primary: .[6], seconds_to_healthy: .[7], settle_seconds: .[8], result: .[9], note: .[10]})' "$D/faults.tsv") \
-        '{verdict: $verdict, seed: $seed, duration: $duration, synchronous_mode: $mode, nodes: $nodes, postgresql: $pg, image: $image, started: $started, results_dir: $dir, acked_ids: $acked, checks: $checks[0], faults: $faults[0]}' > "$D/summary.json"
+        '{verdict: $verdict, seed: $seed, duration: $duration, synchronous_mode: $mode, nodes: $nodes, postgresql: $pg, image: $image, started: $started, results_dir: $dir, acked_ids: $acked, known_limitation_hits: $hits, expected_async_loss: $loss, watchdog: $watchdog, checks: $checks[0], faults: $faults[0]}' > "$D/summary.json"
     echo
     cat "$D/summary.md"
 }
@@ -712,23 +855,117 @@ soak_report() { # <verdict>
 soak_st_copy() { # <name>: sets REPLY to the new directory
     REPLY="$D/selftest_$1"
     rm -rf "$REPLY"; mkdir -p "$REPLY"
-    cp "$D/acked.ids" "$D/acked.times" "$D/writer.end" "$D/final.ids" "$D/samples.log" "$D/faults.tsv" "$D/resources.tsv" "$D/reads.log" "$REPLY/" 2>/dev/null
+    cp "$D/acked.ids" "$D/acked.times" "$D/writer.end" "$D/final.ids" "$D/samples.log" "$D/faults.tsv" "$D/resources.tsv" "$D/reads.log" "$D/resumes.tsv" "$REPLY/" 2>/dev/null
+    cp "$D"/ip.* "$REPLY/" 2>/dev/null
 }
 SOAK_ST_MISS=0
-soak_st_expect() { # <case> <dir> <check> <FAIL|INVALID> [detail substring]
+soak_st_expect() { # <case> <dir> <check> <FAIL|INVALID|PASS|INFO> [detail substring]
     local got detail
     got=$(awk -F'\t' -v w="$3" '$1 == w {print $2; exit}' "$2/checks.tsv")
     detail=$(awk -F'\t' -v w="$3" '$1 == w {print $3; exit}' "$2/checks.tsv")
     if [ "$got" = "$4" ] && { [ -z "${5:-}" ] || [[ "$detail" == *"$5"* ]]; }; then
-        log_pass "selftest $1: check '$3' answered $4 as injected"
+        log_pass "selftest $1: check '$3' answered $4 as expected"
     else
         log_fail "selftest $1: check '$3' answered '${got:-nothing}' (wanted $4${5:+, detail containing '$5'}): the check cannot fail that way"
         SOAK_ST_MISS=$((SOAK_ST_MISS + 1))
     fi
 }
+# G: a missing acknowledged id: FAIL in sync and quorum, "expected async loss" (not FAIL) in async.
+soak_selftest_modes() {
+    local st m now
+    now=$(e2e_now)
+    for m in sync quorum async; do
+        soak_st_copy "loss_$m"; st="$REPLY"
+        echo 99999999 >> "$st/acked.ids"; echo "$now 99999999 -" >> "$st/acked.times"
+        SOAK_MODE="$m"; soak_evaluate "$st"
+        if [ "$m" = async ]; then
+            soak_st_expect "loss_$m" "$st" acked_ids INFO
+            soak_st_expect "loss_$m" "$st" expected_async_loss INFO "99999999"
+        else
+            soak_st_expect "loss_$m" "$st" acked_ids FAIL "99999999"
+        fi
+    done
+    # No loss in async: PASS, and no expected_async_loss line.
+    soak_st_copy loss_none; st="$REPLY"
+    SOAK_MODE=async; soak_evaluate "$st"
+    soak_st_expect loss_none "$st" acked_ids PASS
+    if awk -F'\t' '$1 == "expected_async_loss" {f = 1} END {exit !f}' "$st/checks.tsv"; then
+        log_fail "selftest loss_none: expected_async_loss reported although no id is missing"
+        SOAK_ST_MISS=$((SOAK_ST_MISS + 1))
+    fi
+    SOAK_MODE=quorum
+}
+# H: two writable PostgreSQLs after a freeze fault. The data is synthetic and far in the future of the
+# recorded run: a freeze fault of <type> on node1 starts at F, node1 resumes at F+30, the sample is taken
+# <delay> seconds after the resume. Variants change one condition each.
+#   soak_st_overlap <case> <type> <delay> <api names> <writable names> <ack backend ip after the resume or -> [extra samples line]
+soak_st_overlap() {
+    local name="$1" type="$2" delay="$3" api="$4" pg="$5" ackip="$6" extra="${7:-}" st F R n
+    soak_st_copy "ovl_$name"; st="$REPLY"
+    F=$(awk -v t="$(e2e_now)" 'BEGIN {printf "%.2f", t + 1000}'); R=$(awk -v f="$F" 'BEGIN {printf "%.2f", f + 30}')
+    n=0; for ip in 10.9.0.1 10.9.0.2 10.9.0.3; do n=$((n + 1)); echo "$ip" > "$st/ip.node$n"; done
+    awk '$2 <= 1 && $3 <= 1' "$D/samples.log" > "$st/samples.log"
+    printf '1\t%s\tnode1\t%s\t%s\tyes\t20.0\t60.0\t60.0\tok\tsynthetic\n' "$type" "$F" "$(awk -v f="$F" 'BEGIN {printf "%.2f", f + 60}')" > "$st/faults.tsv"
+    printf '1\t%s\tnode1\t%s\n' "$type" "$R" > "$st/resumes.tsv"
+    awk -v r="$R" -v d="$delay" -v a="$api" -v p="$pg" 'BEGIN {np = split(p, x, ","); na = (a == "-" ? 0 : split(a, y, ",")); printf "%.2f %d %d %s %s\n", r + d, na, np, a, p}' >> "$st/samples.log"
+    [ -z "$extra" ] || awk -v r="$R" -v e="$extra" 'BEGIN {split(e, x, " "); printf "%.2f %s %s %s %s\n", r + x[1], x[2], x[3], x[4], x[5]}' >> "$st/samples.log"
+    awk -v r="$R" 'BEGIN {printf "%.2f 99999991 10.9.0.2\n", r + 1}' >> "$st/acked.times"      # served by the new primary
+    [ "$ackip" = - ] || awk -v r="$R" -v ip="$ackip" 'BEGIN {printf "%.2f 99999992 %s\n", r + 2, ip}' >> "$st/acked.times"
+    soak_evaluate "$st"
+}
+soak_selftest_overlap() {
+    local st
+    SOAK_WATCHDOG=off; SOAK_MODE=quorum
+    # Known limitation: inside the window, node2 the only /primary 200, node1 (the resumed one) accepted no write.
+    soak_st_overlap hit pause_primary 0.6 node2 node1,node2 10.9.0.2; st="$REPLY"
+    soak_st_expect hit "$st" dual_primary PASS
+    soak_st_expect hit "$st" known_limitation INFO "known limitation hits: 1"
+    soak_st_overlap hit_sigstop sigstop_primary_long 0.6 node2 node1,node2 -; st="$REPLY"
+    soak_st_expect hit_sigstop "$st" known_limitation INFO "sigstop_primary_long"
+    [ "$(soak_known_hits "$st")" = 1 ] || { log_fail "selftest hit_sigstop: known-limitation count is not 1"; SOAK_ST_MISS=$((SOAK_ST_MISS + 1)); }
+    # Each violated condition is a FAIL.
+    soak_st_overlap late pause_primary $((SOAK_RESUME_WINDOW + 3)) node2 node1,node2 10.9.0.2; st="$REPLY"
+    soak_st_expect late "$st" dual_primary FAIL "after the resume"
+    soak_st_overlap dual_api pause_primary 0.6 node1,node2 node1,node2 10.9.0.2; st="$REPLY"
+    soak_st_expect dual_api "$st" dual_primary FAIL "answering /primary 200"
+    soak_st_overlap dual_api_window pause_primary 0.6 node2 node1,node2 10.9.0.2 "1.0 2 2 node1,node2 node1,node2"; st="$REPLY"
+    soak_st_expect dual_api_window "$st" dual_primary FAIL
+    soak_st_overlap old_ack pause_primary 0.6 node2 node1,node2 10.9.0.1; st="$REPLY"
+    soak_st_expect old_ack "$st" dual_primary FAIL "acknowledged a write"
+    soak_st_overlap unknown_ack pause_primary 0.6 node2 node1,node2 10.8.8.8; st="$REPLY"
+    soak_st_expect unknown_ack "$st" dual_primary FAIL "cannot be matched"
+    soak_st_overlap three pause_primary 0.6 node2 node1,node2,node3 -; st="$REPLY"
+    soak_st_expect three "$st" dual_primary FAIL "3 writable"
+    soak_st_overlap resumed_serves pause_primary 0.6 node1 node1,node2 -; st="$REPLY"
+    soak_st_expect resumed_serves "$st" dual_primary FAIL "answered /primary 200"
+    soak_st_overlap before pause_primary -2 node2 node1,node2 -; st="$REPLY"
+    soak_st_expect before "$st" dual_primary FAIL "before the resume"
+    # An overlap outside a freeze window: another fault type, or a freeze fault that is not a long freeze.
+    soak_st_overlap kill pause_primary 0.6 node2 node1,node2 -; st="$REPLY"
+    sed -i.bak 's/pause_primary/kill_primary_pm/' "$st/faults.tsv" "$st/resumes.tsv"; rm -f "$st"/*.bak
+    soak_evaluate "$st"; soak_st_expect kill_fault "$st" dual_primary FAIL "not a freeze fault"
+    soak_st_overlap short sigstop_primary_short 0.6 node2 node1,node2 -; st="$REPLY"
+    soak_st_expect short "$st" dual_primary FAIL "not a freeze fault"
+    soak_st_overlap no_fault pause_primary 0.6 node2 node1,node2 -; st="$REPLY"
+    : > "$st/faults.tsv"; : > "$st/resumes.tsv"; soak_evaluate "$st"
+    soak_st_expect no_fault "$st" dual_primary FAIL "no fault had started"
+    # With the watchdog on there is no known limitation.
+    SOAK_WATCHDOG=on
+    soak_st_overlap watchdog pause_primary 0.6 node2 node1,node2 10.9.0.2; st="$REPLY"
+    soak_st_expect watchdog "$st" dual_primary FAIL "watchdog"
+    SOAK_WATCHDOG=off
+    # The verdict carries the count.
+    soak_st_overlap verdict pause_primary 0.6 node2 node1,node2 10.9.0.2; st="$REPLY"
+    case "$(soak_verdict_text PASS "$st")" in
+        "PASS (with known-limitation hits: 1)") log_pass "selftest verdict: PASS carries the known-limitation count" ;;
+        *) log_fail "selftest verdict: '$(soak_verdict_text PASS "$st")'"; SOAK_ST_MISS=$((SOAK_ST_MISS + 1)) ;;
+    esac
+}
 soak_selftest() {
     local st now max last c
     SOAK_ST_MISS=0
+    local mode0="$SOAK_MODE" wd0="$SOAK_WATCHDOG"
+    SOAK_MODE=quorum   # the cases below that need another mode set it themselves
     [ -f "$D/final.ids" ] || { log_fail "selftest needs the final ids (no final primary was readable)"; return 1; }
     now=$(e2e_now)
     max=$(sort -n "$D/acked.ids" | tail -n 1)
@@ -781,6 +1018,9 @@ soak_selftest() {
     soak_evaluate "$st"
     soak_st_expect readfail "$st" acked_ids INVALID
     soak_st_expect readfail "$st" dual_primary FAIL
+    soak_selftest_modes
+    soak_selftest_overlap
+    SOAK_MODE="$mode0"; SOAK_WATCHDOG="$wd0"
     return "$SOAK_ST_MISS"
 }
 # ── start ──
@@ -801,7 +1041,7 @@ for n in "${E2E_NODES[@]}"; do
     docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{range $v.Aliases}}{{.}} {{end}}{{end}}' "$(e2e_container "$n")" > "$D/alias.$n"
     docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$v.IPAddress}}{{end}}' "$(e2e_container "$n")" > "$D/ip.$n"
 done
-: > "$D/faults.tsv"; : > "$D/resources.tsv"; : > "$D/acked.ids"; : > "$D/acked.times"; : > "$D/rejected.log"; : > "$D/reads.log"
+: > "$D/faults.tsv"; : > "$D/resumes.tsv"; : > "$D/resources.tsv"; : > "$D/acked.ids"; : > "$D/acked.times"; : > "$D/rejected.log"; : > "$D/reads.log"
 
 # Make sure the table exists before the first health probe writes to it.
 soak_wait_primary_boot() {
@@ -883,7 +1123,7 @@ soak_evaluate "$D"
 VERDICT=$(soak_verdict "$D")
 soak_report "$VERDICT"
 case "$VERDICT" in
-    PASS) log_pass "soak: PASS" ;;
+    PASS) log_pass "soak: $(soak_verdict_text PASS "$D")" ;;
     INVALID) log_fail "soak: INVALID (not a pass)" ;;
     *) log_fail "soak: FAIL" ;;
 esac
