@@ -42,9 +42,11 @@
 # when ALL of these hold on one node's GET /cluster: no member has role primary, sync.quorum >= the number of
 # sync.voters, election.leaderless_stuck is true. It is recorded as the INFO check known_limitation_leaderless
 # (the snapshot, the node, q, |V| and the `Leader lease expired` / `DCS write timed out` log lines found) and in
-# leaderless_limitation.tsv, so it can be told from an unknown failure. It does not change the verdict: the
-# checks that failed because of it (fault_recovery, writer, reader, final_state, run_aborted) stay FAIL, and the
-# soak stops as before. The soak never runs `pg-ha-ctl recover` itself.
+# leaderless_limitation.tsv, so it can be told from an unknown failure. The verdict is then LIMITATION (not a
+# pass) when the only failed checks are the ones it explains: fault_recovery with every unrecovered fault being
+# the leaderless one, reader, writer_available, final_state, run_aborted (and acked_ids INVALID because there is
+# no final primary). Any other FAIL still makes the verdict FAIL. The soak stops as before and never runs
+# `pg-ha-ctl recover` itself.
 # Without a final primary the ledger cannot be compared with it. The acked_ids check is then never FAIL: the ids
 # are read (read-only) from the standby with the highest replay LSN and reported as INFO (nothing missing) or
 # INVALID (something missing: loss and replication lag cannot be told apart), labelled as that standby's result;
@@ -63,7 +65,9 @@
 #   - no sample in that window had two nodes answering /primary 200;
 #   - no write acknowledged in that window was served by the resumed node (the writer records the
 #     backend address with every ack; an ack whose backend cannot be matched to a node counts against it).
-# Exit code of this script run directly: 0 PASS, 1 FAIL, 2 usage, 3 INVALID. run_tests.sh maps any
+#   LIMITATION  not a pass, not an unknown failure: the cluster stayed without a primary and could not elect one
+#            (the documented quorum post-failover window, see below) and nothing else failed.
+# Exit code of this script run directly: 0 PASS, 1 FAIL, 2 usage, 3 INVALID, 4 LIMITATION. run_tests.sh maps any
 # non-zero code to 1, so through the runner read the verdict from the summary. Summary: <results dir>/summary.md and summary.json.
 #
 # Environment (defaults in brackets):
@@ -890,9 +894,40 @@ soak_evaluate() {
     [ -f "$dir/errors.tsv" ] && soak_check "$dir" errors INFO "ERROR log lines per node per hour since the start of the run (informational, no threshold): $(awk -F'\t' '{printf "%s %s (%s total); ", $1, $3, $2}' "$dir/errors.tsv")"
     return 0
 }
-soak_verdict() { # <dir>: FAIL > INVALID > PASS
-    if awk -F'\t' '$2 == "FAIL" {f = 1} END {exit !f}' "$1/checks.tsv"; then echo FAIL
-    elif awk -F'\t' '$2 == "INVALID" {f = 1} END {exit !f}' "$1/checks.tsv"; then echo INVALID
+# Every fault row that counts as not recovered (the same rule as the fault_recovery check) must belong to a
+# leaderless snapshot: fault<N>-unhealthy for that fault, or the last fault when the final or aborted
+# snapshot is the leaderless one.
+soak_faults_all_leaderless() { # <dir>
+    awk -F'\t' -v fb="$SOAK_FAILOVER_BOUND" -v sb="$SOAK_SETTLE_BOUND" '
+        FILENAME == ARGV[1] {
+            if ($1 ~ /^fault[0-9]+-unhealthy$/) {t = $1; gsub(/^fault|-unhealthy$/, "", t); ok[t] = 1}
+            else if ($1 == "final" || $1 == "aborted") tail = 1
+            next
+        }
+        {last = $1}
+        $10 == "FAIL" || ($9 ~ /^[0-9.]+$/ && $9 + 0 > sb) || ($7 ~ /^[0-9.]+$/ && $7 + 0 > fb) {bad[++n] = $1}
+        END {for (i = 1; i <= n; i++) if (!(bad[i] in ok) && !(tail && bad[i] == last)) exit 1; exit 0}' \
+        "$1/leaderless_limitation.tsv" "$1/faults.tsv"
+}
+# FAIL > INVALID > LIMITATION > PASS. LIMITATION: every failed check is one a classified leaderless hit explains
+# (the faults that did not recover are all the leaderless ones; the reader, the writer, final_state and
+# run_aborted) and nothing else failed. The ledger of such a run may be INVALID (no final primary), except when
+# the standby it was read from was missing acknowledged ids. Any other FAIL, or any other INVALID, wins.
+soak_verdict() { # <dir>
+    local dir="$1" lim=0 c
+    if awk -F'\t' '$2 == "FAIL" {f = 1} END {exit !f}' "$dir/checks.tsv"; then
+        [ "$(soak_leaderless_hits "$dir")" -gt 0 ] || { echo FAIL; return; }
+        for c in $(awk -F'\t' '$2 == "FAIL" {print $1}' "$dir/checks.tsv"); do
+            case "$c" in
+                reader|writer_available|final_state|run_aborted) ;;
+                fault_recovery) soak_faults_all_leaderless "$dir" || { echo FAIL; return; } ;;
+                *) echo FAIL; return ;;
+            esac
+        done
+        lim=1
+    fi
+    if awk -F'\t' -v lim="$lim" '$2 == "INVALID" && !(lim == 1 && $1 == "acked_ids" && $3 !~ /acknowledged ids are not there/) {f = 1} END {exit !f}' "$dir/checks.tsv"; then echo INVALID
+    elif [ "$lim" = 1 ]; then echo LIMITATION
     else echo PASS; fi
 }
 
@@ -1109,9 +1144,9 @@ soak_selftest_noprimary() {
 # J: the leaderless known limitation. <case> <members role of node> <quorum> <voters> <stuck>: one /cluster JSON
 # per node in snapshots/final, node1 and node2 with the log evidence.
 soak_st_leaderless() {
-    local name="$1" role="$2" quorum="$3" voters="$4" stuck="$5" st sd n
+    local name="$1" role="$2" quorum="$3" voters="$4" stuck="$5" tag="${6:-final}" st sd n
     soak_st_copy "ll_$name"; st="$REPLY"
-    sd="$st/snapshots/final"; mkdir -p "$sd"
+    sd="$st/snapshots/$tag"; mkdir -p "$sd"
     for n in node1 node2 node3; do
         jq -n --arg role "$role" --argjson quorum "$quorum" --argjson voters "$voters" --argjson stuck "$stuck" \
             '{members: [{name: "node1", role: "replica"}, {name: "node2", role: "replica"}, {name: "node3", role: $role}],
@@ -1142,14 +1177,48 @@ soak_selftest_leaderless() {
     soak_st_absent leaderless_not_stuck "$st" known_limitation_leaderless
     soak_st_leaderless nullq replica null '["node1","node2"]' true; st="$REPLY"
     soak_st_absent leaderless_null_quorum "$st" known_limitation_leaderless
-    # It changes no verdict: with the failed checks of the real run unchanged, a hit never turns a FAIL into PASS
-    # (the verdict comes from the other checks); here only the INFO line is added.
-    soak_st_leaderless verdict replica 2 '["node1","node2"]' true; st="$REPLY"
-    if awk -F'\t' '$1 == "known_limitation_leaderless" && $2 != "INFO" {f = 1} END {exit f}' "$st/checks.tsv"; then
-        log_pass "selftest leaderless_verdict: the classification is INFO only"
-    else
-        log_fail "selftest leaderless_verdict: the classification is not INFO"; SOAK_ST_MISS=$((SOAK_ST_MISS + 1))
-    fi
+    # The verdict. The run of fault #77 left the cluster leaderless: its row failed, there is no final primary, the
+    # run aborted. Only that: LIMITATION. Anything else that failed too, or no classified hit: FAIL.
+    local fl
+    fl='77\tpartition_primary\tnode1\t'"$(e2e_now)"'\t'"$(e2e_now)"'\tyes\t20.0\t400.0\t>300\tFAIL\tcluster not healthy 300s after the fault ended'
+    soak_st_limitation limitation fault77-unhealthy "$fl" ok no; st="$REPLY"
+    soak_st_verdict limitation "$st" LIMITATION
+    soak_st_limitation limitation_final final "$fl" ok no; st="$REPLY"
+    soak_st_verdict limitation_final "$st" LIMITATION
+    soak_st_limitation other_fail fault77-unhealthy "$fl" ok dual; st="$REPLY"
+    soak_st_verdict other_fail "$st" FAIL
+    soak_st_limitation other_fault fault77-unhealthy "$fl"'\n78\tkill_primary_pm\tnode2\t'"$(e2e_now)"'\t'"$(e2e_now)"'\tyes\t200.0\t210.0\t5.0\tFAIL\tno new healthy primary within 90s' ok no; st="$REPLY"
+    soak_st_verdict other_fault "$st" FAIL
+    soak_st_limitation wrong_fault fault12-unhealthy "$fl" ok no; st="$REPLY"
+    soak_st_verdict wrong_fault "$st" FAIL
+    soak_st_limitation no_hit none "$fl" ok no; st="$REPLY"
+    soak_st_verdict no_hit "$st" FAIL
+    soak_st_limitation standby_missing fault77-unhealthy "$fl" missing no; st="$REPLY"
+    soak_st_verdict standby_missing "$st" INVALID
+}
+# Builds a leaderless run (a copy of the recorded data): the fault rows <faults>, a snapshot <tag> showing the
+# leaderless state (tag none: a snapshot of a cluster with a primary), the ledger from <standby ok|missing>, and
+# optionally a second failure (dual: two nodes on /primary 200). final_state and run_aborted are appended as the
+# real run does. Sets REPLY.
+soak_st_limitation() { # <case> <tag> <fault rows> <ok|missing> <no|dual>
+    local st tag="$2" role=replica
+    [ "$tag" != none ] || { tag=final; role=primary; }
+    soak_st_leaderless "v_$1" "$role" 2 '["node1","node2"]' true "$tag"; st="$REPLY"
+    printf "$3\n" > "$st/faults.tsv"
+    rm -f "$st/final.ids" "$st/final.standby"
+    cp "$D/final.ids" "$st/final.ids"; echo "node2 123456789" > "$st/final.standby"
+    if [ "$4" = missing ]; then echo 99999999 >> "$st/acked.ids"; echo "$(e2e_now) 99999999 -" >> "$st/acked.times"; fi
+    [ "$5" != dual ] || echo "$(e2e_now) 2 2 node1,node2 node1,node2" >> "$st/samples.log"
+    soak_evaluate "$st"
+    printf 'final_state\tFAIL\tinjected\n' >> "$st/checks.tsv"
+    printf 'run_aborted\tFAIL\tinjected\n' >> "$st/checks.tsv"
+    REPLY="$st"
+}
+soak_st_verdict() { # <case> <dir> <verdict>
+    local got
+    got=$(soak_verdict "$2")
+    if [ "$got" = "$3" ]; then log_pass "selftest verdict_$1: $got as expected"
+    else log_fail "selftest verdict_$1: verdict '$got' (wanted $3)"; SOAK_ST_MISS=$((SOAK_ST_MISS + 1)); fi
 }
 soak_selftest() {
     local st now max last c
@@ -1341,6 +1410,7 @@ soak_report "$VERDICT"
 case "$VERDICT" in
     PASS) log_pass "soak: $(soak_verdict_text PASS "$D")" ;;
     INVALID) log_fail "soak: INVALID (not a pass)" ;;
+    LIMITATION) log_fail "soak: LIMITATION (not a pass): the cluster stayed without a primary, a documented limitation; see known_limitation_leaderless" ;;
     *) log_fail "soak: FAIL" ;;
 esac
 
@@ -1353,4 +1423,4 @@ if [ "$SOAK_SELFTEST" = 1 ]; then
     fi
     log_info "verdict of the real (uninjected) run: $VERDICT"
 fi
-case "$VERDICT" in PASS) exit 0 ;; INVALID) exit 3 ;; *) exit 1 ;; esac
+case "$VERDICT" in PASS) exit 0 ;; INVALID) exit 3 ;; LIMITATION) exit 4 ;; *) exit 1 ;; esac

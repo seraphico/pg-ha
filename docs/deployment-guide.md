@@ -715,13 +715,13 @@ curl -s http://localhost:8008/cluster | jq .
 
 - **已确认 id（`SYNC_MODE`）**：`sync` / `quorum` 下缺失的 id 是 FAIL，并列出 id 和对应的故障。`async` 下缺失的 id 不是 FAIL，单独一行 `expected_async_loss` 报告数量、id 和对应的故障（按确认时间归到当时最近开始的故障）。
 - **两个 PostgreSQL 同时可写**：只有同时满足以下条件才记为“已知限制命中”（`known_limitation` 一行写出次数和时间戳，总结论写成 `PASS (with known-limitation hits: N)`），否则是 FAIL：watchdog 关闭（`SOAK_WATCHDOG=off`，默认；REST 不暴露 watchdog 模式，所以用环境变量声明，开启 watchdog 的集群设为 `on`，此时不再有已知限制）；最近的故障是冻结类（`pause_primary`、`pause_replica`、`sigstop_primary_long`、`sigstop_replica_long`），采样发生在该节点解冻之后至多 `SOAK_RESUME_WINDOW` 秒内（默认 5 秒，实测窗口约 0.5 秒）；恰好两个 PostgreSQL 可写，其中之一是刚解冻的节点，且它没有对 `/primary` 返回 200；窗口内没有两个节点同时对 `/primary` 返回 200；窗口内没有一次已确认的写入由刚解冻的节点处理（写入器随每次确认记录 `inet_server_addr()`，对应不上任何节点的也算不通过）。两个节点同时对 `/primary` 返回 200 永远是 FAIL，冻结窗口之外的双可写也是 FAIL。
-- **集群没有主库（已知限制）**：failover 之后 `q` 暂时等于 |V|（`docs/invariants.md` S6），新主库在这个窗口内丢掉租约，集群就没有候选能当选，需要 `pg-ha-ctl recover`（S7）。soak 从 API 快照里识别它，三个条件同时成立才算：`GET /cluster` 里没有 `role` 为 `primary` 的成员、`sync.quorum >= len(sync.voters)`、`election.leaderless_stuck` 为 true。命中时写一行 INFO 检查 `known_limitation_leaderless`（快照名、节点、q、|V|，以及日志里 `Leader lease expired` 和 `DCS write timed out` 的行数），并写入 `leaderless_limitation.tsv`，这样它能和未知故障区分开。它不改变总结论：由它引起的 `fault_recovery`、`reader`、`writer_available`、`final_state`、`run_aborted` 仍是 FAIL，soak 照旧停止，也不会自己执行 `pg-ha-ctl recover`。
+- **集群没有主库（已知限制）**：failover 之后 `q` 暂时等于 |V|（`docs/invariants.md` S6），新主库在这个窗口内丢掉租约，集群就没有候选能当选，需要 `pg-ha-ctl recover`（S7）。soak 从 API 快照里识别它，三个条件同时成立才算：`GET /cluster` 里没有 `role` 为 `primary` 的成员、`sync.quorum >= len(sync.voters)`、`election.leaderless_stuck` 为 true。命中时写一行 INFO 检查 `known_limitation_leaderless`（快照名、节点、q、|V|，以及日志里 `Leader lease expired` 和 `DCS write timed out` 的行数），并写入 `leaderless_limitation.tsv`，这样它能和未知故障区分开。总结论写成 `LIMITATION`（不是通过，退出码 4），条件是失败的检查只有它能解释的那几项：`fault_recovery`（且没有恢复的故障全是这次无主的那个）、`reader`、`writer_available`、`final_state`、`run_aborted`，以及因为没有最终主库而 INVALID 的 `acked_ids`。只要还有别的 FAIL（例如双主、已确认 id 缺失），总结论仍是 FAIL。soak 照旧停止，不会自己执行 `pg-ha-ctl recover`。
 - **没有最终主库时的 `acked_ids`**：不再是 FAIL。soak 改为只读地比对 replay LSN 最高的备库，并明确标注：没有缺失记为 INFO（不是 PASS，因为这不是对最终主库的检查），有缺失记为 INVALID（没有主库时分不清是丢失还是备库落后），没有任何可读的备库也是 INVALID。
 - **API 快照**：运行结束时、运行中止时，以及某个故障没有恢复、在手工撤销故障之前，soak 把每个节点的 `GET /cluster`、`/recovery`（用 `admin:secret`）、`/wal` 存成 JSON，放在结果目录的 `snapshots/<标签>/<节点>.<名称>.json`（标签 `final`、`aborted`、`fault<N>-unhealthy`），同目录的 `<节点>.log_evidence.json` 是该节点日志里 `Leader lease expired` / `DCS write timed out` 的最近 20 行。没有响应的节点存成 `{"unavailable": true}`，不影响其他节点。这样集群删掉之后也能判断一次失败。
 
 过夜运行建议使用 `quorum` 模式（`SYNC_MODE=quorum`）：`async` 下 failover 本来就可能丢掉已确认的提交，只能给出信息，不能当作验收依据。watchdog 关闭时（默认），被冻结的主库（容器 pause、SIGSTOP、虚拟机冻结）在解冻后、pg-ha 发现租约过期并停库之前，有一个很短的窗口（实测约 0.5 秒）仍可写，这是文档化的限制，见 `docs/invariants.md`。
 
-直接运行 `test_soak.sh` 时退出码 0 通过、1 失败、3 INVALID；`run_tests.sh` 会把所有非零退出码变成 1，经过它运行时请看摘要里的结论。摘要写成 Markdown 和 JSON，放在 `SOAK_RESULTS_DIR`（默认 `/tmp/pg-ha-soak`，不能在仓库内）。
+直接运行 `test_soak.sh` 时退出码 0 通过、1 失败、3 INVALID、4 LIMITATION；`run_tests.sh` 会把所有非零退出码变成 1，经过它运行时请看摘要里的结论。摘要写成 Markdown 和 JSON，放在 `SOAK_RESULTS_DIR`（默认 `/tmp/pg-ha-soak`，不能在仓库内）。
 
 ```bash
 make up
