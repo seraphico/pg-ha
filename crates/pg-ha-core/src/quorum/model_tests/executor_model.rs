@@ -52,6 +52,9 @@
 //!   the first `/sync` finalization succeeded and SI-1 is not checked in that
 //!   window. 3c cannot close it (nothing runs before such a promotion);
 //!   invariant I is still checked.
+//! * The strict placeholder acknowledges no commit (PostgreSQL blocks every
+//!   commit under it), so SI-1 is exempt for it whenever the voters are
+//!   non-empty and `q < |V|`, whatever the effective value or `leave_open` say.
 //! * Not modelled: the old leader coming back as a WRITABLE primary during the
 //!   window (SI-3: that is the watchdog's and the lease's job, not this
 //!   function's). Its return as a standby is (`Revive` after the promotion).
@@ -411,6 +414,14 @@ impl Core {
                         // async while the effective value still has quorum;
                         // `/sync` keeps `q < |V|` until the hand-off write.
                         let leaving = self.leave_open;
+                        // The strict placeholder blocks every commit, so SI-1's
+                        // premise (an acknowledged commit) never holds under it.
+                        if parse_sync_value(text).expect("readable").strict_hold
+                            && !self.dcs.voters.is_empty()
+                            && self.dcs.quorum < self.dcs.voters.len()
+                        {
+                            continue;
+                        }
                         if (async_now || leaving)
                             && reads_as_no_quorum(text)
                             && !self.dcs.voters.is_empty()
