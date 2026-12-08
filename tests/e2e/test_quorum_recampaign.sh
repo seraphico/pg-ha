@@ -17,7 +17,9 @@
 #       two writers (on P before the kill, on X from its election) is
 #       missing, every standby is a replica, never two /primary 200.
 #   (e) a silent voter: as (d), but the third node's pg-ha is SIGSTOPped
-#       when X is unpaused (its member record stays until the ttl runs out).
+#       QRP_SILENT_DELAY (3) s after X is unpaused (its member record stays
+#       until the ttl runs out). X elected with no refusal after that record
+#       expired is INVALID (the window was missed), not a pass.
 #       X refuses while that voter is silent (InsufficientVotes), and
 #       is elected only after the record is gone. Then the voter is resumed.
 #   (f) the former leader stays away: X stays paused. No other node becomes
@@ -40,6 +42,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/lib.sh"
 QRP_PARTS="${QRP_PARTS:-d e f}"
 QRP_FREEZE_AFTER="${QRP_FREEZE_AFTER:-8}"
+QRP_SILENT_DELAY="${QRP_SILENT_DELAY:-3}"
 NODES=(node1 node2 node3)
 CPFX=pg-ha-node
 STUCK_REASON='"reason":"leaderless_stuck"'
@@ -251,8 +254,15 @@ qrp_assert_healed() { # <label> <unpaused at (SECONDS)>
     assert_not_empty "$(qrp_log_since "$QRP_X" "$QRP_PAUSED_AT" "$RECAMPAIGN_MARKER")" "$label: $QRP_X logged '$RECAMPAIGN_MARKER'"
     tl=$(qrp_get "$prim" node | jq -r '.timeline' 2>/dev/null)
     assert_eq "$((QRP_TL + 1))" "$tl" "$label: one timeline more than $QRP_X's first term ($QRP_TL)"
-    hist=$(qrp_get "$prim" history | jq -c '.[-1]' 2>/dev/null)
-    log_info "$label: last /history entry $hist"
+    # The entry is appended on a later Hold cycle, not on the promote path.
+    local hstart=$SECONDS
+    while :; do
+        hist=$(qrp_get "$prim" history | jq -c '.[-1]' 2>/dev/null)
+        [ "$(echo "$hist" | jq -r '.timeline' 2>/dev/null)" = "$tl" ] && break
+        [ $((SECONDS - hstart)) -ge 60 ] && break
+        sleep 2
+    done
+    log_info "$label: last /history entry $hist ($((SECONDS - hstart)) s after the primary appeared)"
     assert_eq "$QRP_X $QRP_X $tl" "$(echo "$hist" | jq -r '"\(.old_leader) \(.new_leader) \(.timeline)"' 2>/dev/null)" \
         "$label: /history has old_leader == new_leader == $QRP_X on timeline $tl"
     qrp_resume   # (e): the silent voter returns before the cluster can be ready
@@ -289,24 +299,36 @@ test_former_leader_heals_the_window() {
 # ── (e) a silent voter blocks the re-campaign until its record expires ──
 test_silent_voter_blocks_the_recampaign() {
     log_section "(e) a voter that does not answer: no re-campaign while its record is fresh"
-    local f t0 unpaused refusal prim
+    local f t0 unpaused refusal prim zin
     qrp_enter_window || return
     f=$(qrp_freeze_for)
     qrp_sampler_start
     sleep "$f"
-    qrp_stop_pgha "$QRP_Z" || { QRP_INVALID="could not SIGSTOP pg-ha on $QRP_Z"; return; }
     unpaused=$(date -u +%Y-%m-%dT%H:%M:%SZ)
     docker unpause "$(qrp_c "$QRP_X")" > /dev/null
     t0=$SECONDS
-    log_info "pg-ha on $QRP_Z stopped, $QRP_X unpaused"
-    # The refusal comes before any promotion of X.
+    # Z stops a little after the unpause: X first fences (lease expired) and
+    # votes only some seconds later, and Z's record must still be fresh then
+    # (it lives up to ttl after Z's last heartbeat).
+    sleep "$QRP_SILENT_DELAY"
+    qrp_stop_pgha "$QRP_Z" || { QRP_INVALID="could not SIGSTOP pg-ha on $QRP_Z"; return; }
+    log_info "$QRP_X unpaused, pg-ha on $QRP_Z stopped $QRP_SILENT_DELAY s later"
+    # The refusal comes before any promotion of X. zin: Z is still a member
+    # in X's /cluster (its record has not expired).
     prim=""
     while [ $((SECONDS - t0)) -lt 90 ]; do
+        zin=$(qrp_get "$QRP_X" cluster | jq -r --arg z "$QRP_Z" '[.members[]?.name] | index($z) != null' 2>/dev/null)
         refusal=$(qrp_log_since "$QRP_X" "$unpaused" 'quorum vote refused: InsufficientVotes')
         prim=$(qrp_primary)
         [ -n "$refusal" ] || [ -n "$prim" ] && break
         sleep 1
     done
+    log_info "(e) $((SECONDS - t0)) s after the unpause: $QRP_Z listed in /cluster: ${zin:-unknown}; primary: ${prim:-none}"
+    if [ -z "$refusal" ] && [ -n "$prim" ] && [ "$zin" != true ]; then
+        # X's first vote came after Z's record expired: allowed, but (e) was not tested.
+        QRP_INVALID="$QRP_Z's member record expired before $QRP_X's first vote (primary $prim $((SECONDS - t0)) s after the unpause)"
+        return
+    fi
     assert_not_empty "$refusal" "(e) $QRP_X refused to re-campaign while $QRP_Z was silent (InsufficientVotes)"
     assert_eq "" "$prim" "(e) no primary when the refusal was logged"
     qrp_assert_healed "(e)" "$t0"
