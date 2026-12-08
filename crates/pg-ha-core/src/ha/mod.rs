@@ -36,6 +36,7 @@ mod lag;
 mod lease;
 mod lineage;
 pub(crate) mod quorum_sync;
+pub(crate) mod recampaign;
 mod recovery;
 mod shutdown;
 mod stuck;
@@ -219,6 +220,10 @@ pub struct Ha {
     /// When the "cluster cannot elect a primary until `/sync` is
     /// relaxed" ERROR was last logged (at most every `QUORUM_STALL_LOG_INTERVAL`).
     quorum_stall_logged_at: Option<std::time::Instant>,
+    /// When the `synchronous_commit = off` WARN was last logged.
+    commit_off_logged_at: Option<std::time::Instant>,
+    /// When the "former leader cannot re-campaign" ERROR was last logged.
+    recampaign_logged_at: Option<std::time::Instant>,
     /// What the loop has seen of the leader lock, the DCS and this
     /// node's votes, for the `/replica` stuck rule.
     stuck: stuck::StuckTracker,
@@ -241,6 +246,8 @@ const REWIND_HOLD_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_
 /// How often the "no primary can be elected until `/sync` is relaxed" ERROR
 /// is repeated on a leaderless candidate.
 const QUORUM_STALL_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+/// How often the `synchronous_commit = off` WARN is repeated.
+const SYNCHRONOUS_COMMIT_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// Sender half for submitting commands to the HA engine
 pub type CommandSender = mpsc::Sender<(ManagementCommand, mpsc::Sender<CommandResponse>)>;
@@ -285,6 +292,8 @@ impl Ha {
             local_wal,
             quorum_exec: Default::default(),
             quorum_stall_logged_at: None,
+            commit_off_logged_at: None,
+            recampaign_logged_at: None,
             stuck: stuck::StuckTracker::default(),
             upstream_reader: None,
             follow_deferred_logged_at: None,

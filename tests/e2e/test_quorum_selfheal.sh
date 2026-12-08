@@ -28,7 +28,9 @@
 # INVALID is not PASS and not a product FAIL (CONVENTIONS section 12). The
 # post-promote window (q = |V|, docs "Known limitation") means a self-heal
 # election cannot finish if the NEW leader is fenced or lost within about
-# 10-20 s of its election (a host stall longer than ttl - safety_margin). When
+# 10-20 s of its election (a host stall longer than ttl - safety_margin) and
+# does not come back; a fenced leader that comes back is elected again
+# (invariant S6 (8), tests/e2e/test_quorum_recampaign.sh). When
 # that happens (a primary was seen after the restart and later lost on every
 # node, or a node logs "Leader lease expired before the lock renewal
 # completed" / "DCS write timed out" after that first primary was seen) the run did not test

@@ -733,6 +733,87 @@ pub(crate) fn recovery_decide(
     }
     VoteDecision::Granted { votes: present }
 }
+/// The checks of [`recampaign_decide`] that the mutation tests switch off.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RecampaignRule {
+    /// A same-timeline voter ahead of the candidate refuses.
+    pub behind_peer: bool,
+    /// A responder that is a writable primary refuses.
+    pub primary_alive: bool,
+    /// Every expected voter must answer (so every one is fenced).
+    pub require_all: bool,
+}
+impl RecampaignRule {
+    pub(crate) const REAL: Self = Self {
+        behind_peer: true,
+        primary_alive: true,
+        require_all: true,
+    };
+}
+/// May the former leader named by `/sync` win the election in the window
+/// where `q >= |V|` and no voter can (S6 (8))?
+///
+/// The candidate is the last writer (the caller proves that from `/sync` and
+/// `/timeline`), so it holds every acknowledged commit and no voter's vote is
+/// needed. The live answers only look for evidence that the premise is wrong,
+/// and make sure every voter that is online has been fenced:
+///
+/// * a responder that is not in recovery refuses (`PrimaryAlive`);
+/// * a voter on a newer timeline refuses (`HigherTimeline`);
+/// * a voter on the same timeline that is ahead refuses (`BehindPeer`);
+/// * a voter on an older timeline, or not ahead, neither counts nor blocks:
+///   it is rewound or catches up after the election;
+/// * every node in `expected` (the voters that are running members with an
+///   API address) must have answered: an answer is the fence of `POST /vote`,
+///   so a silent one may still feed a hung old primary acknowledgements.
+///   Fewer answers refuse with `InsufficientVotes { got, need }`.
+///
+/// `candidate.timeline` must already be the latest known timeline when the
+/// candidate is shown to be on it. The older-timeline prefix rule is off.
+pub fn recampaign_vote_decision(
+    candidate: &WalPosition,
+    voters: &Names,
+    expected: &Names,
+    peers: &[WalPosition],
+) -> VoteDecision {
+    recampaign_decide(candidate, voters, expected, peers, RecampaignRule::REAL)
+}
+pub(crate) fn recampaign_decide(
+    candidate: &WalPosition,
+    voters: &Names,
+    expected: &Names,
+    peers: &[WalPosition],
+    rule: RecampaignRule,
+) -> VoteDecision {
+    let me = candidate.name.to_ascii_lowercase();
+    let mut answered = Names::new();
+    for p in peers {
+        if let Standing::Refuses(r) = standing(candidate, voters, p, &[], |_, _| false) {
+            let kept = match r {
+                VoteRefusal::BehindPeer { .. } => rule.behind_peer,
+                VoteRefusal::PrimaryAlive { .. } => rule.primary_alive,
+                _ => true,
+            };
+            if kept {
+                return VoteDecision::Refused(r);
+            }
+        }
+        let name = p.name.to_ascii_lowercase();
+        if name != me && expected.contains(&name) {
+            answered.insert(name);
+        }
+    }
+    let need = expected.iter().filter(|n| **n != me).count();
+    if rule.require_all && answered.len() < need {
+        return VoteDecision::Refused(VoteRefusal::InsufficientVotes {
+            got: answered.len(),
+            need,
+        });
+    }
+    VoteDecision::Granted {
+        votes: answered.len(),
+    }
+}
 pub mod derive;
 pub mod mark;
 pub mod recovery;

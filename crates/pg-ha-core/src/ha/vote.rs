@@ -17,7 +17,7 @@
 //! Timing: the candidate's own live WAL read (`LIVE_WAL_READ_TIMEOUT`) and the
 //! peer round (`VOTE_ROUND_TIMEOUT`) run concurrently, so the whole vote takes
 //! at most `max(LIVE_WAL_READ_TIMEOUT, VOTE_ROUND_TIMEOUT)` (3 s), not their sum.
-use tracing::{error, warn};
+use tracing::{error, info, warn};
 
 use super::Ha;
 use super::lag;
@@ -28,7 +28,7 @@ use crate::quorum::round::{
 };
 use crate::quorum::{
     AncestorEnd, Names, VoteDecision, WalPosition, quorum_vote_decision_with_history,
-    recovery_vote_decision,
+    recampaign_vote_decision, recovery_vote_decision,
 };
 
 /// Is a rate-limited log line due? `last` is when it was last logged.
@@ -93,6 +93,10 @@ impl Ha {
         // The own live read and the peer round are independent (the targets do
         // not depend on the own position), so they run concurrently: the whole
         // vote is bounded by max(LIVE_WAL_READ_TIMEOUT, VOTE_ROUND_TIMEOUT).
+        let expected: Names = targets
+            .iter()
+            .map(|t| t.name.to_ascii_lowercase())
+            .collect();
         let peer_probe = self.peer_probe.clone();
         let peer_round = async {
             match peer_probe {
@@ -146,9 +150,19 @@ impl Ha {
         let grant_text = grant.map(|g| g.loss_text());
         // The same prefix rule for both (empty under the D6 override).
         let ancestors = self.vote_ancestors(own_timeline);
+        let recampaign = grant_lost.is_none() && self.recampaign_allowed();
         let decision = match &grant_lost {
             Some(lost) => {
                 recovery_vote_decision(&candidate, &voters, lost, &round.answers, &ancestors)
+            }
+            None if recampaign => {
+                // S6 (8): the former leader, not a voter. The reported timeline is
+                // a lower bound, the latest known one is what it is on.
+                let candidate = WalPosition {
+                    timeline: self.recampaign_timeline(candidate.timeline),
+                    ..candidate.clone()
+                };
+                recampaign_vote_decision(&candidate, &voters, &expected, &round.answers)
             }
             None => quorum_vote_decision_with_history(
                 &candidate,
@@ -164,6 +178,11 @@ impl Ha {
                 None => VoteGate::Refuse(format!("quorum vote refused: {reason:?}")),
             },
             VoteDecision::Granted { .. } => {
+                if recampaign {
+                    info!(
+                        "Former leader re-campaigning: this node is /sync's leader and the last writer of the latest timeline; every online voter answered and none is ahead"
+                    );
+                }
                 if let Some(text) = &grant_text {
                     error!(
                         "Quorum recovery: won the vote under the operator's grant without counting the named voters; accepting the {text}"
@@ -231,6 +250,27 @@ impl Ha {
                 Vec::new()
             }
         }
+    }
+    /// A voter is ahead of the former leader: the premise of its re-campaign
+    /// does not hold and waiting does not fix it. Rate limited.
+    fn note_recampaign_counter_evidence(&mut self, refusal: &str) {
+        if !(refusal.contains("BehindPeer") || refusal.contains("HigherTimeline"))
+            || !self.recampaign_allowed()
+        {
+            return;
+        }
+        let now = std::time::Instant::now();
+        if !log_due(
+            self.recampaign_logged_at,
+            now,
+            super::QUORUM_STALL_LOG_INTERVAL,
+        ) {
+            return;
+        }
+        self.recampaign_logged_at = Some(now);
+        error!(
+            "This node is /sync's former leader but cannot re-campaign ({refusal}). Another node is ahead of it or on a newer timeline, so it may hold commits this node lacks. It stays without a primary; run pg-ha-ctl recover to see what it would cost"
+        );
     }
     /// `n` the executor last read from SHOW; only while this node leads and the
     /// executor applies (else it is stale or not ours).
@@ -314,6 +354,7 @@ impl Ha {
     /// normal). True when the line was logged. `refusal` is the text of the
     /// refused vote and carries the counts.
     pub(super) fn note_unelectable_quorum(&mut self, refusal: &str) -> bool {
+        self.note_recampaign_counter_evidence(refusal);
         let state = self
             .cluster
             .sync_state

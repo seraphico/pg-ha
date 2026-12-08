@@ -1940,3 +1940,31 @@ fn keep_offline_voters_rule() {
     let kept = keep_offline_voters(target, &current, &members, &snap, "n0");
     assert_eq!(kept.voters, names(&["n1"]));
 }
+/// The former leader elected again in the window (S6 (8)): `/sync` already
+/// names it with `q >= |V|`. The executor adopts that state (steady, not the
+/// reset of another leader's `/sync`): the first cycle only reloads, and the
+/// voter set is kept while `q` is relaxed over the following cycles.
+#[test]
+fn a_re_elected_former_leader_keeps_its_own_window_sync() {
+    let mut exec = QuorumExec::default();
+    let mut io = FakeIo::new("", &ALL);
+    io.set_pg_applies = true;
+    let mut inp = input(
+        Q,
+        1,
+        &["n1", "n2"],
+        Some(sync("n0", "n1,n2", 2, SyncKind::Quorum)),
+    );
+    assert_eq!(cycle(&mut exec, &mut io, &inp), ExecOutcome::Progressed);
+    assert_eq!(io.calls, vec!["reload"]);
+    drive(&mut exec, &mut io, &mut inp, 8);
+    assert!(
+        io.dcs_writes
+            .iter()
+            .all(|s| s.leader == "n0" && s.matches("n1") && s.matches("n2")),
+        "{:?}",
+        io.dcs_writes
+    );
+    let last = inp.sync.as_ref().unwrap();
+    assert_eq!(last.quorum, 1, "q relaxed to |V| - n: {last:?}");
+}
