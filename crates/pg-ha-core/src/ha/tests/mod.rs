@@ -6,6 +6,7 @@ mod lease_and_start_tests;
 mod promote_and_history_tests;
 mod quorum_vote_tests;
 mod quorum_win_tests;
+mod recampaign_tests;
 mod rejoin_and_shutdown_tests;
 mod stop_bounded_tests;
 use super::*;

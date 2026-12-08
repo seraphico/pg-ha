@@ -865,20 +865,22 @@ quorum 模式下，leader 在下列情况出现时输出 WARN，情况持续时�
 
 **leader 还在时**，pg-ha 拒绝 switchover 和带 `candidate` 的 failover（409，不放锁、不 demote），信息形如 `quorum not settled: failover is impossible until q is relaxed (q=2, voters=2, n=1)`。在线的其它投票节点少于 `q` 个时也拒绝：`not enough voters online for the candidate to win the vote`。`q > |V| − n` 期间 leader 输出 WARN `failover is not possible until q is relaxed`（每 30 个周期一次）。请看 leader 的 `GET /cluster` 里的 `sync.settled`，等它变成 `true`。
 
-**如果主库在窗口内丢失**，没有节点能赢得投票（候选最多拿到 `|V| − 1` 票），也没有人放宽 `q`，因为只有 leader 会写 `/sync`。集群一直没有主库。已确认的提交不会丢：各节点的数据都在，丢的只是可用性。
+**如果主库在窗口内丢失**，没有投票节点能赢得投票（候选最多拿到 `|V| − 1` 票），也没有人放宽 `q`，因为只有 leader 会写 `/sync`。能当选的只有 `/sync` 记录的 leader，也就是刚丢失的那个主库（不变量 [S6](invariants.md)（8））：它回来之后（停顿结束、网络恢复、进程或容器重启），先以备库启动，在线的每个投票节点都应答、没有节点比它靠前时，它自己再次当选，timeline 加 1，`/history` 里多一条 `old_leader` 与 `new_leader` 相同的记录。它不回来，集群就一直没有主库。已确认的提交不会丢：各节点的数据都在，丢的只是可用性。
 
-如何发现：
+先等一个 `ttl`，看前任 leader 能不能自己回来，再决定用不用 `pg-ha-ctl recover`。自愈期间投票节点照样输出下面那条 ERROR，`/replica` 约 10 秒后返回 503（`leaderless_stuck`），前任 leader 当选后恢复 200。前任 leader 回来了却不当选时，原因在它自己的日志里：`quorum vote refused: InsufficientVotes`（有在线的投票节点没应答，等它回来或等它的成员记录过期，最多约 `ttl`）；或 ERROR `This node is /sync's former leader but cannot re-campaign (...)`（有节点比它靠前或在更新的 timeline 上，等待不会好，用 `recover`）。
+
+如何发现（前任 leader 回不来时）：
 
 - 任意节点的 `GET /cluster` 里没有 role 为 `primary` 的成员，并且 `sync.kind` 为 `"quorum"`，`sync.quorum` 大于等于 `sync.voters` 里的名字数。非 leader 节点上 `sync.n` 和 `sync.settled` 都是 `null`（只有 leader 会读 `n`），所以要自己比较 `quorum` 和 `voters`。
 - 候选节点每 60 秒输出一条 ERROR：`The cluster has no leader and this candidate cannot collect enough votes (quorum vote refused: InsufficientVotes { got: .., need: .. }); /sync has q=<q> over voters [..]. Voters that cannot answer: ..`。`q >= |V|` 时第一次被拒就输出；`q < |V|` 时从连续第二次被拒开始输出。
 - 备库的 `/replica` 返回 503，带原因 `leaderless_stuck`（见「Replica 检查」），`GET /cluster` 里 `election.leaderless_stuck` 为 `true`。
 - 如果 `q < |V|`，原因不同：在线并能应答的投票节点少于 `q` 个。投票节点回来、彼此之间 `GET /wal` 通了之后会自己恢复。
 
-没用的操作（从代码得出，重启一项有容器测试佐证）：重启任意节点上的 pg-ha 或 PostgreSQL；重启旧主（容器测试里 214 秒后集群仍然没有主库，`/sync` 不变）；`POST /failover`（指定 candidate 时返回 409，不指定时投票仍然拒绝）；`POST /switchover`（需要 leader）；用 `PUT` / `PATCH /config` 改成别的 `synchronous_mode`（执行器只在 leader 上运行，而带投票节点的 quorum `/sync` 会让投票和成员规则一直生效，不管模式写什么）。`/sync` 只有 leader 会写（不变量 [C2](invariants.md)）。没有任何 REST 端点或 CLI 命令写 `/sync`。投票节点永久丢失时有用的是下面的 `pg-ha-ctl recover`：它写一次性的 `/recovery` 授权，不写 `/sync`。
+没用的操作（从代码得出，重启一项有容器测试佐证）：重启投票节点上的 pg-ha 或 PostgreSQL（前任 leader 只要在运行就会自己重新参选）；重启旧主（容器测试里 214 秒后集群仍然没有主库，`/sync` 不变）；`POST /failover`（指定 candidate 时返回 409，不指定时投票仍然拒绝）；`POST /switchover`（需要 leader）；用 `PUT` / `PATCH /config` 改成别的 `synchronous_mode`（执行器只在 leader 上运行，而带投票节点的 quorum `/sync` 会让投票和成员规则一直生效，不管模式写什么）。`/sync` 只有 leader 会写（不变量 [C2](invariants.md)）。没有任何 REST 端点或 CLI 命令写 `/sync`。投票节点永久丢失时有用的是下面的 `pg-ha-ctl recover`：它写一次性的 `/recovery` 授权，不写 `/sync`。
 
-**自愈选举也在这个窗口内开始。** failover 或节点回来之后，让无主集群自愈的那次选举，选出的新 leader 在接下来约 15 秒里没有候选能赢得投票（`q` 等于 `|V|`，随后 `/sync` 为空）。如果新 leader 在这段时间内被隔离（fence）或丢失，集群就像上面说的那样一直没有主库。常见原因是一次停顿让 leader 超过 `ttl − watchdog.safety_margin` 没能续锁（开发集群 ttl 15 秒、margin 5 秒，是 10 秒；默认值是 25 秒）：leader 记录 `Leader lease expired before the lock renewal completed` 并停掉 PostgreSQL，或者 DCS 写入失败，记录 `DCS write timed out`。宿主机或虚拟机暂停、挂起恢复、时钟跳变都会这样。容器测试（3 节点，PG 18）里，在新主库出现 8 秒后暂停容器 6 到 25 秒，6 次里 6 次集群没有主库；在它出现 35 秒后（窗口已关闭）暂停同样的时间，集群自己恢复了。没有停顿时，自愈测试 (c) 跑了 51 次，全部自愈。已确认的提交不会丢。
+**自愈选举也在这个窗口内开始。** failover 或节点回来之后，让无主集群自愈的那次选举，选出的新 leader 在接下来约 15 秒里没有候选能赢得投票（`q` 等于 `|V|`，随后 `/sync` 为空）。如果新 leader 在这段时间内被隔离（fence）或丢失，集群没有主库，直到它回来并再次当选（S6（8））。常见原因是一次停顿让 leader 超过 `ttl − watchdog.safety_margin` 没能续锁（开发集群 ttl 15 秒、margin 5 秒，是 10 秒；默认值是 25 秒）：leader 记录 `Leader lease expired before the lock renewal completed` 并停掉 PostgreSQL，或者 DCS 写入失败，记录 `DCS write timed out`。宿主机或虚拟机暂停、挂起恢复、时钟跳变都会这样。在加入 S6（8）之前的容器测试（3 节点，PG 18）里，在新主库出现 8 秒后暂停容器 6 到 25 秒，6 次里 6 次集群没有主库；在它出现 35 秒后（窗口已关闭）暂停同样的时间，集群自己恢复了。现在暂停结束后它重新以备库启动、再次当选，见容器测试 `tests/e2e/test_quorum_recampaign.sh`。没有停顿时，自愈测试 (c) 跑了 51 次，全部自愈。已确认的提交不会丢。
 
-按下面的清单判断：每个节点的 `GET /cluster` 里都没有 `primary` 成员，`sync.quorum` 大于等于 `sync.voters` 的个数，`election.leaderless_stuck` 为 `true`。解决办法是 `pg-ha-ctl recover`，对任意一个节点执行。下面是这个状态下的真实输出（3 节点，node1 被 fence，node3 是候选节点，node2 是在线但落后的投票节点）：
+前任 leader 回不来时，按下面的清单判断：每个节点的 `GET /cluster` 里都没有 `primary` 成员，`sync.quorum` 大于等于 `sync.voters` 的个数，`election.leaderless_stuck` 为 `true`。解决办法是 `pg-ha-ctl recover`，对任意一个节点执行。下面是这个状态下的真实输出（3 节点，node1 被 fence，node3 是候选节点，node2 是在线但落后的投票节点）：
 
 ```
 $ pg-ha-ctl --endpoint http://127.0.0.1:8008 recover
@@ -899,6 +901,8 @@ To accept this loss, run:
 ```
 
 执行它最后打印的 `recover --lost ... --digest ...` 命令。测试里 node3 在授权 1 秒后成为主库，node1 和 node2 跟随它，`/sync` 重新生成，`leaderless_stuck` 变回 `false`。没有任何 quorum 规则保护的只有被 fence 的 leader 在 `synchronous_standby_names` 为空期间确认的提交，这就是窗口本身（异步，和任何异步 failover 一样）。
+
+前提：`synchronous_commit` 不得为 `off`。否则提交在本地刷盘之前就向客户端确认，quorum 的选举规则（包括前任 leader 重新参选和 `recover`）都保证不了已确认的提交不丢。pg-ha 不强制这一点：quorum 模式下，pg-ha 配置的值（本地配置或 `/config` 的 `postgresql.parameters`，后者优先）为 `off` 时，leader 每 10 分钟记一条 WARN `synchronous_commit is off while synchronous_mode is quorum`，不拒绝启动。按角色、数据库或会话设置的值 pg-ha 看不到，也不能设为 `off`。
 
 调参：`ttl − watchdog.safety_margin` 应该大于你预计宿主机上最长的停顿（虚拟机暂停、快照、热迁移）。加大 `ttl` 时 `retry_timeout` 和 `loop_wait` 也要满足「HA 时间参数约束」里的规则。默认值不变。
 
@@ -1407,6 +1411,7 @@ curl -s http://node1:8008/cluster | jq .
 | 有投票节点永久丢失（销毁、磁盘丢失），`q` 凑不齐 | A：丢失的投票节点已离线 | 下面的「情况 A」 |
 | 所有投票节点都应答，`quorum` 大于等于 `voters` 的个数，旧主回不来 | B：所有投票节点在线且 `q >= \|V\|` | 下面的「情况 B」 |
 | 只是暂时离线，投票节点会回来 | 不需要 `recover` | 等它们回来，集群会自己选主；`recover` 不带参数会返回 3 |
+| `quorum` 大于等于 `voters` 的个数，刚丢失的主库（不在 `voters` 里）只是停顿、断网或重启 | 不需要 `recover` | 先等一个 `ttl`：它回来后自己再次当选（S6（8））；回不来再按情况 B 处理 |
 
 两种情况的命令相同，区别在解释里点名的节点：A 点名离线的投票节点，B 点名一个在线的投票节点（位置最低的那个）。
 

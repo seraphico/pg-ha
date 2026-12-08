@@ -831,3 +831,194 @@ fn vote_with_zero_quorum_needs_no_peers() {
         VoteDecision::Granted { votes: 0 }
     );
 }
+// ---- former-leader re-campaign (S6 (8)) ---------------------------------
+
+/// The soak shape: candidate `x` (the former leader, not a voter) on the
+/// latest timeline 43, voters `n1` (older timeline, diverged by a few bytes)
+/// and `n3` (equal).
+fn rc_candidate() -> WalPosition {
+    pos("x", 43, 0x5BE0468)
+}
+fn rc_voters() -> Names {
+    n(&["n1", "n3"])
+}
+fn rc_decide(peers: &[WalPosition]) -> VoteDecision {
+    recampaign_vote_decision(&rc_candidate(), &rc_voters(), &rc_voters(), peers)
+}
+fn rc_decide_with(rule: RecampaignRule, peers: &[WalPosition]) -> VoteDecision {
+    recampaign_decide(&rc_candidate(), &rc_voters(), &rc_voters(), peers, rule)
+}
+fn writable(mut p: WalPosition) -> WalPosition {
+    p.in_recovery = false;
+    p
+}
+/// (label, answers, granted). The `expected` set is `rc_voters()`.
+fn rc_table() -> Vec<(&'static str, Vec<WalPosition>, bool)> {
+    vec![
+        (
+            "everyone equal",
+            vec![pos("n1", 43, 0x5BE0468), pos("n3", 43, 0x5BE0468)],
+            true,
+        ),
+        (
+            "a standby behind",
+            vec![pos("n1", 43, 0x5BE0000), pos("n3", 43, 0x5BE0468)],
+            true,
+        ),
+        (
+            "a voter ahead on the same timeline",
+            vec![pos("n1", 43, 0x5BE0469), pos("n3", 43, 0x5BE0468)],
+            false,
+        ),
+        (
+            "a voter on a newer timeline",
+            vec![pos("n1", 44, 1), pos("n3", 43, 0x5BE0468)],
+            false,
+        ),
+        (
+            "an older timeline past the switchpoint (the soak's n1)",
+            vec![pos("n1", 42, 0x5BD7300), pos("n3", 43, 0x5BE0468)],
+            true,
+        ),
+        (
+            "an older timeline within the switchpoint",
+            vec![pos("n1", 42, 0x5BD72C8), pos("n3", 43, 0x5BE0468)],
+            true,
+        ),
+        (
+            "a voter that is a writable primary",
+            vec![writable(pos("n1", 43, 1)), pos("n3", 43, 0x5BE0468)],
+            false,
+        ),
+        (
+            "an expected voter is silent",
+            vec![pos("n3", 43, 0x5BE0468)],
+            false,
+        ),
+        ("no answer at all", vec![], false),
+        (
+            "the candidate's own answer is ignored",
+            vec![pos("x", 43, 0x9999999), pos("n1", 43, 1), pos("n3", 43, 1)],
+            true,
+        ),
+        (
+            "a non-voter that is a writable primary",
+            vec![
+                pos("n1", 43, 1),
+                pos("n3", 43, 1),
+                writable(pos("other", 43, 1)),
+            ],
+            false,
+        ),
+        (
+            "a non-voter standby is ignored",
+            vec![pos("n1", 43, 1), pos("n3", 43, 1), pos("other", 44, 9)],
+            true,
+        ),
+    ]
+}
+#[test]
+fn recampaign_vote_table() {
+    for (label, peers, granted) in rc_table() {
+        let d = rc_decide(&peers);
+        assert_eq!(
+            matches!(d, VoteDecision::Granted { .. }),
+            granted,
+            "{label}: {d:?}"
+        );
+    }
+}
+#[test]
+fn recampaign_vote_refusals_carry_the_evidence() {
+    assert_eq!(
+        rc_decide(&[pos("n1", 43, 0x5BE0469), pos("n3", 43, 1)]),
+        VoteDecision::Refused(VoteRefusal::BehindPeer { peer: "n1".into() })
+    );
+    assert_eq!(
+        rc_decide(&[pos("n1", 44, 1), pos("n3", 43, 1)]),
+        VoteDecision::Refused(VoteRefusal::HigherTimeline { peer: "n1".into() })
+    );
+    assert_eq!(
+        rc_decide(&[pos("n3", 43, 1)]),
+        VoteDecision::Refused(VoteRefusal::InsufficientVotes { got: 1, need: 2 })
+    );
+}
+#[test]
+fn recampaign_with_no_voters_online_is_granted() {
+    // `expected` is empty: every voter is offline, nobody to fence.
+    let d = recampaign_vote_decision(&rc_candidate(), &rc_voters(), &Names::new(), &[]);
+    assert!(matches!(d, VoteDecision::Granted { .. }), "{d:?}");
+    // V = {}: nothing to ask at all.
+    let d = recampaign_vote_decision(&rc_candidate(), &Names::new(), &Names::new(), &[]);
+    assert!(matches!(d, VoteDecision::Granted { .. }), "{d:?}");
+}
+#[test]
+fn recampaign_expected_is_a_subset_of_the_voters() {
+    // Only n3 is online: n1 is not expected to answer.
+    let d = recampaign_vote_decision(
+        &rc_candidate(),
+        &rc_voters(),
+        &n(&["n3"]),
+        &[pos("n3", 43, 1)],
+    );
+    assert!(matches!(d, VoteDecision::Granted { .. }), "{d:?}");
+}
+#[test]
+fn recampaign_candidate_timeline_below_latest_is_the_callers_to_fix() {
+    // A reported (lower-bound) timeline 42 meets a voter on 43: refused. The
+    // caller raises the candidate to the latest known timeline first.
+    let low = pos("x", 42, 0x5BE0468);
+    let peers = [pos("n1", 43, 1), pos("n3", 43, 1)];
+    assert!(matches!(
+        recampaign_vote_decision(&low, &rc_voters(), &rc_voters(), &peers),
+        VoteDecision::Refused(VoteRefusal::HigherTimeline { .. })
+    ));
+    assert!(matches!(
+        recampaign_vote_decision(&rc_candidate(), &rc_voters(), &rc_voters(), &peers),
+        VoteDecision::Granted { .. }
+    ));
+}
+/// Each mutation of the rule grants a row the real rule refuses: the table
+/// catches it.
+#[test]
+fn recampaign_rule_mutations_are_caught() {
+    let mutants: [(&str, RecampaignRule); 3] = [
+        (
+            "a voter ahead is ignored",
+            RecampaignRule {
+                behind_peer: false,
+                ..RecampaignRule::REAL
+            },
+        ),
+        (
+            "a writable primary is ignored",
+            RecampaignRule {
+                primary_alive: false,
+                ..RecampaignRule::REAL
+            },
+        ),
+        (
+            "a silent voter is ignored",
+            RecampaignRule {
+                require_all: false,
+                ..RecampaignRule::REAL
+            },
+        ),
+    ];
+    for (what, m) in mutants {
+        let caught = rc_table().into_iter().any(|(_, peers, granted)| {
+            matches!(rc_decide_with(m, &peers), VoteDecision::Granted { .. }) != granted
+        });
+        assert!(caught, "mutation not caught: {what}");
+    }
+    for (label, peers, granted) in rc_table() {
+        assert_eq!(
+            matches!(
+                rc_decide_with(RecampaignRule::REAL, &peers),
+                VoteDecision::Granted { .. }
+            ),
+            granted,
+            "{label}"
+        );
+    }
+}

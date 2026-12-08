@@ -203,7 +203,9 @@ pub struct TimelineRecord {
     /// Latest confirmed timeline: the one the last confirmed primary wrote on.
     pub timeline: u64,
     pub begin: u64,
-    /// Node that confirmed it (informational).
+    /// Node that confirmed it. The former-leader re-campaign (S6 (8)) reads it
+    /// as proof of who wrote the latest timeline; empty (older versions)
+    /// proves nothing.
     #[serde(default)]
     pub primary: String,
     /// History generation. Raised only by an operator override that accepted

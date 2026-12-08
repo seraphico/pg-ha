@@ -74,6 +74,7 @@ while [[ $# -gt 0 ]]; do
             echo "  container_init   SIGKILLed postmaster leaves no zombies; tini is PID 1 (CI_TARGET=replica|primary)"
             echo "  quorum_selfheal  quorum cluster without a leader heals itself / reports stuck (QSH_NODES=3|5)"
             echo "  quorum_recovery  pg-ha-ctl recover for lost voters (QRC_NODES=3|5; the real recovery needs 5)"
+            echo "  quorum_recampaign the former leader is elected again in the quorum window (3 nodes)"
             echo "  soak             long soak with random fault injection, not in the default set (SOAK_DURATION, SOAK_SEED, SOAK_NODES=3|5, SYNC_MODE, SOAK_SELFTEST=1)"
             echo "  consistency      Cross-layer consistency tests"
             echo "  ha_full          Full HA lifecycle tests"
@@ -322,12 +323,13 @@ run_specific_test() {
         container_init) file="test_container_init.sh" ;;
         quorum_selfheal) file="test_quorum_selfheal.sh" ;;
         quorum_recovery) file="test_quorum_recovery.sh" ;;
+        quorum_recampaign) file="test_quorum_recampaign.sh" ;;
         soak) file="test_soak.sh" ;;
         consistency) file="test_consistency.sh" ;;
         ha_full|full) file="test_ha_full.sh" ;;
         *)
             log_fail "Unknown test: $test_name"
-            echo "Valid tests: smoke, bootstrap, identity, failover, failover_ttl, switchover, partition, pause, config, metrics, connections, rejoin, rewind_unclean, container_init, quorum_selfheal, quorum_recovery, soak, consistency, ha_full"
+            echo "Valid tests: smoke, bootstrap, identity, failover, failover_ttl, switchover, partition, pause, config, metrics, connections, rejoin, rewind_unclean, container_init, quorum_selfheal, quorum_recovery, quorum_recampaign, soak, consistency, ha_full"
             exit 1
             ;;
     esac

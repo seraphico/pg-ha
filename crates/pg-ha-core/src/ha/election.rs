@@ -271,7 +271,9 @@ impl Ha {
             );
             false
         } else {
-            self.is_healthiest_node()
+            // S6 (8): the former leader `/sync` names may campaign in the window
+            // where no voter can win. The live vote decides.
+            self.is_healthiest_node() || self.recampaign_allowed()
         };
 
         // A quorum-sync candidate must win the live vote first. This

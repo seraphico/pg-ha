@@ -1283,6 +1283,7 @@ impl Ha {
 
     /// One cycle of the quorum executor on the real PostgreSQL and DCS.
     pub(super) async fn enforce_quorum_sync(&mut self) {
+        self.warn_if_synchronous_commit_off();
         let cfg = &self.dynamic_config_state.last_config;
         let input = ExecInput {
             me: self.config.name.clone(),

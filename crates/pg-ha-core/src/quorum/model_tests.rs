@@ -71,6 +71,7 @@ use std::time::Duration;
 mod enabling_and_rejoin_fixes;
 mod executor_model;
 mod leave_quorum;
+mod recampaign;
 mod recovery_grant;
 mod timeline_prefix;
 mod zombie_primary;

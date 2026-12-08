@@ -1997,3 +1997,327 @@ mod recovery_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+// ---- the former leader re-campaigns (S6 (8)) ----------------------------
+
+/// This node (`test_node`) is `/sync`'s leader, the last writer of the
+/// latest timeline 2 (`/timeline.primary`), and not a voter. The voters are
+/// `node2` and `node3`; `q = 2 = |V|` (nobody can win the normal vote).
+fn recampaign_fixture(
+    label: &str,
+    mode: Option<SynchronousMode>,
+    peers: Arc<dyn PeerWalProbe>,
+    local_probe: Arc<dyn LiveWalProbe>,
+) -> (Ha, Arc<MockDcs>, PathBuf) {
+    let dcs = Arc::new(MockDcs::new());
+    let setup = Setup {
+        mode,
+        voters: "node2,node3",
+        quorum: 2,
+        members: vec![
+            member_with_url("test_node", 100, 2),
+            member_with_url("node2", 100, 2),
+            member_with_url("node3", 100, 2),
+        ],
+        ..Setup::quorum()
+    };
+    let (mut ha, dir) = build(label, setup, &dcs, local_probe, Some(peers));
+    ha.cluster.timeline = ClusterTimeline::Record {
+        record: TimelineRecord {
+            primary: "test_node".into(),
+            ..test_record(2)
+        },
+        version: 1,
+    };
+    ha.cluster.sync_state.as_mut().unwrap().leader = "test_node".into();
+    (ha, dcs, dir)
+}
+fn member_with_url(name: &str, wal: u64, tl: u64) -> Member {
+    Member {
+        api_url: format!("http://{name}:8008"),
+        ..member_with_tl(name, wal, tl)
+    }
+}
+/// The soak shape: the voters are equal or behind, one of them (node2) sits
+/// on the older timeline with a diverged tail. The former leader is
+/// elected without a vote count and takes the lock.
+#[tokio::test]
+async fn the_former_leader_wins_the_window_the_soak_found() {
+    for mode in [None, Some(SynchronousMode::Async)] {
+        let peers = Arc::new(FakePeers::new().ok("node2", 1, 150).ok("node3", 2, 100));
+        let (mut ha, dcs, dir) = recampaign_fixture(
+            &format!("recampaign-win-{mode:?}"),
+            mode,
+            peers.clone(),
+            local(Some(2), 100),
+        );
+        let result = ha.process_unhealthy_cluster().await;
+        assert!(
+            !matches!(&result, CycleResult::Follower(m) if m.contains("quorum vote")),
+            "{mode:?}: {result}"
+        );
+        assert_eq!(lock_held_by(&dcs).as_deref(), Some("test_node"), "{mode:?}");
+        assert_eq!(peers.call_count(), 2, "every voter is asked (fenced)");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+/// The own standby reports a timeline below the latest one (a lower bound):
+/// the node is shown to be on the latest, so the vote uses that.
+#[tokio::test]
+async fn a_lower_bound_timeline_of_the_former_leader_does_not_block_it() {
+    let peers = Arc::new(FakePeers::new().ok("node2", 2, 100).ok("node3", 2, 100));
+    let (mut ha, dcs, dir) =
+        recampaign_fixture("recampaign-lower-bound", None, peers, local(Some(1), 100));
+    let _ = ha.process_unhealthy_cluster().await;
+    assert_eq!(lock_held_by(&dcs).as_deref(), Some("test_node"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+/// `V = {}` (the empty list of the operations guide's timeline): nobody can
+/// win the normal vote, the former leader still can, and no peer is asked.
+#[tokio::test]
+async fn the_former_leader_wins_when_the_voter_list_is_empty() {
+    let (mut ha, dcs, dir) = recampaign_fixture(
+        "recampaign-empty-v",
+        None,
+        Arc::new(PanicPeers),
+        local(Some(2), 100),
+    );
+    let s = ha.cluster.sync_state.as_mut().unwrap();
+    s.sync_standby = Some(String::new());
+    s.quorum = 0;
+    let _ = ha.process_unhealthy_cluster().await;
+    assert_eq!(lock_held_by(&dcs).as_deref(), Some("test_node"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+async fn refused_recampaign(label: &str, peers: FakePeers, needle: &str) {
+    let (mut ha, dcs, dir) = recampaign_fixture(label, None, Arc::new(peers), local(Some(2), 100));
+    let result = ha.process_unhealthy_cluster().await;
+    let msg = refused(&result);
+    assert!(msg.contains(needle), "wanted {needle}, got: {msg}");
+    assert_eq!(lock_held_by(&dcs), None, "the lock must not be taken");
+    assert!(!ha.is_leader());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+#[tokio::test]
+async fn the_former_leader_stays_out_when_a_voter_is_ahead_on_its_timeline() {
+    refused_recampaign(
+        "recampaign-ahead",
+        FakePeers::new().ok("node2", 2, 101).ok("node3", 2, 100),
+        "BehindPeer",
+    )
+    .await;
+}
+#[tokio::test]
+async fn the_former_leader_stays_out_when_a_voter_is_on_a_newer_timeline() {
+    refused_recampaign(
+        "recampaign-newer",
+        FakePeers::new().ok("node2", 3, 1).ok("node3", 2, 100),
+        "HigherTimeline",
+    )
+    .await;
+}
+#[tokio::test]
+async fn the_former_leader_stays_out_when_a_primary_answers() {
+    refused_recampaign(
+        "recampaign-primary",
+        FakePeers::new().primary("node2", 3, 1).ok("node3", 2, 100),
+        "PrimaryAlive",
+    )
+    .await;
+}
+/// A voter that is a running member but does not answer is not fenced: no
+/// re-campaign until its member record expires.
+#[tokio::test]
+async fn the_former_leader_waits_for_a_silent_online_voter() {
+    refused_recampaign(
+        "recampaign-silent",
+        FakePeers::new()
+            .ok("node2", 2, 100)
+            .err("node3", PeerProbeError::Timeout),
+        "InsufficientVotes",
+    )
+    .await;
+}
+/// A voter whose member record is not Running is not asked and not waited for.
+#[tokio::test]
+async fn the_former_leader_does_not_wait_for_an_offline_voter() {
+    let peers = Arc::new(FakePeers::new().ok("node2", 2, 100));
+    let (mut ha, dcs, dir) = recampaign_fixture(
+        "recampaign-offline",
+        None,
+        peers.clone(),
+        local(Some(2), 100),
+    );
+    for m in ha.cluster.members.iter_mut().filter(|m| m.name == "node3") {
+        m.state = MemberState::Stopped;
+    }
+    let _ = ha.process_unhealthy_cluster().await;
+    assert_eq!(lock_held_by(&dcs).as_deref(), Some("test_node"));
+    assert_eq!(peers.call_count(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+/// Every precondition that is not met leaves today's behaviour: no probe
+/// runs and the lock is not taken.
+#[tokio::test]
+async fn without_the_preconditions_the_former_leader_does_not_campaign() {
+    type Change = fn(&mut Ha);
+    let cases: [(&str, Change); 10] = [
+        ("empty-primary", |ha| {
+            if let ClusterTimeline::Record { record, .. } = &mut ha.cluster.timeline {
+                record.primary = String::new();
+            }
+        }),
+        ("other-primary", |ha| {
+            if let ClusterTimeline::Record { record, .. } = &mut ha.cluster.timeline {
+                record.primary = "node2".into();
+            }
+        }),
+        ("no-record", |ha| {
+            ha.cluster.timeline = ClusterTimeline::Absent
+        }),
+        ("leader-is-someone-else", |ha| {
+            ha.cluster.sync_state.as_mut().unwrap().leader = "node2".into();
+        }),
+        ("q-below-v", |ha| {
+            ha.cluster.sync_state.as_mut().unwrap().quorum = 1
+        }),
+        ("leader-is-a-voter", |ha| {
+            ha.cluster.sync_state.as_mut().unwrap().sync_standby = Some("test_node,node2".into());
+        }),
+        ("priority-kind", |ha| {
+            ha.cluster.sync_state.as_mut().unwrap().kind = SyncKind::Priority;
+        }),
+        ("nofailover", |ha| ha.config.tags.nofailover = true),
+        ("priority-zero", |ha| ha.config.tags.failover_priority = 0),
+        ("paused", |ha| ha.is_paused = true),
+    ];
+    for (label, change) in cases {
+        let (mut ha, dcs, dir) = recampaign_fixture(
+            &format!("recampaign-off-{label}"),
+            None,
+            Arc::new(PanicPeers),
+            Arc::new(PanicLocal),
+        );
+        change(&mut ha);
+        let result = ha.process_unhealthy_cluster().await;
+        assert!(
+            matches!(result, CycleResult::Follower(_)),
+            "{label}: {result}"
+        );
+        assert_eq!(lock_held_by(&dcs), None, "{label}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+/// A node that is shown to be behind the latest timeline does not re-campaign
+/// (strict eligibility), and neither does one under the operator override.
+#[tokio::test]
+async fn the_former_leader_needs_strict_timeline_eligibility() {
+    let (mut ha, dcs, dir) = recampaign_fixture(
+        "recampaign-behind",
+        None,
+        Arc::new(PanicPeers),
+        Arc::new(PanicLocal),
+    );
+    ha.cluster.timeline = ClusterTimeline::Record {
+        record: TimelineRecord {
+            primary: "test_node".into(),
+            ..test_record(3)
+        },
+        version: 1,
+    };
+    let result = ha.process_unhealthy_cluster().await;
+    assert!(matches!(result, CycleResult::Follower(_)), "{result}");
+    assert_eq!(lock_held_by(&dcs), None);
+    assert!(!ha.recampaign_allowed());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+/// The re-campaign comes after the designated candidate and the recovery
+/// candidate in the election order: it never takes an election that is
+/// reserved for another node.
+#[tokio::test]
+async fn a_designated_candidate_is_not_preempted_by_the_former_leader() {
+    let (mut ha, dcs, dir) = recampaign_fixture(
+        "recampaign-designated",
+        None,
+        Arc::new(PanicPeers),
+        Arc::new(PanicLocal),
+    );
+    ha.cluster.failover = Some(Failover {
+        leader: Some("old".into()),
+        candidate: Some("node3".into()),
+        scheduled_at: None,
+    });
+    let result = ha.process_unhealthy_cluster().await;
+    assert!(
+        matches!(&result, CycleResult::Follower(m) if m.contains("deferring to designated candidate")),
+        "{result}"
+    );
+    assert_eq!(lock_held_by(&dcs), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+/// A leader the switchover asked to step down is not elected again.
+#[tokio::test]
+async fn the_switchover_leader_is_not_re_elected_by_the_window_rule() {
+    let (mut ha, dcs, dir) = recampaign_fixture(
+        "recampaign-switchover-leader",
+        None,
+        Arc::new(PanicPeers),
+        Arc::new(PanicLocal),
+    );
+    ha.cluster.failover = Some(Failover {
+        leader: Some("test_node".into()),
+        candidate: None,
+        scheduled_at: None,
+    });
+    let result = ha.process_unhealthy_cluster().await;
+    assert!(matches!(result, CycleResult::Follower(_)), "{result}");
+    assert_eq!(lock_held_by(&dcs), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+/// A refused re-campaign with counter-evidence logs one ERROR, rate limited.
+#[tokio::test]
+async fn a_refused_re_campaign_with_counter_evidence_logs_the_error_once() {
+    let errors = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let _guard = tracing::subscriber::set_default(ErrorCounter(errors.clone()));
+    let (mut ha, _dcs, dir) = recampaign_fixture(
+        "recampaign-error-once",
+        None,
+        Arc::new(FakePeers::new().ok("node2", 2, 101).ok("node3", 2, 100)),
+        local(Some(2), 100),
+    );
+    for _ in 0..3 {
+        let _ = ha.process_unhealthy_cluster().await;
+    }
+    assert_eq!(errors.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+/// A node that is a voter keeps today's rule: `q >= |V|` still refuses it.
+#[tokio::test]
+async fn a_voter_is_not_helped_by_the_window_rule() {
+    let dcs = Arc::new(MockDcs::new());
+    let setup = Setup {
+        voters: "test_node,node2",
+        quorum: 2,
+        ..Setup::quorum()
+    };
+    let (mut ha, dir) = build(
+        "recampaign-voter",
+        setup,
+        &dcs,
+        local(Some(1), 100),
+        Some(Arc::new(FakePeers::new().ok("node2", 1, 50))),
+    );
+    ha.cluster.sync_state.as_mut().unwrap().leader = "test_node".into();
+    ha.cluster.timeline = ClusterTimeline::Record {
+        record: TimelineRecord {
+            primary: "test_node".into(),
+            ..test_record(1)
+        },
+        version: 1,
+    };
+    let errors = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let _guard = tracing::subscriber::set_default(ErrorCounter(errors));
+    let result = ha.process_unhealthy_cluster().await;
+    assert!(refused(&result).contains("InsufficientVotes"), "{result}");
+    assert_eq!(lock_held_by(&dcs), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
