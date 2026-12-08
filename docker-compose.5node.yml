@@ -35,6 +35,8 @@ x-pg-ha-env: &pg-ha-env
   PG_HA_RESTAPI_TLS_KEY: ${PG_HA_RESTAPI_TLS_KEY:-/etc/pg-ha/tls/server.key}
   PG_HA_RESTAPI_TLS_CA_CERT: ${PG_HA_RESTAPI_TLS_CA_CERT:-/etc/pg-ha/tls/ca.crt}
   PG_HA_RESTAPI_TLS_REQUIRE_CLIENT_CERT: ${PG_HA_RESTAPI_TLS_REQUIRE_CLIENT_CERT:-false}
+  # Lease ttl in seconds; empty keeps the entrypoint default (15). `PG_HA_TTL=30` runs the product default.
+  PG_HA_TTL: ${PG_HA_TTL:-}
 
 # Shared by all nodes. Only node1 carries the build section; the others reuse the image.
 x-pg-ha-node: &pg-ha-node

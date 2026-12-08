@@ -36,6 +36,27 @@
 #            would not mean anything. INVALID is never a pass.
 #   PASS     none of the above. "PASS (with known-limitation hits: N)" when N windows of two writable
 #            PostgreSQLs were classified as the known limitation.
+# A second known limitation is a cluster that stays without a primary after a failover (the quorum
+# post-failover window: q = |V| until the new primary's state settles, and a lease lost in that window
+# leaves nobody able to campaign; docs/invariants.md S6, S7). It is recognised from the API snapshots (below)
+# when ALL of these hold on one node's GET /cluster: no member has role primary, sync.quorum >= the number of
+# sync.voters, election.leaderless_stuck is true. It is recorded as the INFO check known_limitation_leaderless
+# (the snapshot, the node, q, |V| and the `Leader lease expired` / `DCS write timed out` log lines found) and in
+# leaderless_limitation.tsv, so it can be told from an unknown failure. The verdict is then LIMITATION (not a
+# pass) when the only failed checks are the ones it explains in time: fault_recovery with every unrecovered fault
+# being the one during or after which a leaderless snapshot was taken, reader and writer_available only when their
+# outage starts at or after the start of that fault, final_state, run_aborted (and acked_ids INVALID because there
+# is no final primary). Any failure that starts before the first leaderless fault, or an unrecovered fault with
+# no matching leaderless snapshot, still makes the verdict FAIL. The soak stops as before and never runs
+# `pg-ha-ctl recover` itself.
+# Without a final primary the ledger cannot be compared with it. The acked_ids check is then never FAIL: the ids
+# are read (read-only) from the standby with the highest replay LSN and reported as INFO (nothing missing) or
+# INVALID (something missing: loss and replication lag cannot be told apart), labelled as that standby's result;
+# with no readable standby either it is INVALID.
+# Snapshots: GET /cluster, /recovery (as admin) and /wal of every node, plus the `Leader lease expired` /
+# `DCS write timed out` lines of its log, are saved as JSON under <results dir>/snapshots/<tag>/<node>.<what>.json
+# at the end of the run (tag final), when the run aborts (tag aborted) and before a fault that did not recover is
+# undone by hand (tag fault<N>-unhealthy), so a failure can be judged without the cluster.
 # Known limitation: with the watchdog off, a frozen primary (docker pause, SIGSTOP of the postmaster) is
 # writable for a short time after it resumes, until pg-ha notices the expired lease and fences it. Two
 # writable PostgreSQLs in a sample are a "known limitation hit" ONLY when all of these hold, else FAIL:
@@ -46,7 +67,9 @@
 #   - no sample in that window had two nodes answering /primary 200;
 #   - no write acknowledged in that window was served by the resumed node (the writer records the
 #     backend address with every ack; an ack whose backend cannot be matched to a node counts against it).
-# Exit code of this script run directly: 0 PASS, 1 FAIL, 2 usage, 3 INVALID. run_tests.sh maps any
+#   LIMITATION  not a pass, not an unknown failure: the cluster stayed without a primary and could not elect one
+#            (the documented quorum post-failover window, see below) and nothing else failed.
+# Exit code of this script run directly: 0 PASS, 1 FAIL, 2 usage, 3 INVALID, 4 LIMITATION. run_tests.sh maps any
 # non-zero code to 1, so through the runner read the verdict from the summary. Summary: <results dir>/summary.md and summary.json.
 #
 # Environment (defaults in brackets):
@@ -57,8 +80,10 @@
 #   SOAK_NODES [3]             3 (docker-compose.yml) or 5 (docker-compose.5node.yml, started by hand)
 #   SYNC_MODE []               async|sync|quorum; empty keeps the cluster's current mode
 #   SOAK_FAULTS []             comma-separated subset of the fault names above
-#   SOAK_LONG_FREEZE [30]      seconds of a "longer than the lease" freeze (lease = ttl - safety margin = 10 s
-#                              with the dev cluster's ttl 15; the lock itself expires after 15 s)
+#   SOAK_LONG_FREEZE [ttl+15]  seconds of a "longer than the lease" freeze (lease = ttl - safety margin = 10 s
+#                              with the dev cluster's ttl 15, so 30 s; 25 s with the product default ttl 30,
+#                              so 45 s; the lock itself expires after ttl seconds). The ttl is read from GET /config.
+#                              Set it only to override that.
 #   SOAK_SHORT_FREEZE [3]      seconds of the short SIGSTOP
 #   SOAK_FAILOVER_BOUND [90]   seconds from the fault to a new healthy primary
 #   SOAK_SETTLE_BOUND [300]    seconds from the end of the fault to a healthy cluster again
@@ -86,6 +111,9 @@
 #                              data must come out INVALID. The real run's verdict is printed separately and
 #                              decides the exit code unless a defect was missed (exit 1).
 #                              SOAK_DURATION defaults to 3m.
+# Lease ttl: the dev cluster runs ttl 15 (entrypoint default), the product default is 30. To soak with the
+# default, start the cluster with `PG_HA_TTL=30 make up` (docker-compose.yml and docker-compose.5node.yml pass
+# PG_HA_TTL to the entrypoint; unset keeps 15). The soak reads the ttl from the cluster and prints it in the summary.
 # Usage (--no-teardown is required: without it the runner ends with `docker compose down -v`
 # and deletes the cluster and its volumes):
 #   make up
@@ -103,7 +131,7 @@ SOAK_FAULT_MIN="${SOAK_FAULT_MIN:-30}"
 SOAK_FAULT_MAX="${SOAK_FAULT_MAX:-120}"
 SOAK_NODES="${SOAK_NODES:-3}"
 SOAK_FAULTS="${SOAK_FAULTS:-}"
-SOAK_LONG_FREEZE="${SOAK_LONG_FREEZE:-30}"
+SOAK_LONG_FREEZE="${SOAK_LONG_FREEZE:-}"   # empty: ttl + 15, resolved once the cluster is read
 SOAK_SHORT_FREEZE="${SOAK_SHORT_FREEZE:-3}"
 SOAK_FAILOVER_BOUND="${SOAK_FAILOVER_BOUND:-90}"
 SOAK_SETTLE_BOUND="${SOAK_SETTLE_BOUND:-300}"
@@ -137,6 +165,7 @@ case "$DURATION_S" in ""|*[!0-9]*) usage_error "invalid SOAK_DURATION='$SOAK_DUR
 case "$SOAK_SEED" in ""|*[!0-9]*) usage_error "SOAK_SEED must be a number" ;; esac
 case "$SYNC_MODE" in ""|async|sync|quorum) ;; *) usage_error "invalid SYNC_MODE='$SYNC_MODE' (async|sync|quorum)" ;; esac
 case "$SOAK_WATCHDOG" in off|on) ;; *) usage_error "invalid SOAK_WATCHDOG='$SOAK_WATCHDOG' (off|on)" ;; esac
+[ -z "$SOAK_LONG_FREEZE" ] || [[ "$SOAK_LONG_FREEZE" =~ ^[0-9]+$ ]] || usage_error "SOAK_LONG_FREEZE must be a whole number of seconds"
 [[ "$SOAK_RESUME_WINDOW" =~ ^[0-9]+$ ]] || usage_error "SOAK_RESUME_WINDOW must be a whole number of seconds"
 case "$SOAK_SELFTEST" in 0|1) ;; *) usage_error "SOAK_SELFTEST must be 0 or 1" ;; esac
 e2e_set_topology "$SOAK_NODES" || usage_error "SOAK_NODES must be 3 or 5"
@@ -170,6 +199,7 @@ SOAK_NET=""
 SOAK_MODE="async"
 SOAK_T_PRIMARY=""; SOAK_NEW_PRIMARY=""; SOAK_FO_ERR=""; SOAK_HEALTHY_T=""
 T_START=0
+SOAK_TTL=""
 
 soak_log() { echo "[$(e2e_iso "$(e2e_now)")] $*"; }
 soak_elapsed() { awk -v a="$1" -v b="$(e2e_now)" 'BEGIN {printf "%.1f", b - a}'; }
@@ -220,6 +250,36 @@ soak_wait_healthy() { # <bound seconds>: sets SOAK_HEALTHY_T (seconds waited)
         soak_ge "$SOAK_HEALTHY_T" "$bound" && return 1
         sleep 2
     done
+}
+
+# ── API snapshots ──
+# soak_snapshot <tag> [since]: GET /cluster, /recovery and /wal of every node as JSON, and the lines of the
+# node's log (since the epoch second <since>, default the start of the run) that show a lost lease or a
+# DCS write that timed out, under $D/snapshots/<tag>/ (taken.at: the time the snapshot started). An answer that is not JSON is saved as
+# {"unavailable": true, ...}: a frozen or stopped node must not stop the others from being saved.
+SOAK_LOG_EVIDENCE='Leader lease expired|DCS write timed out'
+soak_snapshot() {
+    local tag="$1" since="${2:-${T_START%%.*}}" sd="$D/snapshots/$1" n pids=()
+    mkdir -p "$sd"
+    e2e_now > "$sd/taken.at"
+    for n in "${E2E_NODES[@]}"; do
+        (
+            local ep body
+            for ep in cluster recovery wal; do
+                body=$(e2e_get "$n" "$ep")
+                if [ -n "$body" ] && printf '%s' "$body" | jq -e . > /dev/null 2>&1; then
+                    printf '%s' "$body" | jq . > "$sd/$n.$ep.json"
+                else
+                    jq -n --arg node "$n" --arg ep "$ep" '{unavailable: true, node: $node, endpoint: $ep}' > "$sd/$n.$ep.json"
+                fi
+            done
+            e2e_alarm 60 docker logs --since "$since" "$(e2e_container "$n")" 2>&1 | grep -E "$SOAK_LOG_EVIDENCE" | tail -n 20 \
+                | jq -R -s -c --arg node "$n" '{node: $node, lines: (split("\n") | map(select(length > 0)))}' > "$sd/$n.log_evidence.json"
+        ) &
+        pids+=("$!")
+    done
+    wait "${pids[@]}" 2>/dev/null
+    soak_log "snapshot '$tag' saved in $sd"
 }
 
 # ── undoing faults ──
@@ -371,11 +431,13 @@ soak_fault() { # <type>
     # The quiet period must have kept the cluster healthy; if it did not, that is a finding.
     if ! soak_wait_healthy "$SOAK_SETTLE_BOUND"; then
         printf '%s\t%s\t-\t%s\t%s\t-\t-\t-\t-\tFAIL\tcluster not healthy before the fault (after the quiet period)\n' "$FAULT_IDX" "$type" "$(e2e_now)" "$(e2e_now)" >> "$D/faults.tsv"
+        soak_snapshot "fault${FAULT_IDX}-unhealthy"
         SOAK_ABORT=1; return
     fi
     p=$(soak_primary)
     if [ -z "$p" ]; then
         printf '%s\t%s\t-\t%s\t%s\t-\t-\t-\t-\tFAIL\tno single primary before the fault\n' "$FAULT_IDX" "$type" "$(e2e_now)" "$(e2e_now)" >> "$D/faults.tsv"
+        soak_snapshot "fault${FAULT_IDX}-unhealthy"
         SOAK_ABORT=1; return
     fi
     soak_pick_replica; r="$REPLY"
@@ -470,6 +532,7 @@ soak_fault() { # <type>
         [ "$status" = ok ] && { status=FAIL; note="cluster not healthy ${SOAK_SETTLE_BOUND}s after the fault ended"; }
         settle=">$SOAK_SETTLE_BOUND"
         soak_log "fault #$FAULT_IDX: not healthy in time; undoing every fault, waiting once more"
+        soak_snapshot "fault${FAULT_IDX}-unhealthy" "${t0%%.*}"
         soak_restore_all
         if soak_wait_healthy "$SOAK_SETTLE_BOUND"; then
             note="$note (healthy only after the faults were undone by hand)"
@@ -600,9 +663,35 @@ soak_scan_overlap() {
         }' "$dir/faults.tsv" "$dir/resumes.tsv" "$dir/ipmap.tmp" "$dir/acked.times" "$dir/samples.log"
     rm -f "$dir/ipmap.tmp"
 }
+# A cluster without a primary that cannot elect one (the quorum post-failover window; see the header).
+# soak_leaderless_scan <dir> prints one line per snapshot (under <dir>/snapshots/<tag>/) in which a node's
+# GET /cluster shows ALL of: no member with role primary, sync.quorum >= the number of sync.voters,
+# election.leaderless_stuck true:
+#   <tag><TAB><node><TAB><quorum><TAB><voters><TAB><lease expired lines><TAB><DCS write timed out lines><TAB><hint>
+# The two counts come from the log lines saved with the snapshot (all nodes).
+soak_leaderless_scan() {
+    local sd tag f row node lease dcs
+    for sd in "$1"/snapshots/*/; do
+        [ -d "$sd" ] || continue
+        tag=$(basename "$sd"); row=""
+        for f in "$sd"*.cluster.json; do
+            [ -f "$f" ] || continue
+            row=$(jq -r 'if ((.members // [] | map(select(.role == "primary")) | length) == 0
+                    and (.sync.quorum != null) and (.sync.quorum >= ((.sync.voters // []) | length))
+                    and (.election.leaderless_stuck == true))
+                then [.sync.quorum, ((.sync.voters // []) | length), (.election.hint // "-")] | @tsv else empty end' "$f" 2>/dev/null)
+            if [ -n "$row" ]; then node=$(basename "$f" .cluster.json); break; fi
+        done
+        [ -n "$row" ] || continue
+        lease=$(cat "$sd"*.log_evidence.json 2>/dev/null | jq -s '[.[].lines[] | select(test("Leader lease expired"))] | length' 2>/dev/null)
+        dcs=$(cat "$sd"*.log_evidence.json 2>/dev/null | jq -s '[.[].lines[] | select(test("DCS write timed out"))] | length' 2>/dev/null)
+        printf '%s\t%s\t%s\t%s\t%s\n' "$tag" "$node" "$row" "${lease:-0}" "${dcs:-0}" | awk -F'\t' -v OFS='\t' '{print $1, $2, $3, $4, $6, $7, $5}'
+    done
+}
 soak_evaluate() {
     local dir="$1" n missing samples viol acked nbad rd
-    : > "$dir/checks.tsv"; : > "$dir/known_limitation.tsv"
+    : > "$dir/checks.tsv"; : > "$dir/known_limitation.tsv"; : > "$dir/leaderless_limitation.tsv"
+    : > "$dir/reader.lastok"; : > "$dir/writer_bad.tsv"; : > "$dir/writer.lastack"
     # Floors first: a run that recorded nothing proves nothing.
     samples=$(wc -l < "$dir/samples.log" | tr -d ' ')
     acked=$(wc -l < "$dir/acked.ids" | tr -d ' ')
@@ -622,12 +711,32 @@ soak_evaluate() {
             else printf "PASS %d reads ok, %d failed (reconnected after each); last ok read %.0f s before the last attempt\n", ok, err, gap
         }' "$dir/reads.log")
     soak_check "$dir" reader "${rd%% *}" "${rd#* }"
+    # When the reader's last good read happened (the start of its outage at the end of the run); the verdict needs it.
+    awk '$2 == "ok" {t = $1} END {if (t != "") print t}' "$dir/reads.log" > "$dir/reader.lastok"
 
     # Every acknowledged id must be on the final primary.
     if [ -f "$dir/final.read_failed" ]; then
         soak_check "$dir" acked_ids INVALID "$(cat "$dir/final.read_failed") (the ledger could not be compared)"
     elif [ ! -f "$dir/final.ids" ]; then
-        soak_check "$dir" acked_ids FAIL "no final primary to read the ids from"
+        # Nothing to compare with is not a loss: INVALID, as for a failed read.
+        soak_check "$dir" acked_ids INVALID "no final primary to read the ids from and no standby could be read (the ledger could not be compared)"
+    elif [ -f "$dir/final.standby" ]; then
+        # No final primary: a read-only comparison against the standby with the highest replay LSN. It is
+        # never a PASS (that is the final-primary guarantee) and never a FAIL: a standby may lag behind
+        # commits that only a node that cannot be reached holds.
+        local sb sbn sblsn
+        sb=$(cat "$dir/final.standby"); sbn="${sb%% *}"; sblsn="${sb#* }"
+        sort "$dir/acked.ids" | uniq > "$dir/acked.sorted"
+        sort "$dir/final.ids" | uniq > "$dir/final.sorted"
+        comm -23 "$dir/acked.sorted" "$dir/final.sorted" > "$dir/missing.ids"
+        missing=$(wc -l < "$dir/missing.ids" | tr -d ' ')
+        if [ "$(wc -l < "$dir/final.sorted" | tr -d ' ')" = 0 ] && [ "$acked" -gt 0 ]; then
+            soak_check "$dir" acked_ids INVALID "no final primary; the most advanced standby $sbn returned no ids at all (read failed?)"
+        elif [ "$missing" = 0 ]; then
+            soak_check "$dir" acked_ids INFO "no final primary: read-only comparison against the most advanced standby $sbn (highest replay LSN, $sblsn bytes): all $(wc -l < "$dir/acked.sorted" | tr -d ' ') acknowledged ids are there ($(wc -l < "$dir/final.sorted" | tr -d ' ') rows); this is not the final-primary check"
+        else
+            soak_check "$dir" acked_ids INVALID "no final primary: read-only comparison against the most advanced standby $sbn (highest replay LSN, $sblsn bytes): $missing acknowledged ids are not there; loss and replication lag cannot be told apart without a primary: $(soak_missing_detail "$dir")"
+        fi
     else
         sort "$dir/acked.ids" | uniq > "$dir/acked.sorted"
         sort "$dir/final.ids" | uniq > "$dir/final.sorted"
@@ -666,6 +775,16 @@ soak_evaluate() {
         soak_check "$dir" known_limitation INFO "known limitation hits: $nknown (watchdog off, window ${SOAK_RESUME_WINDOW}s after the resume, no dual /primary 200, no write served by the resumed node): $kl"
     else
         soak_check "$dir" dual_primary PASS "no sample saw two primaries ($samples samples)"
+    fi
+
+    # Leaderless known limitation: INFO only, it changes no verdict (see the header).
+    soak_leaderless_scan "$dir" > "$dir/leaderless_limitation.tsv"
+    if [ -s "$dir/leaderless_limitation.tsv" ]; then
+        local ll="" l1 l2 l3 l4 l5 l6 l7
+        while IFS=$'\t' read -r l1 l2 l3 l4 l5 l6 l7; do
+            ll="${ll}[$l1: $l2 sees no primary, q=$l3 >= |V|=$l4, leaderless_stuck true, hint '$l7'; log lines: $l5 'Leader lease expired', $l6 'DCS write timed out', see snapshots/$l1/] "
+        done < "$dir/leaderless_limitation.tsv"
+        soak_check "$dir" known_limitation_leaderless INFO "the cluster had no primary and could not elect one (the documented quorum post-failover window, q >= |V|; recover with pg-ha-ctl recover): $ll"
     fi
 
     # Faults: recovered in time, no failed precondition.
@@ -751,7 +870,7 @@ soak_evaluate() {
     if [ -z "$wend" ] || [ ! -s "$dir/acked.times" ]; then
         soak_check "$dir" writer_available INVALID "no ack timestamps or writer stop time recorded"
     else
-        wbad=$(awk -F'\t' -v g="$SOAK_WRITE_GAP_MAX" -v we="$wend" '
+        wbad=$(awk -F'\t' -v g="$SOAK_WRITE_GAP_MAX" -v we="$wend" -v bf="$dir/writer_bad.tsv" '
             FILENAME == ARGV[1] {n++; st[n] = $4 + 0; w = $5 + g; W[n] = (w > we ? we : w); ty[n] = $2; pv[n] = st[n]; next}
             {
                 split($0, a, " "); t = a[1] + 0
@@ -766,10 +885,11 @@ soak_evaluate() {
                 for (j = 1; j <= n; j++) {
                     if (st[j] >= we) continue
                     gp = W[j] - pv[j]; if (gp > mx[j]) mx[j] = gp
-                    if (mx[j] > g) printf "#%d %s (%.0f s without an ack); ", j, ty[j], mx[j]
+                    if (mx[j] > g) {printf "#%d %s (%.0f s without an ack); ", j, ty[j], mx[j]; print st[j] >> bf}
                 }
             }' "$dir/faults.tsv" "$dir/acked.times")
         wtail=$(awk -v we="$wend" '{t = $1 + 0} END {printf "%.0f", we - t}' "$dir/acked.times")
+        awk '{t = $1} END {print t}' "$dir/acked.times" > "$dir/writer.lastack"   # the verdict needs the start of a tail outage
         if [ -n "$wbad" ]; then
             soak_check "$dir" writer_available FAIL "no acknowledged write for more than ${SOAK_WRITE_GAP_MAX}s around: $wbad"
         elif [ "$wtail" -gt "$SOAK_WRITER_STALE" ]; then
@@ -781,15 +901,85 @@ soak_evaluate() {
     [ -f "$dir/errors.tsv" ] && soak_check "$dir" errors INFO "ERROR log lines per node per hour since the start of the run (informational, no threshold): $(awk -F'\t' '{printf "%s %s (%s total); ", $1, $3, $2}' "$dir/errors.tsv")"
     return 0
 }
-soak_verdict() { # <dir>: FAIL > INVALID > PASS
-    if awk -F'\t' '$2 == "FAIL" {f = 1} END {exit !f}' "$1/checks.tsv"; then echo FAIL
-    elif awk -F'\t' '$2 == "INVALID" {f = 1} END {exit !f}' "$1/checks.tsv"; then echo INVALID
+# A leaderless hit excuses a failure only when it covers it in time. soak_leaderless_cover <dir> checks every fault
+# row that counts as not recovered (the same rule as the fault_recovery check) and prints F, the start of the
+# earliest fault a hit belongs to (the hit's own time when it follows no fault), or "none" when no hit has a time.
+# A hit belongs to a fault row when:
+#   - fault<N>-unhealthy: the row is #N and the snapshot was taken from the fault's start until
+#     SOAK_SNAPSHOT_SLACK seconds after the row's end (its recovery wait);
+#   - final or aborted: the row is the last fault that started before the snapshot, and that fault never became
+#     healthy within the settle bound (a fault that settled does not explain a cluster found leaderless later).
+# Returns 1 when an unrecovered fault row belongs to no hit.
+SOAK_SNAPSHOT_SLACK=60
+soak_leaderless_cover() { # <dir>
+    local dir="$1" tag t
+    : > "$dir/leaderless_hits.tmp"
+    while IFS=$'\t' read -r tag _; do
+        t=$(cat "$dir/snapshots/$tag/taken.at" 2>/dev/null)
+        [[ "$t" =~ ^[0-9.]+$ ]] && printf '%s\t%s\n' "$tag" "$t" >> "$dir/leaderless_hits.tmp"
+    done < "$dir/leaderless_limitation.tsv"
+    awk -F'\t' -v fb="$SOAK_FAILOVER_BOUND" -v sb="$SOAK_SETTLE_BOUND" -v slack="$SOAK_SNAPSHOT_SLACK" '
+        FILENAME == ARGV[1] {nh++; ht[nh] = $1; hs[nh] = $2 + 0; next}
+        {
+            n++; id[n] = $1; st[n] = $4 + 0; en[n] = $5 + 0
+            unsettled[n] = !($9 ~ /^[0-9.]+$/ && $9 + 0 <= sb)
+            bad[n] = ($10 == "FAIL" || ($9 ~ /^[0-9.]+$/ && $9 + 0 > sb) || ($7 ~ /^[0-9.]+$/ && $7 + 0 > fb))
+        }
+        END {
+            F = ""
+            for (h = 1; h <= nh; h++) {
+                T = hs[h]; start = T
+                if (ht[h] ~ /^fault[0-9]+-unhealthy$/) {
+                    x = ht[h]; gsub(/^fault|-unhealthy$/, "", x)
+                    for (i = 1; i <= n; i++) if (id[i] == x && T >= st[i] && T <= en[i] + slack) {cov[i] = 1; start = st[i]}
+                } else {
+                    m = 0
+                    for (i = 1; i <= n; i++) if (st[i] <= T) m = i
+                    if (m > 0 && unsettled[m]) {cov[m] = 1; start = st[m]}
+                }
+                if (F == "" || start < F) F = start
+            }
+            for (i = 1; i <= n; i++) if (bad[i] && !cov[i]) exit 1
+            if (F == "") print "none"; else print F
+        }' "$dir/leaderless_hits.tmp" "$dir/faults.tsv"
+}
+# FAIL > INVALID > LIMITATION > PASS. LIMITATION: every failed check is one a classified leaderless hit explains in
+# time (see soak_leaderless_cover): the faults that did not recover each belong to a hit; the reader and the writer
+# only failed from the start of the earliest such fault onward (a failure that begins before it stays FAIL);
+# final_state and run_aborted follow from it. The ledger of such a run may be INVALID (no final primary), except
+# when the standby it was read from was missing acknowledged ids. Any other FAIL, or any other INVALID, wins.
+soak_verdict() { # <dir>
+    local dir="$1" lim=0 c f lastok
+    if awk -F'\t' '$2 == "FAIL" {f = 1} END {exit !f}' "$dir/checks.tsv"; then
+        [ "$(soak_leaderless_hits "$dir")" -gt 0 ] || { echo FAIL; return; }
+        f=$(soak_leaderless_cover "$dir") || { echo FAIL; return; }
+        [ "$f" != none ] || { echo FAIL; return; }
+        for c in $(awk -F'\t' '$2 == "FAIL" {print $1}' "$dir/checks.tsv"); do
+            case "$c" in
+                fault_recovery|final_state|run_aborted) ;;
+                reader)
+                    lastok=$(cat "$dir/reader.lastok" 2>/dev/null)
+                    [ -n "$lastok" ] && awk -v a="$lastok" -v f="$f" 'BEGIN {exit !(a + 0 >= f + 0)}' || { echo FAIL; return; } ;;
+                writer_available)
+                    awk -v f="$f" 'FILENAME == ARGV[1] {if ($1 + 0 < f + 0) bad = 1; next} {la = $1} END {exit (bad || la == "" || la + 0 < f + 0)}' \
+                        "$dir/writer_bad.tsv" "$dir/writer.lastack" || { echo FAIL; return; } ;;
+                *) echo FAIL; return ;;
+            esac
+        done
+        lim=1
+    fi
+    if awk -F'\t' -v lim="$lim" '$2 == "INVALID" && !(lim == 1 && $1 == "acked_ids" && $3 !~ /acknowledged ids are not there/) {f = 1} END {exit !f}' "$dir/checks.tsv"; then echo INVALID
+    elif [ "$lim" = 1 ]; then echo LIMITATION
     else echo PASS; fi
 }
-
 soak_known_hits() { # <dir>: number of known-limitation windows (0 when none)
     local c
     c=$(wc -l < "$1/known_limitation.tsv" 2>/dev/null | tr -d ' ')
+    echo "${c:-0}"
+}
+soak_leaderless_hits() { # <dir>: number of snapshots that show the leaderless known limitation
+    local c
+    c=$(wc -l < "$1/leaderless_limitation.tsv" 2>/dev/null | tr -d ' ')
     echo "${c:-0}"
 }
 soak_verdict_text() { # <verdict> <dir>: "PASS (with known-limitation hits: N)" or the bare verdict
@@ -809,7 +999,8 @@ soak_report() { # <verdict>
         echo
         echo "- Seed: $SOAK_SEED (SOAK_DURATION=$SOAK_DURATION, ran $mins min), nodes: $SOAK_NODES, synchronous_mode: $SOAK_MODE"
         echo "- PostgreSQL: ${ver:-unknown}; image: ${img:-unknown}"
-        echo "- Started $(e2e_iso "$T_START"), results in $D"
+        echo "- Started $(e2e_iso "$T_START"), results in $D; lease ttl ${SOAK_TTL:-unknown} s"
+        echo "- API snapshots (GET /cluster, /recovery, /wal and lease/DCS log lines of every node): $(find "$D/snapshots" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sed "s|^$D/||" | sort | tr '\n' ' ')"
         echo "- Bounds: failover ${SOAK_FAILOVER_BOUND}s, settle ${SOAK_SETTLE_BOUND}s; freeze ${SOAK_LONG_FREEZE}s (short ${SOAK_SHORT_FREEZE}s)"
         echo "- Writer: $(wc -l < "$D/acked.ids" | tr -d ' ') acknowledged, $(wc -l < "$D/rejected.log" 2>/dev/null | tr -d ' ') rejected or unacknowledged inserts; reader: $(grep -c ' ok$' "$D/reads.log" 2>/dev/null) ok, $(grep -c ' err$' "$D/reads.log" 2>/dev/null) failed"
         echo
@@ -842,10 +1033,10 @@ soak_report() { # <verdict>
         --argjson nodes "$SOAK_NODES" --arg pg "${ver:-unknown}" --arg image "${img:-unknown}" --arg dir "$D" --arg started "$(e2e_iso "$T_START")" \
         --argjson acked "$(wc -l < "$D/acked.ids" | tr -d ' ')" \
         --argjson hits "$(soak_known_hits "$D")" --argjson loss "$(if [ "$SOAK_MODE" = async ]; then wc -l < "$D/missing.ids" 2>/dev/null | tr -d ' ' | grep . || echo 0; else echo 0; fi)" \
-        --arg watchdog "$SOAK_WATCHDOG" \
+        --arg watchdog "$SOAK_WATCHDOG" --argjson ttl "${SOAK_TTL:-null}" --argjson leaderless "$(soak_leaderless_hits "$D")" \
         --slurpfile checks <(jq -R -s -c 'split("\n") | map(select(length > 0) | split("\t") | {name: .[0], result: .[1], detail: .[2]})' "$D/checks.tsv") \
         --slurpfile faults <(jq -R -s -c 'split("\n") | map(select(length > 0) | split("\t") | {index: .[0], type: .[1], target: .[2], start_epoch: .[3], end_epoch: .[4], failover_expected: (.[5] == "yes"), seconds_to_new_primary: .[6], seconds_to_healthy: .[7], settle_seconds: .[8], result: .[9], note: .[10]})' "$D/faults.tsv") \
-        '{verdict: $verdict, seed: $seed, duration: $duration, synchronous_mode: $mode, nodes: $nodes, postgresql: $pg, image: $image, started: $started, results_dir: $dir, acked_ids: $acked, known_limitation_hits: $hits, expected_async_loss: $loss, watchdog: $watchdog, checks: $checks[0], faults: $faults[0]}' > "$D/summary.json"
+        '{verdict: $verdict, seed: $seed, duration: $duration, synchronous_mode: $mode, nodes: $nodes, postgresql: $pg, image: $image, started: $started, results_dir: $dir, acked_ids: $acked, known_limitation_hits: $hits, expected_async_loss: $loss, leaderless_limitation_snapshots: $leaderless, ttl: $ttl, watchdog: $watchdog, checks: $checks[0], faults: $faults[0]}' > "$D/summary.json"
     echo
     cat "$D/summary.md"
 }
@@ -961,6 +1152,153 @@ soak_selftest_overlap() {
         *) log_fail "selftest verdict: '$(soak_verdict_text PASS "$st")'"; SOAK_ST_MISS=$((SOAK_ST_MISS + 1)) ;;
     esac
 }
+# I: no final primary. The ledger is never FAIL then: INFO (read-only comparison with the most advanced
+# standby, nothing missing), INVALID (something missing there, or nothing could be read).
+soak_st_absent() { # <case> <dir> <check>: the check must not have been written
+    if awk -F'\t' -v w="$3" '$1 == w {f = 1} END {exit !f}' "$2/checks.tsv"; then
+        log_fail "selftest $1: check '$3' was written although its conditions do not hold"
+        SOAK_ST_MISS=$((SOAK_ST_MISS + 1))
+    else
+        log_pass "selftest $1: check '$3' is absent as expected"
+    fi
+}
+soak_selftest_noprimary() {
+    local st
+    SOAK_MODE=quorum
+    soak_st_copy np_standby_ok; st="$REPLY"
+    echo "node2 123456789" > "$st/final.standby"
+    soak_evaluate "$st"
+    soak_st_expect np_standby_ok "$st" acked_ids INFO "most advanced standby node2"
+    soak_st_copy np_standby_missing; st="$REPLY"
+    echo 99999999 >> "$st/acked.ids"; echo "$(e2e_now) 99999999 -" >> "$st/acked.times"
+    echo "node2 123456789" > "$st/final.standby"
+    soak_evaluate "$st"
+    soak_st_expect np_standby_missing "$st" acked_ids INVALID "99999999"
+    soak_st_copy np_none; st="$REPLY"
+    rm -f "$st/final.ids"
+    soak_evaluate "$st"
+    soak_st_expect np_none "$st" acked_ids INVALID "no final primary"
+    if [ "$(soak_verdict "$st")" = FAIL ]; then
+        awk -F'\t' '$1 == "acked_ids" && $2 == "FAIL" {f = 1} END {exit f}' "$st/checks.tsv" || { log_fail "selftest np_none: acked_ids is FAIL without a primary"; SOAK_ST_MISS=$((SOAK_ST_MISS + 1)); }
+    fi
+}
+# J: the leaderless known limitation. <case> <members role of node> <quorum> <voters> <stuck>: one /cluster JSON
+# per node in snapshots/final, node1 and node2 with the log evidence.
+soak_st_leaderless() {
+    local name="$1" role="$2" quorum="$3" voters="$4" stuck="$5" tag="${6:-final}" st sd n
+    soak_st_copy "ll_$name"; st="$REPLY"
+    sd="$st/snapshots/$tag"; mkdir -p "$sd"
+    echo "${SOAK_ST_SNAP:-$(e2e_now)}" > "$sd/taken.at"
+    for n in node1 node2 node3; do
+        jq -n --arg role "$role" --argjson quorum "$quorum" --argjson voters "$voters" --argjson stuck "$stuck" \
+            '{members: [{name: "node1", role: "replica"}, {name: "node2", role: "replica"}, {name: "node3", role: $role}],
+              election: {leaderless_stuck: $stuck, hint: (if $stuck then "pg-ha-ctl recover" else null end), stalled: false},
+              sync: {kind: "quorum", quorum: $quorum, voters: $voters, settled: null}}' > "$sd/$n.cluster.json"
+        echo '{"unavailable": true}' > "$sd/$n.recovery.json"; echo '{"unavailable": true}' > "$sd/$n.wal.json"
+    done
+    jq -n -c '{node: "node1", lines: ["ERROR Leader lease expired before the lock renewal completed", "WARN DCS write timed out after 5s"]}' > "$sd/node1.log_evidence.json"
+    jq -n -c '{node: "node2", lines: []}' > "$sd/node2.log_evidence.json"
+    soak_evaluate "$st"
+}
+soak_selftest_leaderless() {
+    local st
+    SOAK_MODE=quorum
+    # No primary member (node3 is a replica), q = |V| = 2, stuck: the known limitation, INFO, with the log counts.
+    soak_st_leaderless hit replica 2 '["node1","node2"]' true; st="$REPLY"
+    soak_st_expect leaderless_hit "$st" known_limitation_leaderless INFO "1 'Leader lease expired', 1 'DCS write timed out'"
+    [ "$(soak_leaderless_hits "$st")" = 1 ] || { log_fail "selftest leaderless_hit: hit count is not 1"; SOAK_ST_MISS=$((SOAK_ST_MISS + 1)); }
+    # q > |V| still counts (q >= |V|).
+    soak_st_leaderless over replica 3 '["node1","node2"]' true; st="$REPLY"
+    soak_st_expect leaderless_over "$st" known_limitation_leaderless INFO
+    # Each condition missing: not the known limitation.
+    soak_st_leaderless primary primary 2 '["node1","node2"]' true; st="$REPLY"
+    soak_st_absent leaderless_has_primary "$st" known_limitation_leaderless
+    soak_st_leaderless quorum_low replica 1 '["node1","node2"]' true; st="$REPLY"
+    soak_st_absent leaderless_q_below_voters "$st" known_limitation_leaderless
+    soak_st_leaderless not_stuck replica 2 '["node1","node2"]' false; st="$REPLY"
+    soak_st_absent leaderless_not_stuck "$st" known_limitation_leaderless
+    soak_st_leaderless nullq replica null '["node1","node2"]' true; st="$REPLY"
+    soak_st_absent leaderless_null_quorum "$st" known_limitation_leaderless
+    # The verdict. The run of fault #77 left the cluster leaderless: its row failed, there is no final primary, the
+    # run aborted. Only that: LIMITATION. Anything else that failed too, or no classified hit: FAIL.
+    # Synthetic timelines: T0 is in the past, fault #77 (the leaderless one) starts at T0+200 and its snapshot is
+    # taken at T0+250; fault #70 (an unrelated failed fault) starts at T0+50. Reads and acks are good until after
+    # fault #77 started (reads until T0+220, acks until T0+210), then fail until the writer stops at T0+400.
+    local t0 f70 f77
+    t0=$(( $(e2e_now | cut -d. -f1) - 2000 ))
+    f70="70\tkill_primary_pm\tnode2\t$((t0 + 50)).0\t$((t0 + 60)).0\tyes\t200.0\t210.0\t5.0\tFAIL\tno new healthy primary within 90s"
+    f77="77\tpartition_primary\tnode1\t$((t0 + 200)).0\t$((t0 + 260)).0\tyes\t20.0\t400.0\t>300\tFAIL\tcluster not healthy 300s after the fault ended"
+    SOAK_ST_T0=$t0; SOAK_ST_SNAP=$((t0 + 250)); SOAK_ST_RD=220; SOAK_ST_WR=210
+    # The verdict. The run of fault #77 left the cluster leaderless: its row failed, there is no final primary, the
+    # run aborted. Only that: LIMITATION. Anything else that failed too, or no classified hit: FAIL.
+    soak_st_limitation limitation fault77-unhealthy "$f77" ok no; st="$REPLY"
+    soak_st_verdict limitation "$st" LIMITATION
+    soak_st_limitation limitation_final final "$f77" ok no; st="$REPLY"
+    soak_st_verdict limitation_final "$st" LIMITATION
+    soak_st_limitation other_fail fault77-unhealthy "$f77" ok dual; st="$REPLY"
+    soak_st_verdict other_fail "$st" FAIL
+    soak_st_limitation other_fault fault77-unhealthy "$f77"'\n78\tkill_primary_pm\tnode2\t'"$((t0 + 300)).0"'\t'"$((t0 + 310)).0"'\tyes\t200.0\t210.0\t5.0\tFAIL\tno new healthy primary within 90s' ok no; st="$REPLY"
+    soak_st_verdict other_fault "$st" FAIL
+    soak_st_limitation wrong_fault fault12-unhealthy "$f77" ok no; st="$REPLY"
+    soak_st_verdict wrong_fault "$st" FAIL
+    soak_st_limitation no_hit none "$f77" ok no; st="$REPLY"
+    soak_st_verdict no_hit "$st" FAIL
+    soak_st_limitation standby_missing fault77-unhealthy "$f77" missing no; st="$REPLY"
+    soak_st_verdict standby_missing "$st" INVALID
+    # The verdict in time.
+    # The leaderless fault alone, reads and writes good until after it started: LIMITATION.
+    soak_st_limitation t_after fault77-unhealthy "$f77" ok no; st="$REPLY"
+    soak_st_verdict t_outage_only_after "$st" LIMITATION
+    # An unrelated failed fault before it, no snapshot of its own: FAIL.
+    soak_st_limitation t_earlier fault77-unhealthy "$f70\n$f77" ok no; st="$REPLY"
+    soak_st_verdict t_unrelated_earlier_fault "$st" FAIL
+    # The reader's last good read is before the leaderless fault started: FAIL.
+    SOAK_ST_RD=100; SOAK_ST_WR=210
+    soak_st_limitation t_reader fault77-unhealthy "$f77" ok no; st="$REPLY"
+    soak_st_expect t_reader_before "$st" reader FAIL
+    soak_st_verdict t_reader_outage_before "$st" FAIL
+    # The writer's last ack is before it: FAIL.
+    SOAK_ST_RD=220; SOAK_ST_WR=150
+    soak_st_limitation t_writer fault77-unhealthy "$f77" ok no; st="$REPLY"
+    soak_st_expect t_writer_before "$st" writer_available FAIL
+    soak_st_verdict t_writer_outage_before "$st" FAIL
+    # A final snapshot after a fault that had settled does not explain that fault's failure: FAIL.
+    SOAK_ST_RD=220; SOAK_ST_WR=210; SOAK_ST_SNAP=$((t0 + 380))
+    soak_st_limitation t_settled final "$f70" ok no; st="$REPLY"
+    soak_st_verdict t_final_after_settled_fault "$st" FAIL
+    unset SOAK_ST_T0 SOAK_ST_SNAP SOAK_ST_RD SOAK_ST_WR
+}
+# Builds a leaderless run (a copy of the recorded data): the fault rows <faults>, a snapshot <tag> showing the
+# leaderless state (tag none: a snapshot of a cluster with a primary), the ledger from <standby ok|missing>, and
+# optionally a second failure (dual: two nodes on /primary 200). final_state and run_aborted are appended as the
+# real run does. Sets REPLY.
+soak_st_limitation() { # <case> <tag> <fault rows> <ok|missing> <no|dual>
+    local st tag="$2" role=replica
+    [ "$tag" != none ] || { tag=final; role=primary; }
+    soak_st_leaderless "v_$1" "$role" 2 '["node1","node2"]' true "$tag"; st="$REPLY"
+    printf "$3\n" > "$st/faults.tsv"
+    rm -f "$st/final.ids" "$st/final.standby"
+    cp "$D/final.ids" "$st/final.ids"; echo "node2 123456789" > "$st/final.standby"
+    if [ "$4" = missing ]; then echo 99999999 >> "$st/acked.ids"; echo "$(e2e_now) 99999999 -" >> "$st/acked.times"; fi
+    [ "$5" != dual ] || echo "$(e2e_now) 2 2 node1,node2 node1,node2" >> "$st/samples.log"
+    # With SOAK_ST_T0 set, the ack and read timelines are synthetic: acks every second from T0 to T0+SOAK_ST_WR,
+    # reads every 5 s, good until T0+SOAK_ST_RD and failing until T0+400, the writer stopping at T0+400.
+    if [ -n "${SOAK_ST_T0:-}" ]; then
+        awk -v t0="$SOAK_ST_T0" -v e="$SOAK_ST_WR" 'BEGIN {for (i = 0; i <= e; i++) printf "%d %d -\n", t0 + i, i + 1}' > "$st/acked.times"
+        awk -v t0="$SOAK_ST_T0" -v e="$SOAK_ST_RD" 'BEGIN {for (i = 0; i <= 400; i += 5) printf "%d %s\n", t0 + i, (i <= e ? "ok" : "err")}' > "$st/reads.log"
+        echo $((SOAK_ST_T0 + 400)) > "$st/writer.end"
+    fi
+    soak_evaluate "$st"
+    printf 'final_state\tFAIL\tinjected\n' >> "$st/checks.tsv"
+    printf 'run_aborted\tFAIL\tinjected\n' >> "$st/checks.tsv"
+    REPLY="$st"
+}
+soak_st_verdict() { # <case> <dir> <verdict>
+    local got
+    got=$(soak_verdict "$2")
+    if [ "$got" = "$3" ]; then log_pass "selftest verdict_$1: $got as expected"
+    else log_fail "selftest verdict_$1: verdict '$got' (wanted $3)"; SOAK_ST_MISS=$((SOAK_ST_MISS + 1)); fi
+}
 soak_selftest() {
     local st now max last c
     SOAK_ST_MISS=0
@@ -1020,10 +1358,30 @@ soak_selftest() {
     soak_st_expect readfail "$st" dual_primary FAIL
     soak_selftest_modes
     soak_selftest_overlap
+    soak_selftest_noprimary
+    soak_selftest_leaderless
     SOAK_MODE="$mode0"; SOAK_WATCHDOG="$wd0"
     return "$SOAK_ST_MISS"
 }
 # ── start ──
+# No final primary: read the ledger (read-only) from the standby with the highest replay LSN.
+# Writes final.ids and final.standby ("<node> <replay LSN as a byte offset>"); writes final.read_failed
+# when that standby cannot be read; writes nothing when no node is a readable standby.
+soak_read_standby_ids() {
+    local n lsn best="" best_lsn=-1 ids
+    for n in "${E2E_NODES[@]}"; do
+        lsn=$(e2e_dpsql "$n" "select case when pg_is_in_recovery() then pg_wal_lsn_diff(pg_last_wal_replay_lsn(), '0/0')::numeric(40,0) end")
+        [[ "$lsn" =~ ^[0-9]+$ ]] || continue
+        if awk -v a="$lsn" -v b="$best_lsn" 'BEGIN {exit !(a + 0 > b + 0)}'; then best="$n"; best_lsn="$lsn"; fi
+    done
+    [ -n "$best" ] || return 0
+    if ids=$(E2E_DPSQL_TIMEOUT=180 e2e_dpsql "$best" 'select id from soak_ack'); then
+        printf '%s\n' "$ids" | grep -v '^$' > "$D/final.ids"
+        echo "$best $best_lsn" > "$D/final.standby"
+    else
+        echo "no final primary; reading the ids from the standby $best failed" > "$D/final.read_failed"
+    fi
+}
 log_section "TEST: soak with random fault injection ($SOAK_NODES nodes)"
 log_info "seed=$SOAK_SEED duration=${SOAK_DURATION} (${DURATION_S}s) faults:$FAULT_LIST selftest=$SOAK_SELFTEST"
 log_info "repeat with: SOAK_SEED=$SOAK_SEED SOAK_DURATION=$SOAK_DURATION SOAK_NODES=$SOAK_NODES SYNC_MODE=${SYNC_MODE:-<unchanged>}"
@@ -1062,7 +1420,10 @@ fi
 SOAK_MODE=$(e2e_get "$BOOT_PRIMARY" config | jq -r '.synchronous_mode // "async"' 2>/dev/null)
 case "$SOAK_MODE" in async|sync|quorum) ;; *) soak_invalid "cannot read synchronous_mode from $BOOT_PRIMARY (got '$SOAK_MODE')" ;; esac
 [ -z "$SYNC_MODE" ] || [ "$SOAK_MODE" = "$SYNC_MODE" ] || soak_invalid "synchronous_mode is '$SOAK_MODE' after setting '$SYNC_MODE'"
-log_info "synchronous_mode=$SOAK_MODE, primary $BOOT_PRIMARY"
+SOAK_TTL=$(e2e_get "$BOOT_PRIMARY" config | jq -r '.ttl // empty' 2>/dev/null)
+case "$SOAK_TTL" in ""|*[!0-9]*) soak_invalid "cannot read ttl from GET /config of $BOOT_PRIMARY (got '$SOAK_TTL')" ;; esac
+[ -n "$SOAK_LONG_FREEZE" ] || SOAK_LONG_FREEZE=$((SOAK_TTL + 15))
+log_info "synchronous_mode=$SOAK_MODE, primary $BOOT_PRIMARY, ttl=${SOAK_TTL}s, long freeze ${SOAK_LONG_FREEZE}s"
 e2e_dpsql "$BOOT_PRIMARY" 'create table if not exists soak_ack(id bigserial primary key, t timestamptz default now()); create table if not exists soak_probe(id bigserial primary key, t timestamptz default now())' > /dev/null
 [ "$(e2e_dpsql "$BOOT_PRIMARY" "select count(*) from pg_tables where tablename in ('soak_ack','soak_probe')")" = 2 ] || soak_invalid "could not create the soak tables on $BOOT_PRIMARY"
 soak_wait_healthy "$SOAK_SETTLE_BOUND" || soak_invalid "cluster not healthy at the start after ${SOAK_SETTLE_BOUND}s"
@@ -1103,6 +1464,7 @@ kill "$WRITER_PID" "$READER_PID" 2>/dev/null
 touch "$D/res.stop"
 e2e_sampler_stop "$D/sampler.stop"
 kill "$RES_PID" 2>/dev/null
+if [ "$SOAK_ABORT" = 0 ]; then soak_snapshot final; else soak_snapshot aborted; fi
 FINAL_PRIMARY=$(soak_primary)
 if [ -n "$FINAL_PRIMARY" ]; then
     if ids=$(E2E_DPSQL_TIMEOUT=180 e2e_dpsql "$FINAL_PRIMARY" 'select id from soak_ack'); then
@@ -1111,6 +1473,8 @@ if [ -n "$FINAL_PRIMARY" ]; then
         # Not soak_invalid here: the failures already recorded must still be evaluated.
         echo "reading the ids from the final primary $FINAL_PRIMARY failed" > "$D/final.read_failed"
     fi
+else
+    soak_read_standby_ids
 fi
 HOURS=$(awk -v a="$T_START" -v b="$(e2e_now)" 'BEGIN {h = (b - a) / 3600; printf "%.4f", (h < 0.0003 ? 0.0003 : h)}')
 for n in "${E2E_NODES[@]}"; do
@@ -1125,6 +1489,7 @@ soak_report "$VERDICT"
 case "$VERDICT" in
     PASS) log_pass "soak: $(soak_verdict_text PASS "$D")" ;;
     INVALID) log_fail "soak: INVALID (not a pass)" ;;
+    LIMITATION) log_fail "soak: LIMITATION (not a pass): the cluster stayed without a primary, a documented limitation; see known_limitation_leaderless" ;;
     *) log_fail "soak: FAIL" ;;
 esac
 
@@ -1137,4 +1502,4 @@ if [ "$SOAK_SELFTEST" = 1 ]; then
     fi
     log_info "verdict of the real (uninjected) run: $VERDICT"
 fi
-case "$VERDICT" in PASS) exit 0 ;; INVALID) exit 3 ;; *) exit 1 ;; esac
+case "$VERDICT" in PASS) exit 0 ;; INVALID) exit 3 ;; LIMITATION) exit 4 ;; *) exit 1 ;; esac

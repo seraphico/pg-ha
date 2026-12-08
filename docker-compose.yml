@@ -32,6 +32,8 @@ services:
       PG_HA_RESTAPI_TLS_KEY: ${PG_HA_RESTAPI_TLS_KEY:-/etc/pg-ha/tls/server.key}
       PG_HA_RESTAPI_TLS_CA_CERT: ${PG_HA_RESTAPI_TLS_CA_CERT:-/etc/pg-ha/tls/ca.crt}
       PG_HA_RESTAPI_TLS_REQUIRE_CLIENT_CERT: ${PG_HA_RESTAPI_TLS_REQUIRE_CLIENT_CERT:-false}
+      # Lease ttl in seconds; empty keeps the entrypoint default (15). `PG_HA_TTL=30 make up` runs the product default.
+      PG_HA_TTL: ${PG_HA_TTL:-}
     ports:
       - "5432:5432"   # PostgreSQL
       - "8008:8008"   # REST API
@@ -70,6 +72,8 @@ services:
       PG_HA_RESTAPI_TLS_KEY: ${PG_HA_RESTAPI_TLS_KEY:-/etc/pg-ha/tls/server.key}
       PG_HA_RESTAPI_TLS_CA_CERT: ${PG_HA_RESTAPI_TLS_CA_CERT:-/etc/pg-ha/tls/ca.crt}
       PG_HA_RESTAPI_TLS_REQUIRE_CLIENT_CERT: ${PG_HA_RESTAPI_TLS_REQUIRE_CLIENT_CERT:-false}
+      # Lease ttl in seconds; empty keeps the entrypoint default (15). `PG_HA_TTL=30 make up` runs the product default.
+      PG_HA_TTL: ${PG_HA_TTL:-}
     ports:
       - "5433:5432"
       - "8009:8008"
@@ -108,6 +112,8 @@ services:
       PG_HA_RESTAPI_TLS_KEY: ${PG_HA_RESTAPI_TLS_KEY:-/etc/pg-ha/tls/server.key}
       PG_HA_RESTAPI_TLS_CA_CERT: ${PG_HA_RESTAPI_TLS_CA_CERT:-/etc/pg-ha/tls/ca.crt}
       PG_HA_RESTAPI_TLS_REQUIRE_CLIENT_CERT: ${PG_HA_RESTAPI_TLS_REQUIRE_CLIENT_CERT:-false}
+      # Lease ttl in seconds; empty keeps the entrypoint default (15). `PG_HA_TTL=30 make up` runs the product default.
+      PG_HA_TTL: ${PG_HA_TTL:-}
     ports:
       - "5434:5432"
       - "8010:8008"
