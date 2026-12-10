@@ -380,6 +380,12 @@ pub struct Member {
     /// of the Raft DCS. None from older versions and non-Raft adapters.
     #[serde(default)]
     pub node_id: Option<String>,
+    /// Published by a PostgreSQL primary while `/sync` is a quorum value: its
+    /// `q` equals `|V| - n` for the `n` it last read. It can lag the
+    /// `/cluster` `sync.settled` by one HA cycle, so it is an advisory gate.
+    /// None from other members and older versions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quorum_settled: Option<bool>,
 }
 
 impl Member {
@@ -799,6 +805,7 @@ mod tests {
             lineage: None,
             watchdog_failed: false,
             node_id: None,
+            quorum_settled: None,
         };
         assert!(member.is_nofailover());
         assert_eq!(member.failover_priority(), 0);

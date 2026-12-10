@@ -258,7 +258,11 @@ impl RaftNetwork<TypeConfig> for NetworkConnection {
         _cancel: impl Future<Output = ReplicationClosed> + Send + 'static,
         _option: RPCOption,
     ) -> Result<SnapshotResponse<NodeId>, StreamingError<TypeConfig, Fatal<NodeId>>> {
-        // Serialize snapshot data and send in one shot
+        // Serialize snapshot data and send in one shot. Two limits apply to
+        // it: the receiving axum router accepts a request body of at most
+        // 2 MiB (its default), and this client gives up after 10 s. The
+        // snapshot is a JSON array of bytes (about 4 times its size), so
+        // the state of a cluster of a few nodes stays far below both.
         let data = {
             let mut buf = Vec::new();
             let mut cursor = snapshot.snapshot;

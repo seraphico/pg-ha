@@ -17,6 +17,7 @@ fn make_member(name: &str, tags: HashMap<String, serde_json::Value>) -> Member {
         lineage: None,
         watchdog_failed: false,
         node_id: None,
+        quorum_settled: None,
     }
 }
 

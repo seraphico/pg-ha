@@ -878,6 +878,19 @@ impl Ha {
         self.quorum_exec = Default::default();
     }
 
+    /// The `quorum_settled` value this node publishes: whether a quorum
+    /// `/sync` has `q = |V| - n` for the `n` the executor last read. Only a
+    /// leading node with a quorum `/sync` and a known `n` has one.
+    ///
+    /// It can lag the `sync.settled` of `GET /cluster` by one HA cycle (this
+    /// record is written at the end of a cycle, the API snapshot is taken
+    /// from the same cycle's state), so readers use it as an advisory gate.
+    pub(super) fn quorum_settled_field(&self) -> Option<bool> {
+        self.cluster
+            .sync_state
+            .as_ref()
+            .and_then(|s| s.quorum_settled(self.quorum_observed_n()))
+    }
     /// Update member info in DCS (heartbeat)
     pub(super) async fn touch_member(&self) -> Result<()> {
         // Use the raft self_addr host for conn_url (it's the reachable address)
@@ -956,6 +969,9 @@ impl Ha {
                 .map_err(|e| crate::error::Error::Dcs(format!("Serialize lineage: {e}")))?;
         }
 
+        if let Some(settled) = self.quorum_settled_field() {
+            data["quorum_settled"] = serde_json::json!(settled);
+        }
         self.dcs.touch_member(&data).await?;
         Ok(())
     }

@@ -5,6 +5,9 @@
 use crate::Result;
 use crate::cluster::{Cluster, Leader, TimelineRecord};
 use crate::history::HistoryEntry;
+use crate::membership::{
+    AddMemberRequest, MemberOpCode, MemberOpError, MemberOpOk, MembershipView,
+};
 
 /// This node's identity as REST shows it: hex strings (JSON numbers lose
 /// precision above 2^53).
@@ -85,6 +88,25 @@ pub trait DcsAdapter: Send + Sync {
     /// Delete `/recovery`. Ok(false) when there was none.
     async fn delete_recovery(&self) -> Result<bool> {
         Ok(false)
+    }
+    /// Add the node `req` describes to the DCS's own consensus group as a
+    /// non-voting member. Any node accepts the call; adapters without online
+    /// membership refuse with `dcs_unavailable`.
+    async fn member_add(
+        &self,
+        req: &AddMemberRequest,
+    ) -> std::result::Result<MemberOpOk, MemberOpError> {
+        let _ = req;
+        Err(MemberOpError::new(
+            MemberOpCode::DcsUnavailable,
+            "this DCS does not support membership changes",
+            serde_json::Value::Null,
+        ))
+    }
+    /// The consensus group's membership for `GET /cluster`. None for adapters
+    /// without one.
+    async fn membership_view(&self) -> Option<MembershipView> {
+        None
     }
     /// This node's identity, read fresh (the cluster id can appear later).
     /// None for adapters without node identity.

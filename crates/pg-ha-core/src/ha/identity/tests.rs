@@ -426,6 +426,7 @@ fn member_tl(name: &str, timeline: Option<u64>) -> crate::cluster::Member {
         lineage: None,
         watchdog_failed: false,
         node_id: None,
+        quorum_settled: None,
     }
 }
 

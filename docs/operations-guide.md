@@ -24,11 +24,11 @@ curl -s http://localhost:8008/cluster | jq .
   ],
   "sync": null,
   "election": {"stalled": false, "leaderless_stuck": false, "hint": null},
-  "recovery": null
+  "recovery": null,
+  "membership": null
 }
 ```
-
-`/cluster` 另有三个字段：`sync`（每次请求都重新读 DCS `/sync`）、`election`（见「Replica 检查」）和 `recovery`（未过期的 quorum 恢复授权，见 `pg-ha-ctl recover`；没有授权时为 `null`）。DCS 读失败时 `members` 为空数组，`sync` 和 `recovery` 为 `null`。`sync` 的例子：
+`/cluster` 另有四个字段：`sync`（每次请求都重新读 DCS `/sync`）、`election`（见「Replica 检查」）`recovery`（未过期的 quorum 恢复授权，见 `pg-ha-ctl recover`；没有授权时为 `null`）和 `membership`（Raft 成员表，见「在线添加节点」；DCS 没有成员表时为 `null`）。DCS 读失败时 `members` 为空数组，`sync`、`recovery` 和 `membership` 为 `null`。`sync` 的例子：
 ```json
 "sync": {"kind": "quorum", "voters": ["node2", "node3"], "quorum": 2, "n": 1, "settled": false}
 ```
@@ -38,6 +38,7 @@ curl -s http://localhost:8008/cluster | jq .
 - `n`：PostgreSQL 实际生效的 `ANY n`（leader 的 Quorum 执行器上一轮从 `SHOW synchronous_standby_names` 读到）。**只有 leader 节点的 `/cluster` 有这个值**，其它节点、`priority`、leader 还没读过 SHOW 时为 `null`。
 - `settled`：`q == |voters| - n`，且 `n >= 1`（有投票节点而 `n` 还是 0，说明 PostgreSQL 还没切到 `ANY`，也算未就绪）。`false` 而 `n` 仍为 0 表示 PostgreSQL 还没切到 `ANY`（刚启用 quorum 时），`/sync` 里已经是低的 `q`，候选能赢得投票；`false` 而 `n >= 1` 表示 `q` 还没放宽，此时没有候选能赢得投票（见「同步复制」的已知限制）。`n` 未知时为 `null`。只有 leader 会读 `n`，所以其它节点和没有 leader 的集群上 `settled` 都是 `null`，要自己比较 `quorum` 和 `voters` 的个数。
 脚本要等 quorum 就绪，就轮询 leader 的 `/cluster`，直到 `sync.settled` 为 `true`。
+`membership` 是 Raft 成员表：`raft_leader`（leader 的 `node_id`）、`voters` 和 `learners`（`node_id` 列表）、`joint`（是否处于联合配置）、`nodes`、`change` 和 `notices`。`nodes` 的每一项有 `node_id`、`addr`、`name`（该节点成员记录里的名字，还没有记录时为 `null`）、`role`（`voter` 或 `learner`）、`caught_up` 和 `lag_entries`；后两项只有 Raft leader 知道，其它节点上为 `null`。`change` 目前总是 `null`。`notices` 目前可能含 `even_voter_count`（投票成员数为偶数）。`pg-ha-ctl member list` 把它画成表。
 节点自己的运行状态、timeline、WAL、lag、暂停和待重启标志在 **本节点** 的 `/node` 上，不在 `/cluster` 里：
 
 ```bash
@@ -77,7 +78,7 @@ curl -s http://localhost:8008/node | jq .
 
 所有接口返回的 `role` / `state` 都是小写（多个单词用 snake_case，如 `standby_leader`），`/node`、`/cluster`、`/health` 等的响应体和 `/metrics` 标签用同一套字符串。旧版本的 `/patroni` 返回 `Primary`、`Replica`、`Running` 这类首字母大写的写法；这是破坏性变更，依赖旧写法的外部脚本需要改成小写。
 
-健康检查（`/primary`、`/replica`、`/health`、`/liveness`、`/standby-leader`、`/sync`、`/async`、`/cluster`、`/node`、`/metrics`、`/history`）和 `/wal`（quorum 投票时节点之间读取的实时 WAL 位置，见「法定人数同步复制」）不要求认证。`/switchover`（含 `DELETE`）、`/failover`、`/restart`、`/reinitialize`、`/config`、`/recovery`（`GET` / `POST` / `DELETE`，`pg-ha-ctl recover` 使用）以及 `POST /vote`（quorum 投票请求，节点之间用本节点的 REST 凭据发送）在 YAML 里设置了 `restapi.username` 和 `restapi.password` 时要求 HTTP Basic Auth（REST 开启 mTLS 时还要求客户端证书）。`/` 和 `/read-write` 是 `/primary` 的别名。Docker 入口默认用户名 `admin`、密码 `secret`。
+健康检查（`/primary`、`/replica`、`/health`、`/liveness`、`/standby-leader`、`/sync`、`/async`、`/cluster`、`/node`、`/metrics`、`/history`）和 `/wal`（quorum 投票时节点之间读取的实时 WAL 位置，见「法定人数同步复制」）不要求认证。`/switchover`（含 `DELETE`）、`/failover`、`/restart`、`/reinitialize`、`/config`、`/recovery`（`GET` / `POST` / `DELETE`，`pg-ha-ctl recover` 使用）、`POST /member`（`pg-ha-ctl member add` 使用）以及 `POST /vote`（quorum 投票请求，节点之间用本节点的 REST 凭据发送）在 YAML 里设置了 `restapi.username` 和 `restapi.password` 时要求 HTTP Basic Auth（REST 开启 mTLS 时还要求客户端证书）。`/` 和 `/read-write` 是 `/primary` 的别名。Docker 入口默认用户名 `admin`、密码 `secret`。
 
 > **TLS / HTTPS**：下面的示例用 `http://`，是 REST API 的默认明文形态。配置了 `restapi.tls`（`cert` + `key`）后，REST API 改为 HTTPS，所有示例请把 `http://` 换成 `https://`，并用 `--cacert <ca.crt>` 提供信任根；开启 mTLS（`require_client_cert: true`）时还需 `--cert <client.crt> --key <client.key>`。代理探活 `/primary` 和 `/replica` 使用同一套材料：HTTPS 时信任 `ca_cert`，mTLS 时出示本节点自己的服务端证书。**Basic Auth 凭据只有在启用 TLS 后才在传输中受保护**——明文 HTTP 下凭据与管理命令都以明文传输，生产环境请为 REST API 启用 TLS（配置见部署指南的「REST API TLS / mTLS」）。
 
@@ -111,7 +112,12 @@ curl -s http://localhost:8008/node | jq .
 | `timeout` | 503 | `GET /wal` 读取或 `POST /vote` 围栏超时 |
 | `wal_unavailable` | 503 | `GET /wal` 或 `POST /vote`：探测或围栏不可用或失败，或 timeline 未知 |
 | `internal` | 500 | 意外的服务端错误，例如 `GET /recovery` 没有从 HA 循环拿到评估 |
-
+| `member_change_refused` | 409 | `POST /member`：当前状态不允许改变成员表；`details.reason` 是 `change_in_progress`、`voter_offline`、`voter_not_caught_up`、`no_primary`、`cluster_paused`、`recovery_grant_active`、`switchover_pending`、`sync_not_settled` 或 `member_limit` 之一 |
+| `member_conflict` | 409 | `POST /member`：id、地址或名字与现有成员冲突；`details.reason` 是 `node_id_removed`、`node_id_in_use`、`addr_in_use` 或 `name_in_use` |
+| `joiner_mismatch` | 409 | `POST /member`：地址上的节点应答了，但与请求不符；`details.reason` 是 `node_id`、`name`、`other_cluster` 或 `not_pristine` |
+| `joiner_unreachable` | 502 | `POST /member`：地址上的节点没有应答，或应答不是 pg-ha 的 identify 格式；`details.addr` 是被访问的地址 |
+| `no_raft_leader` | 503 | `POST /member`：5 秒内没有 Raft leader |
+| `raft_unavailable` | 503 | `POST /member`：连不上 Raft leader，或 leader 没有在时限内完成。重新执行同一条命令是安全的 |
 Basic Auth 现在用常量时间比较用户名和密码。没有文档说明的 `Authorization: Bearer <base64(user:password)>` 写法已删除，请用 `Authorization: Basic <base64(user:password)>`（`curl -u`、`pg-ha-ctl --username` 和节点之间的投票调用本来就是这种写法）。
 
 ### REST 响应形状
@@ -1208,8 +1214,48 @@ sudo systemctl start pg-ha
 
 ---
 
-## 故障恢复 SOP
+## 在线添加节点
 
+在一个健康的集群上加一个节点，新节点先以 Raft learner 加入：它接收日志和快照，不参与投票，不影响多数派的大小。集群里的 PostgreSQL 不动：新节点在 Raft 成员身份建立后自己从主库克隆数据并作为备库跟随。这一版只提供添加；提升为投票成员、移除成员和替换节点还没有做。
+
+**前提。** 集群是健康的：每个投票成员都在线并已追上日志（落后不超过 100 条），主库持有 leader 锁，没有暂停（`pause`）、没有未用完的 `/recovery` 授权、没有待执行的 switchover 或 failover；quorum 同步模式下 `sync.settled` 为 `true`。成员总数（投票成员加 learner）最多 15 个。任一条件不满足时 `pg-ha-ctl member add` 得到 409 `member_change_refused`，`details.reason` 指出是哪一条，条件恢复后重新执行即可。
+
+**1. 配置新节点。**
+
+```yaml
+name: node4                       # 新名字，不能与现有成员重名（不分大小写）
+scope: prod-cluster               # 与集群相同
+namespace: service               # 与集群相同
+raft:
+  self_addr: "10.0.1.4:2380"      # 新地址，不能是现有成员的地址
+  partner_addrs:                  # 写全部现有 Raft 节点
+    - "10.0.1.1:2380"
+    - "10.0.1.2:2380"
+    - "10.0.1.3:2380"
+  data_dir: /var/lib/pg-ha/raft   # 必须是空目录
+  tls: { ... }                    # 成员证书，SAN 含 10.0.1.4（或本节点的主机名）
+```
+
+- Raft 目录和 PGDATA 都必须是空的（`not_pristine` 会拒绝有 Raft 状态的节点）。REST 凭据、CA 与集群一致。
+- `partner_addrs` 要写全部现有 Raft 节点：mTLS 下 leader 连接新节点时，新节点靠这份列表里的主机接受 leader 的证书。这些主机在加入之后仍留在 mTLS 允许名单里。地址按字面比较，DNS 名字不会被解析：用 IP 和用域名指向同一台机器时，pg-ha 发现不了它们是同一个地址。
+- 新节点是 learner 的同时也是同步候选：默认它会进入同步复制的名单。只想作为只读副本或异地容灾节点时，在它的 `tags` 里设置 `nosync: true`；不想让它被提升为主库设置 `nofailover: true`；不想让代理把读流量发给它设置 `noloadbalance: true`。RO 代理不会因为复制滞后而剔除刚加入的副本，追赶数据期间想挡住读流量就设置 `noloadbalance`，或在外部负载均衡器上用 `/replica?lag=`。
+- 克隆源（主库或 `clonefrom` 节点）的 `pg_hba.conf` 要允许新节点的复制连接，`max_wal_senders` 要留出一个余量。
+
+**2. 启动新节点，取它的 `node_id`。** 启动日志第一批里有 `Raft node identity` 一行，含 16 位十六进制的 `node_id`。新节点发现集群已存在而自己不是成员，会进入「等待被加入」状态，日志给出完整的命令（见场景 5a）。它的 REST 端口最多要 30 秒才会启动，`member add` 不需要它：命令发给任一现有成员的 REST，leader 访问的是新节点的 Raft 端口。
+
+**3. 在任一现有成员上执行。**
+
+```bash
+pg-ha-ctl --endpoint http://node1:8008 member add \
+  --name node4 --addr 10.0.1.4:2380 --node-id <node_id>
+pg-ha-ctl --endpoint http://node1:8008 member list
+```
+
+`--name`、`--addr`、`--node-id` 都必须给，`--node-id` 要与新节点日志里的值一致，写错得到 409 `joiner_mismatch`（`details.reason` 为 `node_id`）。成功时打印 `[200]` 和说明，以及每条提示（例如 `notice: even_voter_count`）。命令是幂等的：同一个 id、同一个地址已经是成员时返回 200 `already_member`，不改任何东西，所以因为超时或 leader 切换而不确定结果时，直接再执行一次。`member list` 读 `GET /cluster` 的 `membership`，列出名称、node_id、地址、角色、是否追上和落后的日志条数，最后一行是 `Change: none`；节点没有报告成员表时打印一行说明并以退出码 1 结束。
+
+加入之后，learner 的 `node_id` 就固定了：以后原地替换这个节点，靠的是它的 id 和地址仍在成员表里。
+
+## 故障恢复 SOP
 ### 场景 1：单节点崩溃后恢复
 
 ```bash
@@ -1619,16 +1665,16 @@ sudo systemctl start pg-ha
 ### 场景 5a：单个节点的 Raft 数据目录丢失（换盘、误删）
 该节点启动时 `raft_log.wal` 是新建的，得到一个新的随机 `node_id`。它向其他节点请求 identify，发现集群已经存在而新 ID 不在成员表里，于是进入「等待被加入」状态：进程不退出，继续轮询，也不会成为集群成员。日志在等待原因变化时记一条 INFO，之后每 60 秒记一条 WARN（首条在启动 30 秒后），内容包含这个节点的名字、地址和 `node_id`：
 ```
-INFO pg_ha_dcs::raft_dcs: Raft first bootstrap: cluster <cluster_id> exists and node <node_id> is not a member; waiting to be added; to add it, a cluster member runs `pg-ha-ctl member add --name <name> --addr <self_addr> --node-id <node_id>` (that command is not available in this version yet, so the node cannot join for now)
+INFO pg_ha_dcs::raft_dcs: Raft first bootstrap: cluster <cluster_id> exists and node <node_id> is not a member; waiting to be added; to add it, a cluster member runs `pg-ha-ctl member add --name <name> --addr <self_addr> --node-id <node_id>`
 ```
-**本版本还没有 `pg-ha-ctl member add`，所以这个节点现在加不回去。** 日志里的命令是之后版本里加入它的方式，当前版本运行它会失败。在这种状态下：
+这个节点用的是新 ID，旧 ID 仍在成员表里、地址与这个节点相同，所以日志里的 `member add` 会被 409 `member_conflict`（`details.reason` 为 `addr_in_use`）拒绝。同地址替换需要先移除旧成员，而移除成员不属于这一版。在这种状态下：
 - 这个节点没有 Raft 成员身份：`/node` 的 `raft_role` 为 `null`，`cluster_id` 为 `null`，它不持有 leader lock，不会成为主库，也不会运行 `initdb`（没有 Raft 状态时它的所有 DCS 写都失败，没有 leader 可以转发）。
 - 其余节点不受影响，继续服务。leader 发给它的 RPC 带的是旧 ID，新节点用 409 拒绝，不会采纳集群的 `cluster_id`；新节点每个对端每 30 秒最多记一条 ERROR `Rejected Raft RPC ... target node id mismatch`，发送方每次被拒记一条 WARN。
 - 不要把别的节点的数据目录拷过来（ID 重复会被拒绝），也没有「把旧 ID 写回去」的办法。
 
 处理：
 1. 其余节点仍有多数派时，集群继续服务；让这个节点保持停止。
-2. 要把它补回集群，当前只能按场景 5 重建所有节点的 Raft 数据。在线增删、替换节点和修改地址还没有做（见 [TODO.md](TODO.md)）。
+2. 要把它补回集群，当前只能按场景 5 重建所有节点的 Raft 数据。移除成员、替换节点和修改地址还没有做（见 [TODO.md](TODO.md)）。用一个新地址加入全新的节点见「在线添加节点」。
 ### 场景 6：Raft 数据目录写失败（磁盘满 / IO 错误）
 
 Raft 数据落盘失败时，该节点的 Raft 会停止，不会继续把未落盘的状态当成已提交。进程本身不退出。

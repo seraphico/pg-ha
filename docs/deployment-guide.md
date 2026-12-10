@@ -396,6 +396,7 @@ bootstrap:
 - **每个 Raft RPC 都校验身份**：RPC 带 `x-pg-ha-cluster-id` 和 `x-pg-ha-target-id`（`/raft/identify` 除外），缺头、目标 ID 不是接收方、`cluster_id` 不同一律返回 409，接收方每个对端每 30 秒最多记一条 ERROR。拿着别的集群的数据目录、地址被别的节点占用、拷贝的数据目录，都会被挡住。
 - **启动时的检查**：已有 `cluster_id` 的节点与可达的对端比对，`cluster_id` 不同则退出（`this data directory belongs to cluster <local> but <peer> reports cluster <remote>; refusing to start. Point raft.data_dir at the right directory or rebuild this node`），对端不可达不阻止重启；成员表里本节点 ID 对应的地址不是 `raft.self_addr` 时退出（`membership lists node <id> at <addr> but raft.self_addr is <addr2>; changing a node's address is not supported yet`）。
 - 数据目录丢失的节点不能直接加回集群，见运维指南场景 5a。
+- **在线加入新节点**：新节点的 `scope`、`namespace` 与集群相同，用新的 `name` 和新的 `raft.self_addr`，`raft.partner_addrs` 写全部现有 Raft 节点，Raft 目录和 PGDATA 为空；启动后从日志 `Raft node identity` 取 `node_id`，再在任一现有成员上执行 `pg-ha-ctl member add`。步骤和限制见运维指南「在线添加节点」。
 
 ### 环境变量
 
@@ -431,7 +432,7 @@ Docker 入口 `docker/entrypoint.sh` 是另一层：它用下面这些变量**�
 | `PG_HA_TAG_NOFAILOVER` / `_NOLOADBALANCE` / `_NOCLONE` / `_NOSYNC` / `_NOSTREAM` / `_CLONEFROM`（`true` 或 `false`）、`PG_HA_TAG_FAILOVER_PRIORITY` / `_SYNC_PRIORITY`（整数）、`PG_HA_TAG_REPLICATEFROM`（成员名） | 设置了的变量写成 `tags:` 段里对应的键；一个都没设就不写 `tags:` 段（默认）。值不合法时容器启动即退出 |
 | `PG_HA_RESTAPI_TLS_CERT` 及 `_KEY` / `_CA_CERT` / `_REQUIRE_CLIENT_CERT` | 设置了 `PG_HA_RESTAPI_TLS_CERT` 就写入 `restapi.tls`（REST API HTTPS/mTLS）；默认不设置即明文 HTTP |
 
-开发集群 `docker-compose.yml` 默认启用 Raft mTLS（成员证书是 `docker/tls/server.crt`，SAN 覆盖 node1–node5 与容器名，同时作为服务端证书和出站客户端证书；它是开发用的共享证书，生产必须每节点一份），并把 `./docker/tls` 挂到 `/etc/pg-ha/tls`。REST API TLS 默认关闭（`PG_HA_RESTAPI_TLS_CERT` 为空即明文 HTTP）。推荐用 Makefile 开关切换：`make up REST_TLS=off|tls|mtls`（默认 `off`；也可用 `make up-tls` / `make up-mtls`），它会导出下面的 `PG_HA_RESTAPI_TLS_*` 变量；`make status` 与 `tests/e2e/*.sh` 读取同一个 `REST_TLS`（环境变量，默认 `off`；`tls`/`mtls` 时用 `docker/tls` 下的 CA 与客户端证书访问 HTTPS）。同一个端口只能是明文或 TLS 之一，不能同时监听；切换模式直接 `make up REST_TLS=<新模式>` 即可，不必先 `make down`：环境变量变了，`docker compose up -d` 会重建三个容器（Raft/PGDATA 卷保留），入口脚本在容器启动时重写 `/etc/pg-ha.yml`，新模式随之生效（已在 Docker 中实测 off→tls、tls→mtls）。注意 `make restart REST_TLS=...` 不会切换模式（只是重启现有容器，沿用创建时的环境变量）。想连数据一起清空时才用 `make down`。手动启用时，设置 `PG_HA_RESTAPI_TLS_CERT=/etc/pg-ha/tls/server.crt`，mTLS 再加 `PG_HA_RESTAPI_TLS_REQUIRE_CLIENT_CERT=true`（`ca_cert` 默认 `/etc/pg-ha/tls/ca.crt`）。入口生成的 HA 参数是 `loop_wait: 5`、`ttl: 15`、`retry_timeout: 5`（`watchdog.safety_margin` 用默认 5，正好满足 `ttl >= loop_wait + retry_timeout + safety_margin`），REST 认证为 `admin` / `secret`。
+开发集群 `docker-compose.yml` 默认启用 Raft mTLS（成员证书是 `docker/tls/server.crt`，SAN 覆盖 node1 到 node6 与容器名，同时作为服务端证书和出站客户端证书；它是开发用的共享证书，生产必须每节点一份），并把 `./docker/tls` 挂到 `/etc/pg-ha/tls`。REST API TLS 默认关闭（`PG_HA_RESTAPI_TLS_CERT` 为空即明文 HTTP）。推荐用 Makefile 开关切换：`make up REST_TLS=off|tls|mtls`（默认 `off`；也可用 `make up-tls` / `make up-mtls`），它会导出下面的 `PG_HA_RESTAPI_TLS_*` 变量；`make status` 与 `tests/e2e/*.sh` 读取同一个 `REST_TLS`（环境变量，默认 `off`；`tls`/`mtls` 时用 `docker/tls` 下的 CA 与客户端证书访问 HTTPS）。同一个端口只能是明文或 TLS 之一，不能同时监听；切换模式直接 `make up REST_TLS=<新模式>` 即可，不必先 `make down`：环境变量变了，`docker compose up -d` 会重建三个容器（Raft/PGDATA 卷保留），入口脚本在容器启动时重写 `/etc/pg-ha.yml`，新模式随之生效（已在 Docker 中实测 off→tls、tls→mtls）。注意 `make restart REST_TLS=...` 不会切换模式（只是重启现有容器，沿用创建时的环境变量）。想连数据一起清空时才用 `make down`。手动启用时，设置 `PG_HA_RESTAPI_TLS_CERT=/etc/pg-ha/tls/server.crt`，mTLS 再加 `PG_HA_RESTAPI_TLS_REQUIRE_CLIENT_CERT=true`（`ca_cert` 默认 `/etc/pg-ha/tls/ca.crt`）。入口生成的 HA 参数是 `loop_wait: 5`、`ttl: 15`、`retry_timeout: 5`（`watchdog.safety_margin` 用默认 5，正好满足 `ttl >= loop_wait + retry_timeout + safety_margin`），REST 认证为 `admin` / `secret`。
 
 ---
 
@@ -500,7 +501,7 @@ sudo chmod 644 /etc/pg-ha/tls/*.crt
 - 不要用通配符 SAN（如 `*.db.example.com`）：它匹配该域下的每个成员主机。
 - 证书的 SAN 要和 `self_addr` / `partner_addrs` 里写的主机形式一致（写 IP 就要 IP SAN，写主机名就要 DNS SAN）。
 - Raft 建议使用独立的 CA。同一个 CA 签发的 REST、pg-ha-ctl、Prometheus 证书，只要不带成员主机的 SAN 就会被 Raft 拒绝；但带有成员 SAN 且含 `clientAuth` 用途的 REST 服务端证书会被接受。若共用 CA，请给 REST/ctl/Prometheus 签发不含成员 SAN 的证书。
-- 扩容：为新节点签发证书（SAN 只写该节点的主机名），并把它的主机加入每个节点的 `partner_addrs`；主机出现在 `partner_addrs` 或实时 Raft 成员中后，它的证书即被接受。向运行中的集群添加节点的完整步骤目前还没有文档。换证书：证书启动时加载一次，没有热重载，逐个节点替换文件后重启进程。
+- 扩容：Raft mTLS 的准入名单跟随实时成员表，所以只有新节点的 `partner_addrs` 需要列出当前所有节点；已有节点不用改配置，也不用重启。新节点需要同一个 CA 签发的证书，SAN 等于它自己的主机，用途包含 `serverAuth` 和 `clientAuth`。完整步骤见[在线添加节点](operations-guide.md#在线添加节点)。目前不支持 CRL：节点被移除后，仍留在任意节点 `partner_addrs` 里的已退役主机，在其证书过期前依然会在 TLS 层被接受，请逐个节点更新 `partner_addrs` 并重启。换证书：证书启动时加载一次，没有热重载，逐个节点替换文件后重启进程。
 
 **开发模式（仅限开发/测试）。** 不配 `raft.tls`、并设置 `raft.allow_insecure_raft: true`（容器里是 `PG_HA_RAFT_ALLOW_INSECURE=true`）时，Raft RPC 为明文 HTTP 且无任何认证，启动时记一条 WARN。生产环境不要用。
 

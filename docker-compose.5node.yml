@@ -15,8 +15,9 @@
 #   docker compose -f docker-compose.5node.yml up -d
 #   curl -s localhost:8008/cluster                           # REST ports 8008..8012
 #   docker compose -f docker-compose.5node.yml down -v       # wipe containers + volumes
-# TLS: the shared dev cert docker/tls/server.crt has SANs for node1..node5 (and the 3-node
-# container names), so one cert serves both compose files. Raft port 2380 requires mTLS: this
+# TLS: the shared dev cert docker/tls/server.crt has SANs for node1..node6 (and the 3-node
+# container names; node6 is for docker-compose.membership.yml), so one cert serves both compose
+# files. Raft port 2380 requires mTLS: this
 # cert is each node's member identity (server and client). docker/tls/client.crt has no member
 # SAN, so Raft rejects it (REST/ctl client cert only).
 # REST TLS defaults off (plain HTTP), same variables as docker-compose.yml.

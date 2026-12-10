@@ -188,6 +188,7 @@ fn member(name: &str, nosync: bool) -> Member {
         lineage: None,
         watchdog_failed: false,
         node_id: None,
+        quorum_settled: None,
     }
 }
 

@@ -1,0 +1,116 @@
+# Nodes that join a running cluster online (`pg-ha-ctl member add`), for the
+# membership end-to-end tests. Use it on top of a base file; every service has
+# the profile "membership", so a plain `up` starts none of them:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.membership.yml \
+#     --profile membership up -d join4
+#   MEMBERSHIP_PARTNERS=node1:2380,node2:2380,node3:2380,node4:2380,node5:2380 \
+#   MEMBERSHIP_NET=pg-ha5-net MEMBERSHIP_CPFX=pg-ha5-node MEMBERSHIP_IMAGE=pg-ha-5node:latest \
+#     docker compose -f docker-compose.5node.yml -f docker-compose.membership.yml \
+#     --profile membership up -d join6
+#
+# The services are join4..join6 (not node4..node6) so they do not clash with
+# node4/node5 of the 5-node file; inside the network they are node4..node6.
+# Variables (defaults serve the 3-node file):
+#   MEMBERSHIP_PARTNERS  PG_HA_RAFT_PARTNERS of the new node: every current Raft node
+#   MEMBERSHIP_NET       network of the base file (pg-ha-net, pg-ha5-net)
+#   MEMBERSHIP_CPFX      container and volume name prefix of the base file (pg-ha-node, pg-ha5-node)
+#   MEMBERSHIP_IMAGE     the image the base file's nodes run (see `docker inspect -f '{{.Config.Image}}' <container>`)
+#   PG_HA_TAG_*          node tags of the new node (entrypoint.sh), for example PG_HA_TAG_NOSYNC=true
+# Host ports: node4 PG 5435, REST 8011, proxy 6438/6439; node5 5436, 8012, 6440/6441;
+# node6 5437, 8013, 6442/6443. node4 and node5 of the 5-node file use the same ports.
+# TLS: the shared dev cert docker/tls/server.crt has SANs for node1..node6.
+x-pg-ha-joiner: &pg-ha-joiner
+  image: ${MEMBERSHIP_IMAGE:-pg-ha:latest}
+  pull_policy: never
+  profiles: ["membership"]
+  networks:
+    - ${MEMBERSHIP_NET:-pg-ha-net}
+  environment: &pg-ha-joiner-env
+    PG_HA_SCOPE: test-cluster
+    POSTGRES_PASSWORD: secret
+    PGDATA: /var/lib/postgresql/data
+    PG_HA_RAFT_PARTNERS: ${MEMBERSHIP_PARTNERS:-node1:2380,node2:2380,node3:2380}
+    PG_HA_RAFT_TLS_CERT: /etc/pg-ha/tls/server.crt
+    PG_HA_RAFT_TLS_KEY: /etc/pg-ha/tls/server.key
+    PG_HA_RAFT_TLS_CA_CERT: /etc/pg-ha/tls/ca.crt
+    PG_HA_RAFT_TLS_CLIENT_CERT: /etc/pg-ha/tls/server.crt
+    PG_HA_RAFT_TLS_CLIENT_KEY: /etc/pg-ha/tls/server.key
+    PG_HA_RESTAPI_TLS_CERT: ${PG_HA_RESTAPI_TLS_CERT:-}
+    PG_HA_RESTAPI_TLS_KEY: ${PG_HA_RESTAPI_TLS_KEY:-/etc/pg-ha/tls/server.key}
+    PG_HA_RESTAPI_TLS_CA_CERT: ${PG_HA_RESTAPI_TLS_CA_CERT:-/etc/pg-ha/tls/ca.crt}
+    PG_HA_RESTAPI_TLS_REQUIRE_CLIENT_CERT: ${PG_HA_RESTAPI_TLS_REQUIRE_CLIENT_CERT:-false}
+    PG_HA_TTL: ${PG_HA_TTL:-}
+    PG_HA_TAG_NOSYNC: ${PG_HA_TAG_NOSYNC:-}
+    PG_HA_TAG_NOFAILOVER: ${PG_HA_TAG_NOFAILOVER:-}
+    PG_HA_TAG_NOLOADBALANCE: ${PG_HA_TAG_NOLOADBALANCE:-}
+services:
+  join4:
+    <<: *pg-ha-joiner
+    container_name: ${MEMBERSHIP_CPFX:-pg-ha-node}4
+    hostname: node4
+    environment:
+      <<: *pg-ha-joiner-env
+      PG_HA_NAME: node4
+      PG_HA_RAFT_SELF: "node4:2380"
+    ports:
+      - "5435:5432"
+      - "8011:8008"
+      - "6438:6432"
+      - "6439:6433"
+    volumes:
+      - join4-raft:/var/lib/pg-ha/raft
+      - join4-pgdata:/var/lib/postgresql/data
+      - ./docker/tls:/etc/pg-ha/tls:ro
+  join5:
+    <<: *pg-ha-joiner
+    container_name: ${MEMBERSHIP_CPFX:-pg-ha-node}5
+    hostname: node5
+    environment:
+      <<: *pg-ha-joiner-env
+      PG_HA_NAME: node5
+      PG_HA_RAFT_SELF: "node5:2380"
+    ports:
+      - "5436:5432"
+      - "8012:8008"
+      - "6440:6432"
+      - "6441:6433"
+    volumes:
+      - join5-raft:/var/lib/pg-ha/raft
+      - join5-pgdata:/var/lib/postgresql/data
+      - ./docker/tls:/etc/pg-ha/tls:ro
+  join6:
+    <<: *pg-ha-joiner
+    container_name: ${MEMBERSHIP_CPFX:-pg-ha-node}6
+    hostname: node6
+    environment:
+      <<: *pg-ha-joiner-env
+      PG_HA_NAME: node6
+      PG_HA_RAFT_SELF: "node6:2380"
+    ports:
+      - "5437:5432"
+      - "8013:8008"
+      - "6442:6432"
+      - "6443:6433"
+    volumes:
+      - join6-raft:/var/lib/pg-ha/raft
+      - join6-pgdata:/var/lib/postgresql/data
+      - ./docker/tls:/etc/pg-ha/tls:ro
+networks:
+  pg-ha-net:
+    driver: bridge
+  pg-ha5-net:
+    driver: bridge
+volumes:
+  join4-raft:
+    name: ${MEMBERSHIP_CPFX:-pg-ha-node}4-raft
+  join4-pgdata:
+    name: ${MEMBERSHIP_CPFX:-pg-ha-node}4-pgdata
+  join5-raft:
+    name: ${MEMBERSHIP_CPFX:-pg-ha-node}5-raft
+  join5-pgdata:
+    name: ${MEMBERSHIP_CPFX:-pg-ha-node}5-pgdata
+  join6-raft:
+    name: ${MEMBERSHIP_CPFX:-pg-ha-node}6-raft
+  join6-pgdata:
+    name: ${MEMBERSHIP_CPFX:-pg-ha-node}6-pgdata

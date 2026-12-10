@@ -62,6 +62,7 @@ async fn test_healthiest_node_wins_by_wal_position() {
                 lineage: Some(test_lineage(1)),
                 watchdog_failed: false,
                 node_id: None,
+                quorum_settled: None,
             },
             Member {
                 name: "node2".to_string(),
@@ -77,6 +78,7 @@ async fn test_healthiest_node_wins_by_wal_position() {
                 lineage: Some(test_lineage(1)),
                 watchdog_failed: false,
                 node_id: None,
+                quorum_settled: None,
             },
         ],
         ..Default::default()
@@ -112,6 +114,7 @@ async fn test_healthiest_node_wins_by_priority_on_tie() {
                 lineage: Some(test_lineage(1)),
                 watchdog_failed: false,
                 node_id: None,
+                quorum_settled: None,
             },
             Member {
                 name: "node2".to_string(),
@@ -127,6 +130,7 @@ async fn test_healthiest_node_wins_by_priority_on_tie() {
                 lineage: Some(test_lineage(1)),
                 watchdog_failed: false,
                 node_id: None,
+                quorum_settled: None,
             },
         ],
         ..Default::default()
@@ -161,6 +165,7 @@ async fn test_healthiest_node_nofailover_member_excluded() {
                 lineage: Some(test_lineage(1)),
                 watchdog_failed: false,
                 node_id: None,
+                quorum_settled: None,
             },
             Member {
                 name: "node2".to_string(),
@@ -176,6 +181,7 @@ async fn test_healthiest_node_nofailover_member_excluded() {
                 lineage: Some(test_lineage(1)),
                 watchdog_failed: false,
                 node_id: None,
+                quorum_settled: None,
             },
         ],
         ..Default::default()

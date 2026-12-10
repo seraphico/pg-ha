@@ -38,6 +38,7 @@ The response comes from `CascadeManager::build_cascade_topology`. Roles are lowe
 - `n`: the `ANY n` PostgreSQL enforces, as the leader's quorum executor read it from `SHOW synchronous_standby_names` in its last cycle. **Only the leader's `/cluster` has it.** It is `null` on other nodes, for `priority`, and before the leader has read SHOW.
 - `settled`: `q == |voters| - n` and `n >= 1` (voters exist but `n` is still 0 means PostgreSQL has not switched to `ANY` yet, which is also not settled). `false` with `n` still 0 means PostgreSQL has not switched to `ANY` yet (right after enabling quorum); `/sync` already holds the low `q` and a candidate can win the vote. `false` with `n >= 1` means `q` has not been relaxed yet, and no candidate can win the vote (see the known limitation under "Synchronous replication"). `null` when `n` is unknown. Because only the leader reads `n`, `settled` is `null` on every other node and on a cluster without a leader; compare `quorum` with the number of `voters` there.
 A script that has to wait for quorum to settle polls the leader's `/cluster` until `sync.settled` is `true`.
+`membership` is the Raft membership: `raft_leader` (the leader's `node_id`), `voters` and `learners` (lists of `node_id`), `joint` (whether the membership is in a joint configuration), `nodes`, `change` and `notices`. Each entry of `nodes` has `node_id`, `addr`, `name` (the name in that node's member record, `null` while it has none), `role` (`voter` or `learner`), `caught_up` and `lag_entries`; the last two are known only to the Raft leader and are `null` on other nodes. `change` is always `null` for now. `notices` may contain `even_voter_count` (the number of voting members is even). `pg-ha-ctl member list` draws it as a table.
 A node's own runtime state, timeline, WAL, lag, pause, and pending-restart flags are on **this node's** `/node`, not in `/cluster`:
 
 ```bash
@@ -77,7 +78,7 @@ curl -s http://localhost:8008/node | jq .
 
 Every `role` / `state` value the API returns is lowercase (snake_case for several words, e.g. `standby_leader`). `/node`, `/cluster`, the bodies of the health endpoints and the `/metrics` labels all use the same strings. Older versions returned the capitalised forms (`Primary`, `Replica`, `Running`) on `/patroni`; this is a breaking change, so external scripts that match the old forms must switch to lowercase.
 
-Health checks (`/primary`, `/replica`, `/health`, `/liveness`, `/standby-leader`, `/sync`, `/async`, `/cluster`, `/node`, `/metrics`, `/history`) and `/wal` (the live WAL position peers read during a quorum vote, see "Quorum synchronous replication") do not require authentication. `/switchover` (including `DELETE`), `/failover`, `/restart`, `/reinitialize`, `/config`, `/recovery` (`GET` / `POST` / `DELETE`, used by `pg-ha-ctl recover`), and `POST /vote` (the quorum vote request, which peers send with this node's REST credentials) require HTTP Basic Auth when `restapi.username` and `restapi.password` are set in the YAML (and a client certificate when REST mTLS is on). `/` and `/read-write` are aliases of `/primary`. The Docker entrypoint defaults to username `admin` and password `secret`.
+Health checks (`/primary`, `/replica`, `/health`, `/liveness`, `/standby-leader`, `/sync`, `/async`, `/cluster`, `/node`, `/metrics`, `/history`) and `/wal` (the live WAL position peers read during a quorum vote, see "Quorum synchronous replication") do not require authentication. `/switchover` (including `DELETE`), `/failover`, `/restart`, `/reinitialize`, `/config`, `/recovery` (`GET` / `POST` / `DELETE`, used by `pg-ha-ctl recover`), `POST /member` (used by `pg-ha-ctl member add`), and `POST /vote` (the quorum vote request, which peers send with this node's REST credentials) require HTTP Basic Auth when `restapi.username` and `restapi.password` are set in the YAML (and a client certificate when REST mTLS is on). `/` and `/read-write` are aliases of `/primary`. The Docker entrypoint defaults to username `admin` and password `secret`.
 
 > **TLS / HTTPS**: The examples below use `http://`, which is the REST API's default cleartext form. After `restapi.tls` (`cert` + `key`) is configured, the REST API switches to HTTPS. In every example, replace `http://` with `https://` and supply the trust root with `--cacert <ca.crt>`. When mTLS is on (`require_client_cert: true`), also pass `--cert <client.crt> --key <client.key>`. Proxy probes of `/primary` and `/replica` use the same material: on HTTPS they trust `ca_cert`, and on mTLS they present this node's own server certificate. **Basic Auth credentials are protected in transit only after TLS is enabled** — on cleartext HTTP, credentials and management commands are both sent in the clear. In production, enable TLS for the REST API (see "REST API TLS / mTLS" in the deployment guide).
 
@@ -111,7 +112,12 @@ Health checks (`/primary`, `/replica`, `/health`, `/liveness`, `/standby-leader`
 | `timeout` | 503 | `GET /wal` read or `POST /vote` fence timed out |
 | `wal_unavailable` | 503 | `GET /wal` or `POST /vote`: probe or fence unavailable or failed, or the timeline is unknown |
 | `internal` | 500 | Unexpected server error, for example `GET /recovery` getting no assessment from the HA loop |
-
+| `member_change_refused` | 409 | `POST /member`: the current state does not allow a membership change; `details.reason` is one of `change_in_progress`, `voter_offline`, `voter_not_caught_up`, `no_primary`, `cluster_paused`, `recovery_grant_active`, `switchover_pending`, `sync_not_settled`, `member_limit` |
+| `member_conflict` | 409 | `POST /member`: the id, address or name collides with an existing member; `details.reason` is one of `node_id_removed`, `node_id_in_use`, `addr_in_use`, `name_in_use` |
+| `joiner_mismatch` | 409 | `POST /member`: the node at the address answered, but not as the request said; `details.reason` is one of `node_id`, `name`, `other_cluster`, `not_pristine` |
+| `joiner_unreachable` | 502 | `POST /member`: the node at the address did not answer, or its answer is not a pg-ha identify answer; `details.addr` is the address that was tried |
+| `no_raft_leader` | 503 | `POST /member`: no Raft leader within 5 seconds |
+| `raft_unavailable` | 503 | `POST /member`: the Raft leader could not be reached or did not finish in time. Running the same command again is safe |
 Basic Auth now compares the user name and password in constant time. The undocumented `Authorization: Bearer <base64(user:password)>` form is removed; send `Authorization: Basic <base64(user:password)>` (`curl -u`, `pg-ha-ctl --username` and the peer vote call already do).
 
 ### REST response shapes
@@ -1213,8 +1219,48 @@ sudo systemctl start pg-ha
 
 ---
 
-## Failure-recovery SOP
+## Adding a node online
 
+On a healthy cluster, a new node first joins the Raft membership as a learner: it receives the log and snapshots, does not vote, and does not change the size of the majority. PostgreSQL in the cluster is not touched: once the node has its Raft membership, it clones the data from the primary itself and follows as a standby. This version only adds nodes; promoting a learner to a voter, removing members and replacing nodes are not done yet.
+
+**Preconditions.** The cluster is healthy: every voting member is online and has caught up with the log (no more than 100 entries behind), the primary holds the leader lock, the cluster is not paused (`pause`), there is no unused `/recovery` grant, no switchover or failover is pending, and in quorum synchronous mode `sync.settled` is `true`. The membership holds at most 15 members (voters plus learners). When one of these fails, `pg-ha-ctl member add` gets 409 `member_change_refused` with the failing condition in `details.reason`; run it again once the condition clears.
+
+**1. Configure the new node.**
+
+```yaml
+name: node4                       # a new name, not the name of an existing member (case-insensitive)
+scope: prod-cluster               # same as the cluster
+namespace: service               # same as the cluster
+raft:
+  self_addr: "10.0.1.4:2380"      # a new address, not the address of an existing member
+  partner_addrs:                  # list every current Raft node
+    - "10.0.1.1:2380"
+    - "10.0.1.2:2380"
+    - "10.0.1.3:2380"
+  data_dir: /var/lib/pg-ha/raft   # must be an empty directory
+  tls: { ... }                    # member certificate whose SAN has 10.0.1.4 (or this node's host name)
+```
+
+- The Raft directory and PGDATA must both be empty (`not_pristine` refuses a node that has Raft state). The REST credentials and the CA match the cluster.
+- `partner_addrs` lists every current Raft node: under mTLS the new node accepts the leader's certificate because of the hosts in this list. Those hosts stay in the mTLS allow list after the node has joined. Addresses are compared as written and DNS names are not resolved: pg-ha cannot tell that an IP address and a host name point at the same machine.
+- A learner is also a candidate for the synchronous set: by default it joins the synchronous replication list. For a read replica or a remote disaster-recovery node set `nosync: true` in its `tags`; set `nofailover: true` to keep it from being promoted to primary, and `noloadbalance: true` to keep the proxy from sending it reads. The RO proxy does not drop a new replica for replication lag, so use `noloadbalance` while it catches up, or `/replica?lag=` on an external load balancer.
+- The `pg_hba.conf` of the clone source (the primary or a `clonefrom` node) must allow the new node's replication connection, and `max_wal_senders` needs one spare slot.
+
+**2. Start the new node and read its `node_id`.** One of the first startup log lines is `Raft node identity`, with the 16-digit hexadecimal `node_id`. The node finds that the cluster exists and that it is not a member, and enters the "waiting to be added" state; its log shows the full command (see scenario 5a). Its REST port can take up to 30 seconds to start, and `member add` does not need it: the command goes to the REST API of any current member, and the leader contacts the new node's Raft port.
+
+**3. Run on any current member.**
+
+```bash
+pg-ha-ctl --endpoint http://node1:8008 member add \
+  --name node4 --addr 10.0.1.4:2380 --node-id <node_id>
+pg-ha-ctl --endpoint http://node1:8008 member list
+```
+
+`--name`, `--addr` and `--node-id` are all required. `--node-id` must equal the value in the new node's log; a wrong value gets 409 `joiner_mismatch` (`details.reason` is `node_id`). On success the command prints `[200]` with a message and every notice (for example `notice: even_voter_count`). The command is idempotent: when the same id at the same address is already a member it returns 200 `already_member` and changes nothing, so when a timeout or a leader change leaves the result unknown, run it again. `member list` reads `membership` from `GET /cluster` and lists name, node_id, address, role, whether the node has caught up and how many log entries it is behind, with `Change: none` on the last line; when the node reports no membership it prints one line saying so and exits with 1.
+
+After it has joined, the learner's `node_id` is fixed. Replacing this node in place later depends on its id and address staying in the membership.
+
+## Failure-recovery SOP
 ### Scenario 1: Recovery after a single-node crash
 
 ```bash
@@ -1631,16 +1677,16 @@ sudo systemctl start pg-ha
 ### Scenario 5a: the Raft data directory of one node is lost (disk replaced, deleted by mistake)
 The node starts with a newly created `raft_log.wal` and gets a new random `node_id`. It asks the other nodes for identify, finds that the cluster exists and that its new ID is not in the membership, and enters the "waiting to be added" state: the process does not exit, it keeps polling, and it does not become a cluster member. The log has one INFO line when the waiting reason changes and then a WARN every 60 seconds (the first one 30 seconds after the start). Both contain the node's name, address and `node_id`:
 ```
-INFO pg_ha_dcs::raft_dcs: Raft first bootstrap: cluster <cluster_id> exists and node <node_id> is not a member; waiting to be added; to add it, a cluster member runs `pg-ha-ctl member add --name <name> --addr <self_addr> --node-id <node_id>` (that command is not available in this version yet, so the node cannot join for now)
+INFO pg_ha_dcs::raft_dcs: Raft first bootstrap: cluster <cluster_id> exists and node <node_id> is not a member; waiting to be added; to add it, a cluster member runs `pg-ha-ctl member add --name <name> --addr <self_addr> --node-id <node_id>`
 ```
-**This version has no `pg-ha-ctl member add`, so the node cannot be added back now.** The command in the log is how a later version adds it; running it in this version fails. In this state:
+The node uses a new ID. The old ID is still in the membership at the same address as this node, so the `member add` command in the log is refused with 409 `member_conflict` (`details.reason` is `addr_in_use`). Replacing a node at the same address needs the old member removed first, and removing members is not part of this version. In this state:
 - The node has no Raft membership: `raft_role` in `/node` is `null` and so is `cluster_id`. It does not hold the leader lock, does not become the primary and does not run `initdb` (without Raft state every DCS write fails, because there is no leader to forward to).
 - The other nodes are not affected and keep serving. The RPCs the leader sends to it carry the old ID, and the new node refuses them with 409, so it does not adopt the cluster's `cluster_id`. The refusing node logs at most one ERROR per peer per 30 seconds (`Rejected Raft RPC ... target node id mismatch`), and the sender logs one WARN per refused RPC.
 - Do not copy another node's data directory over (a repeated ID is refused). There is no way to "write the old ID back".
 
 What to do:
 1. While the remaining nodes still form a majority, the cluster keeps serving; keep this node stopped.
-2. To bring it back into the cluster, rebuild the Raft data of every node as in scenario 5 for now. Adding, removing and replacing nodes online, and changing a node's address, are not done yet (see [TODO.md](TODO.md)).
+2. To bring it back into the cluster, rebuild the Raft data of every node as in scenario 5 for now. Removing members, replacing nodes and changing a node's address are not done yet (see [TODO.md](TODO.md)). Joining a brand-new node at a new address is described in "Adding a node online".
 ### Scenario 6: Raft data-directory write failure (disk full / IO error)
 
 When persisting Raft data fails, that node's Raft stops. It does not keep treating state that was not persisted as committed. The process itself does not exit.

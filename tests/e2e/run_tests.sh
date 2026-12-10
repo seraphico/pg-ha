@@ -60,6 +60,7 @@ while [[ $# -gt 0 ]]; do
             echo "  smoke            Quick smoke test (quick_test.sh)"
             echo "  bootstrap        Cluster bootstrap tests"
             echo "  identity         Node identity: random ids, one bootstrap, ids kept across restarts (IDENT_NODES=3|5)"
+            echo "  membership       member add: a new node joins as a Raft learner, not in the default set (MEMB_NODES=3|5)"
             echo "  failover         Auto failover tests"
             echo "  failover_ttl     /failover key TTL tests"
             echo "  switchover       Manual switchover tests"
@@ -309,6 +310,7 @@ run_specific_test() {
         smoke|quick) file="quick_test.sh" ;;
         bootstrap)  file="test_bootstrap.sh" ;;
         identity)   file="test_identity.sh" ;;
+        membership) file="test_membership.sh" ;;
         failover)   file="test_failover.sh" ;;
         failover_ttl|ttl) file="test_failover_ttl.sh" ;;
         switchover) file="test_switchover.sh" ;;
@@ -329,7 +331,7 @@ run_specific_test() {
         ha_full|full) file="test_ha_full.sh" ;;
         *)
             log_fail "Unknown test: $test_name"
-            echo "Valid tests: smoke, bootstrap, identity, failover, failover_ttl, switchover, partition, pause, config, metrics, connections, rejoin, rewind_unclean, container_init, quorum_selfheal, quorum_recovery, quorum_recampaign, soak, consistency, ha_full"
+            echo "Valid tests: smoke, bootstrap, identity, membership, failover, failover_ttl, switchover, partition, pause, config, metrics, connections, rejoin, rewind_unclean, container_init, quorum_selfheal, quorum_recovery, quorum_recampaign, soak, consistency, ha_full"
             exit 1
             ;;
     esac

@@ -7,6 +7,7 @@
 //! other nodes wait and adopt the cluster id from the first Raft RPC of the
 //! leader. [`decide`] is the pure part of that rule.
 
+use pg_ha_core::membership::{AddMemberRequest, MemberOpCode, MemberOpError};
 use serde::{Deserialize, Serialize};
 
 use crate::store::NodeId;
@@ -298,6 +299,105 @@ pub fn check_cluster_id(
         }
     }
     Ok(())
+}
+
+/// What [`check_joiner`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinerVerdict {
+    /// A pristine node that waits to be added.
+    Fresh,
+    /// The node already is a learner of this cluster: the add repeats.
+    AlreadyLearner,
+}
+
+/// Judge the identify answer of the node an add is meant for.
+///
+/// An answer this build cannot read is `joiner_unreachable`. Otherwise the
+/// first difference wins: `node_id` (not the id in the request), `name`,
+/// `other_cluster` (a cluster id that is not `local_cluster_id`). A node that
+/// reports this cluster's id while `is_learner` is a repeat of an add. Last,
+/// `not_pristine`: a copied data directory or a half-finished earlier join.
+/// All of these but the first are `joiner_mismatch` with the reason in
+/// `details.reason`.
+pub fn check_joiner(
+    answer: &IdentifyResponse,
+    req: &AddMemberRequest,
+    local_cluster_id: Option<u128>,
+    is_learner: bool,
+) -> Result<JoinerVerdict, MemberOpError> {
+    let unreadable = |why: String| {
+        MemberOpError::new(
+            MemberOpCode::JoinerUnreachable,
+            format!(
+                "the node at {} gave an answer this version cannot use: {why}",
+                req.addr
+            ),
+            serde_json::json!({ "addr": req.addr }),
+        )
+    };
+    if answer.format_version != IDENTIFY_FORMAT_VERSION {
+        return Err(unreadable(format!(
+            "identify format version {}",
+            answer.format_version
+        )));
+    }
+    let peer = answer.parse(&req.addr).map_err(unreadable)?;
+    let mismatch = |reason: &str, message: String, extra: serde_json::Value| {
+        MemberOpError::with_reason(MemberOpCode::JoinerMismatch, reason, message, extra)
+    };
+    if req.node_id_value() != Some(peer.node_id) {
+        return Err(mismatch(
+            "node_id",
+            format!(
+                "the node at {} has node id {}, not {}",
+                req.addr,
+                fmt_node_id(peer.node_id),
+                req.node_id
+            ),
+            serde_json::json!({ "expected": req.node_id, "actual": fmt_node_id(peer.node_id) }),
+        ));
+    }
+    if answer.name != req.name {
+        return Err(mismatch(
+            "name",
+            format!(
+                "the node at {} is named {:?}, not {:?}",
+                req.addr, answer.name, req.name
+            ),
+            serde_json::json!({ "expected": req.name, "actual": answer.name }),
+        ));
+    }
+    if let (Some(theirs), Some(ours)) = (peer.cluster_id, local_cluster_id) {
+        if theirs != ours {
+            return Err(mismatch(
+                "other_cluster",
+                format!(
+                    "the node at {} belongs to cluster {}, not {}",
+                    req.addr,
+                    fmt_cluster_id(theirs),
+                    fmt_cluster_id(ours)
+                ),
+                serde_json::json!({
+                    "expected": fmt_cluster_id(ours),
+                    "actual": fmt_cluster_id(theirs),
+                }),
+            ));
+        }
+        if is_learner {
+            return Ok(JoinerVerdict::AlreadyLearner);
+        }
+    }
+    if !peer.pristine {
+        return Err(mismatch(
+            "not_pristine",
+            format!(
+                "the node at {} already holds Raft state; a node must start with an empty Raft data directory to be added",
+                req.addr
+            ),
+            serde_json::json!({ "addr": req.addr }),
+        ));
+    }
+    Ok(JoinerVerdict::Fresh)
 }
 
 #[cfg(test)]
