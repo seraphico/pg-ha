@@ -484,6 +484,7 @@ fn running_member(name: &str, wal: u64) -> Member {
         lineage: Some(test_lineage(1)),
         watchdog_failed: false,
         node_id: None,
+        quorum_settled: None,
     }
 }
 

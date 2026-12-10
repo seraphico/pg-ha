@@ -198,6 +198,7 @@ mod tests {
             lineage: None,
             watchdog_failed: false,
             node_id: None,
+            quorum_settled: None,
         }
     }
 

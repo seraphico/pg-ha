@@ -8,15 +8,15 @@ use std::time::Duration;
 /// The multi-node tests here run one at a time. Each runs three persistent
 /// nodes that fsync on every Raft write; run together, and next to the crash
 /// cluster tests, they slow the disk enough to miss election timeouts.
-static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(super) static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-fn test_dir(label: &str) -> PathBuf {
+pub(super) fn test_dir(label: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("pg-ha-identity-{}-{label}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     dir
 }
 
-async fn open(name: &str, dir: &Path) -> RaftDcs {
+pub(super) async fn open(name: &str, dir: &Path) -> RaftDcs {
     RaftDcs::open_persistent(
         name.into(),
         "identity".into(),
@@ -104,20 +104,25 @@ async fn node_that_never_called_initialize_accepts_replication() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
-const SCOPE_KEY: &str = "/identity/service/probe";
+pub(super) const SCOPE_KEY: &str = "/identity/service/probe";
 
-struct TestNode {
-    dcs: Arc<RaftDcs>,
-    dir: PathBuf,
-    addr: String,
+pub(super) struct TestNode {
+    pub(super) dcs: Arc<RaftDcs>,
+    pub(super) dir: PathBuf,
+    pub(super) addr: String,
     /// Configured Raft addresses, itself included, sorted.
-    configured: Vec<String>,
-    server: tokio::task::JoinHandle<()>,
+    pub(super) configured: Vec<String>,
+    pub(super) server: tokio::task::JoinHandle<()>,
 }
 
 impl TestNode {
     /// Start a node on `addr` whose configuration lists `configured`.
-    async fn start(name: &str, dir: &Path, addr: &str, configured: Vec<String>) -> TestNode {
+    pub(super) async fn start(
+        name: &str,
+        dir: &Path,
+        addr: &str,
+        configured: Vec<String>,
+    ) -> TestNode {
         let mut tries = 0;
         let listener = loop {
             match tokio::net::TcpListener::bind(addr).await {
@@ -149,7 +154,7 @@ impl TestNode {
         }
     }
 
-    fn partners(&self) -> Vec<String> {
+    pub(super) fn partners(&self) -> Vec<String> {
         self.configured
             .iter()
             .filter(|a| **a != self.addr)
@@ -164,14 +169,14 @@ impl TestNode {
     }
 
     /// Stop the node but keep the handle (its data stays where it is).
-    async fn stop_ref(&mut self) -> (PathBuf, String, Vec<String>) {
+    pub(super) async fn stop_ref(&mut self) -> (PathBuf, String, Vec<String>) {
         self.server.abort();
         let _ = (&mut self.server).await;
         let _ = self.dcs.raft().shutdown().await;
         (self.dir.clone(), self.addr.clone(), self.configured.clone())
     }
 
-    async fn stop(self) -> (PathBuf, String, Vec<String>) {
+    pub(super) async fn stop(self) -> (PathBuf, String, Vec<String>) {
         self.server.abort();
         let _ = self.server.await;
         let _ = self.dcs.raft().shutdown().await;
@@ -180,7 +185,7 @@ impl TestNode {
 }
 
 /// Free local addresses, sorted like a configuration lists them.
-async fn free_addrs(n: usize) -> Vec<String> {
+pub(super) async fn free_addrs(n: usize) -> Vec<String> {
     let mut listeners = Vec::new();
     for _ in 0..n {
         listeners.push(tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap());
@@ -193,7 +198,7 @@ async fn free_addrs(n: usize) -> Vec<String> {
     addrs
 }
 
-async fn start_three(label: &str) -> (PathBuf, Vec<TestNode>) {
+pub(super) async fn start_three(label: &str) -> (PathBuf, Vec<TestNode>) {
     let base = test_dir(label);
     let addrs = free_addrs(3).await;
     let mut nodes = Vec::new();
@@ -211,13 +216,13 @@ async fn start_three(label: &str) -> (PathBuf, Vec<TestNode>) {
     (base, nodes)
 }
 
-fn leader_of(n: &TestNode) -> Option<NodeId> {
+pub(super) fn leader_of(n: &TestNode) -> Option<NodeId> {
     n.dcs.raft().metrics().borrow().current_leader
 }
 
 /// Poll the first bootstrap like `main` does until every node sees the same
 /// leader. Returns how many nodes called `initialize`.
-async fn form_cluster(nodes: &[TestNode]) -> usize {
+pub(super) async fn form_cluster(nodes: &[TestNode]) -> usize {
     let mut initialized = 0;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     loop {
@@ -249,7 +254,7 @@ async fn form_cluster(nodes: &[TestNode]) -> usize {
     }
 }
 
-async fn put(node: &TestNode, value: &str) {
+pub(super) async fn put(node: &TestNode, value: &str) {
     let r = node
         .dcs
         .propose(Request::Set {
@@ -265,7 +270,7 @@ async fn put(node: &TestNode, value: &str) {
     assert!(matches!(r, Ok(Response::Ok { .. })), "{r:?}");
 }
 
-async fn wait_value(node: &TestNode, value: &str) {
+pub(super) async fn wait_value(node: &TestNode, value: &str) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     loop {
         if node
@@ -286,7 +291,7 @@ async fn wait_value(node: &TestNode, value: &str) {
     }
 }
 
-fn voters(n: &TestNode) -> std::collections::BTreeSet<NodeId> {
+pub(super) fn voters(n: &TestNode) -> std::collections::BTreeSet<NodeId> {
     n.dcs
         .raft()
         .metrics()
@@ -716,6 +721,7 @@ async fn touch_member_publishes_the_node_id() {
         lineage: None,
         watchdog_failed: false,
         node_id: None,
+        quorum_settled: None,
     };
     let value = serde_json::to_value(&member).unwrap();
     assert!(
@@ -1228,8 +1234,7 @@ async fn lost_data_dir_does_not_adopt_the_leaders_cluster_id_and_waits_to_be_add
     let _ = std::fs::remove_dir_all(&base);
 }
 
-/// The waiting node's log text carries the command with its own values, and
-/// says the command does not exist in this version yet.
+/// The waiting node's log text carries the command with its own values.
 #[test]
 fn waiting_node_log_text_has_the_member_add_command() {
     let text = member_add_hint("node4", "10.0.0.4:7000", "00ab12cd34ef5678");
@@ -1239,5 +1244,6 @@ fn waiting_node_log_text_has_the_member_add_command() {
         ),
         "{text}"
     );
-    assert!(text.contains("not available in this version yet"), "{text}");
+    assert!(!text.contains("not available"), "{text}");
+    assert!(!text.contains("version yet"), "{text}");
 }

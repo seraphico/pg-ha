@@ -136,8 +136,7 @@ async fn main() -> anyhow::Result<()> {
         error!("{why}");
         anyhow::bail!("{why}");
     }
-    let raft_router =
-        pg_ha_dcs::raft_router(dcs.raft().clone(), dcs.store().clone(), all_addrs.clone());
+    let raft_router = pg_ha_dcs::raft_router_with_member_ops(dcs.clone(), all_addrs.clone());
     let raft_addr: SocketAddr = match resolve_addr(&config.raft.self_addr).await {
         Some(addr) => addr,
         None => {
@@ -1281,6 +1280,7 @@ mod tests {
             lineage: None,
             watchdog_failed: false,
             node_id: None,
+            quorum_settled: None,
         }]);
         drop(tx);
         tokio::time::timeout(std::time::Duration::from_secs(5), task)
@@ -1319,6 +1319,7 @@ mod tests {
             lineage: None,
             watchdog_failed: false,
             node_id: None,
+            quorum_settled: None,
         }]);
         drop(tx);
         tokio::time::timeout(std::time::Duration::from_secs(5), task)

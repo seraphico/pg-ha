@@ -5,6 +5,7 @@
 //! - POST /raft/append — AppendEntries RPC
 //! - POST /raft/snapshot — InstallSnapshot (full snapshot transfer)
 //! - POST /raft/client-write — a write forwarded to the leader
+//! - POST /raft/member-op — a membership operation forwarded to the leader
 //! - GET /raft/identify — read-only identity exchange for the first bootstrap
 
 use std::collections::HashMap;
@@ -31,7 +32,9 @@ use crate::bootstrap::{
     parse_node_id,
 };
 use crate::network::{CLUSTER_ID_HEADER, REMOVED_PREFIX, SENDER_ID_HEADER, TARGET_ID_HEADER};
+use crate::raft_dcs::RaftDcs;
 use crate::store::{AdoptError, MemStore, NodeId, Raft, TypeConfig};
+use pg_ha_core::membership::{AddMemberRequest, MemberOpCode, MemberOpError};
 
 /// Shortest time between two server-side ERROR lines about the same peer.
 pub(crate) const REJECT_LOG_INTERVAL: Duration = Duration::from_secs(30);
@@ -96,6 +99,9 @@ pub struct RaftState {
     /// Configured Raft addresses (own included), sorted; reported by identify.
     addrs: Arc<Vec<String>>,
     rejects: Arc<RejectLog>,
+    /// The node's DCS, for the membership operations; `None` in a router
+    /// that serves Raft RPCs only.
+    dcs: Option<Arc<RaftDcs>>,
 }
 
 /// Build the axum router for Raft RPC endpoints.
@@ -120,17 +126,48 @@ pub(crate) fn raft_router_with(
     addrs: Vec<String>,
     rejects: Arc<RejectLog>,
 ) -> Router {
+    build_router(raft, store, addrs, rejects, None)
+}
+
+/// The router of [`raft_router`] plus `POST /raft/member-op`, which runs a
+/// membership operation on this node as Raft leader. A node that is not the
+/// leader answers `not_raft_leader`.
+///
+/// The route sits behind the same identity check as the Raft RPCs (target
+/// node id, cluster id, removed-sender check) and has no other
+/// authentication: the caller is a cluster member that holds a certificate
+/// the Raft port accepts, the trust `/raft/client-write` already relies on.
+/// The REST API checks the operator's credentials before it forwards.
+pub fn raft_router_with_member_ops(dcs: Arc<RaftDcs>, addrs: Vec<String>) -> Router {
+    build_router(
+        dcs.raft().clone(),
+        dcs.store().clone(),
+        addrs,
+        Arc::new(RejectLog::new(REJECT_LOG_INTERVAL)),
+        Some(dcs),
+    )
+}
+
+fn build_router(
+    raft: Arc<Raft>,
+    store: Arc<MemStore>,
+    addrs: Vec<String>,
+    rejects: Arc<RejectLog>,
+    dcs: Option<Arc<RaftDcs>>,
+) -> Router {
     let state = RaftState {
         raft,
         store,
         addrs: Arc::new(addrs),
         rejects,
+        dcs,
     };
     Router::new()
         .route("/raft/vote", post(handle_vote))
         .route("/raft/append", post(handle_append))
         .route("/raft/snapshot", post(handle_snapshot))
         .route("/raft/client-write", post(handle_client_write))
+        .route("/raft/member-op", post(handle_member_op))
         // Applies to the routes above only: identify is read-only and must
         // answer before the node belongs to a cluster, and without headers.
         .route_layer(middleware::from_fn_with_state(
@@ -386,4 +423,39 @@ async fn handle_client_write(
         )
             .into_response(),
     }
+}
+
+/// Body of `POST /raft/member-op`: the operation, tagged by `op`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub(crate) enum MemberOpRequest {
+    Add(AddMemberRequest),
+}
+
+/// Run a membership operation forwarded by another member. The answer is the
+/// leader's own: 200 with the success body, or the error's status with its
+/// `{code, message, details}` object.
+async fn handle_member_op(
+    State(state): State<RaftState>,
+    Json(req): Json<MemberOpRequest>,
+) -> Response {
+    let Some(dcs) = state.dcs.clone() else {
+        return member_op_error(MemberOpError::new(
+            MemberOpCode::DcsUnavailable,
+            "this node does not serve membership operations",
+            serde_json::Value::Null,
+        ));
+    };
+    let result = match req {
+        MemberOpRequest::Add(add) => dcs.member_add_local(&add).await,
+    };
+    match result {
+        Ok(ok) => (StatusCode::OK, Json(ok)).into_response(),
+        Err(e) => member_op_error(e),
+    }
+}
+
+fn member_op_error(e: MemberOpError) -> Response {
+    let status = StatusCode::from_u16(e.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    (status, Json(e)).into_response()
 }

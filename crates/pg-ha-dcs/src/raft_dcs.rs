@@ -19,8 +19,15 @@ use pg_ha_core::cluster::{
 use pg_ha_core::dcs::DcsAdapter;
 use pg_ha_core::error::{Error, Result};
 use pg_ha_core::history::{History, HistoryEntry};
+use pg_ha_core::membership::{
+    AddMemberRequest, MemberOpCode, MemberOpError, MemberOpOk, MembershipNode, MembershipView,
+    OUTCOME_ADDED, OUTCOME_ALREADY_MEMBER,
+};
 
-use crate::bootstrap::{Decision, LocalView, decide};
+use crate::bootstrap::{Decision, JoinerVerdict, LocalView, check_joiner, decide, fmt_node_id};
+use crate::membership::{
+    AddTarget, CATCH_UP_LAG, MetricsSummary, check_add_preconditions, check_conflicts, is_replay,
+};
 use crate::network::NetworkFactory;
 use crate::state_machine::{Request, Response, current_millis, stamp_leader_time};
 use crate::store::{MemStore, NodeId, TypeConfig};
@@ -111,6 +118,9 @@ pub struct RaftDcs {
 
     /// Whether TLS is enabled for Raft RPC
     tls_enabled: bool,
+    /// Held while this node runs a membership change as Raft leader; a second
+    /// request meanwhile is refused as `change_in_progress`.
+    membership_lock: tokio::sync::Mutex<()>,
 }
 
 impl RaftDcs {
@@ -259,6 +269,7 @@ impl RaftDcs {
             notify: Arc::new(Notify::new()),
             http_client,
             tls_enabled,
+            membership_lock: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -805,6 +816,261 @@ impl RaftDcs {
         }
     }
 }
+/// How long `member_add` waits for a Raft leader to take the request.
+const LEADER_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+/// Upper bound for the forwarded request of `member_add`.
+const FORWARD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+fn op_error(code: MemberOpCode, message: impl Into<String>) -> MemberOpError {
+    MemberOpError::new(code, message, serde_json::Value::Null)
+}
+
+fn raft_unavailable(message: impl Into<String>) -> MemberOpError {
+    op_error(MemberOpCode::RaftUnavailable, message)
+}
+
+impl RaftDcs {
+    /// `member add` on this node, which must be the Raft leader (else the
+    /// error is `not_raft_leader`). Steps, each ending the call on failure and
+    /// leaving nothing behind until `add_learner`:
+    ///
+    /// 1. linearizable read of the leadership;
+    /// 2. a repeat of an earlier add answers `already_member` (read-only, so
+    ///    a repeat after a leader change is not refused by a passing health
+    ///    condition);
+    /// 3. the health conditions, then the id / address / name conflicts;
+    /// 4. identify the joining node and compare it with the request;
+    /// 5. `add_learner` without waiting for the learner to catch up.
+    pub(crate) async fn member_add_local(
+        &self,
+        req: &AddMemberRequest,
+    ) -> std::result::Result<MemberOpOk, MemberOpError> {
+        req.validate()?;
+        let target = AddTarget::from_request(req)
+            .ok_or_else(|| op_error(MemberOpCode::InvalidRequest, "invalid request"))?;
+        let Ok(_change) = self.membership_lock.try_lock() else {
+            return Err(MemberOpError::with_reason(
+                MemberOpCode::MemberChangeRefused,
+                "change_in_progress",
+                "another membership change is running on this node",
+                serde_json::json!({}),
+            ));
+        };
+        match tokio::time::timeout(self.write_timeout(), self.raft.ensure_linearizable()).await {
+            Err(_) => return Err(raft_unavailable("the Raft leader check timed out")),
+            Ok(Ok(_)) => {}
+            Ok(Err(openraft::error::RaftError::APIError(
+                openraft::error::CheckIsLeaderError::ForwardToLeader(_),
+            ))) => {
+                return Err(op_error(
+                    MemberOpCode::NotRaftLeader,
+                    "this node is not the Raft leader",
+                ));
+            }
+            Ok(Err(e)) => return Err(raft_unavailable(format!("Raft leader check failed: {e}"))),
+        }
+        let (nodes, learners) = {
+            let metrics = self.raft.metrics().borrow().clone();
+            let membership = metrics.membership_config.membership();
+            let nodes: Vec<(NodeId, String)> = membership
+                .nodes()
+                .map(|(id, n)| (*id, n.addr.clone()))
+                .collect();
+            let learners: Vec<NodeId> = membership.learner_ids().collect();
+            (nodes, learners)
+        };
+        let cluster = self
+            .get_cluster()
+            .await
+            .map_err(|e| raft_unavailable(format!("cannot read the cluster state: {e}")))?;
+        if is_replay(&target, &nodes, &cluster.members) {
+            return Ok(self.add_reply(
+                &target,
+                OUTCOME_ALREADY_MEMBER,
+                !learners.contains(&target.node_id),
+            ));
+        }
+        check_add_preconditions(&cluster, &self.metrics_summary()).map_err(|r| r.into_error())?;
+        check_conflicts(&target, &nodes, &cluster.members, &|id| {
+            self.store.is_tombstoned(id)
+        })
+        .map_err(|r| r.into_error())?;
+        let answer = self
+            .identify_all(std::slice::from_ref(&target.addr))
+            .await
+            .pop()
+            .and_then(|(_, answer)| answer)
+            .ok_or_else(|| {
+                MemberOpError::new(
+                    MemberOpCode::JoinerUnreachable,
+                    format!(
+                        "the node at {} did not answer /raft/identify within 2 seconds; \
+                         is it running and does its partner_addrs list the cluster?",
+                        target.addr
+                    ),
+                    serde_json::json!({ "addr": target.addr }),
+                )
+            })?;
+        let verdict = check_joiner(
+            &answer,
+            req,
+            self.store.identity().cluster_id,
+            learners.contains(&target.node_id),
+        )?;
+        if verdict == JoinerVerdict::AlreadyLearner {
+            return Ok(self.add_reply(&target, OUTCOME_ALREADY_MEMBER, false));
+        }
+        let added = tokio::time::timeout(
+            self.write_timeout(),
+            self.raft
+                .add_learner(target.node_id, BasicNode::new(&target.addr), false),
+        )
+        .await;
+        match added {
+            Err(_) => Err(raft_unavailable("adding the learner timed out")),
+            Ok(Ok(_)) => {
+                info!(
+                    node_id = %fmt_node_id(target.node_id),
+                    name = %target.name,
+                    addr = %target.addr,
+                    "Added Raft learner"
+                );
+                Ok(self.add_reply(&target, OUTCOME_ADDED, false))
+            }
+            Ok(Err(openraft::error::RaftError::APIError(
+                openraft::error::ClientWriteError::ChangeMembershipError(
+                    openraft::error::ChangeMembershipError::InProgress(_),
+                ),
+            ))) => Err(MemberOpError::with_reason(
+                MemberOpCode::MemberChangeRefused,
+                "change_in_progress",
+                "a membership change is still in progress",
+                serde_json::json!({}),
+            )),
+            Ok(Err(openraft::error::RaftError::APIError(
+                openraft::error::ClientWriteError::ForwardToLeader(_),
+            ))) => Err(op_error(
+                MemberOpCode::NotRaftLeader,
+                "this node is not the Raft leader",
+            )),
+            Ok(Err(e)) => Err(raft_unavailable(format!("adding the learner failed: {e}"))),
+        }
+    }
+
+    fn add_reply(&self, target: &AddTarget, outcome: &str, voter: bool) -> MemberOpOk {
+        let role = if voter { "voter" } else { "learner" };
+        MemberOpOk {
+            code: outcome.to_string(),
+            message: if outcome == OUTCOME_ADDED {
+                format!(
+                    "node {} added as a learner; it becomes a voter only when promoted",
+                    target.name
+                )
+            } else {
+                format!("node {} is already a {role}", target.name)
+            },
+            node_id: Some(fmt_node_id(target.node_id)),
+            name: Some(target.name.clone()),
+            addr: Some(target.addr.clone()),
+            role: Some(role.to_string()),
+            change: None,
+            notices: Vec::new(),
+        }
+    }
+
+    /// The facts about the Raft group that `check_add_preconditions` reads.
+    fn metrics_summary(&self) -> MetricsSummary {
+        let metrics = self.raft.metrics().borrow().clone();
+        let membership = metrics.membership_config.membership();
+        let last = metrics.last_log_index.unwrap_or(0);
+        let voters = membership
+            .voter_ids()
+            .map(|id| {
+                let lag = if id == metrics.id {
+                    Some(0)
+                } else {
+                    metrics
+                        .replication
+                        .as_ref()
+                        .and_then(|r| r.get(&id))
+                        .and_then(|matched| matched.as_ref())
+                        .map(|m| last.saturating_sub(m.index))
+                };
+                (id, lag)
+            })
+            .collect();
+        MetricsSummary {
+            joint: membership.get_joint_config().len() > 1,
+            voters,
+            node_count: membership.nodes().count(),
+        }
+    }
+
+    /// `scheme://host:port` of the Raft node `id`, from the current
+    /// membership.
+    fn leader_base_url(&self, id: NodeId) -> Option<String> {
+        let metrics = self.raft.metrics().borrow().clone();
+        let addr = metrics
+            .membership_config
+            .membership()
+            .nodes()
+            .find(|(n, _)| **n == id)
+            .map(|(_, node)| node.addr.clone())?;
+        Some(if addr.starts_with("http") {
+            addr
+        } else if self.tls_enabled {
+            format!("https://{addr}")
+        } else {
+            format!("http://{addr}")
+        })
+    }
+
+    /// Send `member add` to the Raft leader `leader_id` and return its answer
+    /// unchanged. A leader that cannot be reached, does not answer within
+    /// 15 seconds or answers something unreadable is `raft_unavailable`; the
+    /// caller may repeat the add, which is idempotent.
+    async fn forward_member_add(
+        &self,
+        leader_id: NodeId,
+        req: &AddMemberRequest,
+    ) -> std::result::Result<MemberOpOk, MemberOpError> {
+        let Some(base) = self.leader_base_url(leader_id) else {
+            return Err(op_error(
+                MemberOpCode::NotRaftLeader,
+                "the Raft leader's address is not known",
+            ));
+        };
+        let body = crate::raft_server::MemberOpRequest::Add(req.clone());
+        let resp = crate::network::with_identity_headers(
+            self.http_client.post(format!("{base}/raft/member-op")),
+            Some(&self.store),
+            leader_id,
+        )
+        .timeout(FORWARD_TIMEOUT)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| raft_unavailable(format!("cannot reach the Raft leader: {e}")))?;
+        let status = resp.status();
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| raft_unavailable(format!("cannot read the Raft leader's answer: {e}")))?;
+        if status.is_success() {
+            serde_json::from_str::<MemberOpOk>(&text).map_err(|e| {
+                raft_unavailable(format!("unreadable answer from the Raft leader: {e}"))
+            })
+        } else {
+            match serde_json::from_str::<MemberOpError>(&text) {
+                Ok(e) => Err(e),
+                Err(_) => Err(raft_unavailable(format!(
+                    "the Raft leader refused the request ({status}): {text}"
+                ))),
+            }
+        }
+    }
+}
+
 /// Pause between write attempts while no Raft leader accepts the write.
 const FORWARD_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
 /// Result of one write attempt in `propose_unbounded`.
@@ -841,13 +1107,11 @@ fn repeat_is_harmless(request: &Request) -> bool {
 /// follower in the majority hears a heartbeat every 500 ms; past this bound
 /// the majority has elected another leader or this leader is cut off.
 const QUORUM_ACK_MAX_MS: u64 = 3000;
-/// The log text for a node that waits to be added. `member add` does not
-/// exist in this version, so the text says so; drop the last sentence when it
-/// does.
+/// The log text for a node that waits to be added: the command a cluster
+/// member runs, with this node's name, address and node id.
 fn member_add_hint(name: &str, self_addr: &str, node_id: &str) -> String {
     format!(
-        "to add it, a cluster member runs `pg-ha-ctl member add --name {name} --addr {self_addr} --node-id {node_id}` \
-         (that command is not available in this version yet, so the node cannot join for now)"
+        "to add it, a cluster member runs `pg-ha-ctl member add --name {name} --addr {self_addr} --node-id {node_id}`"
     )
 }
 /// How a node stands towards the Raft leader, for [`raft_quorum_confirmed`].
@@ -931,6 +1195,7 @@ impl DcsAdapter for RaftDcs {
                     lineage: None,
                     watchdog_failed: false,
                     node_id: None,
+                    quorum_settled: None,
                 });
             }
         }
@@ -1259,6 +1524,109 @@ impl DcsAdapter for RaftDcs {
 
     fn loop_wait(&self) -> u64 {
         self.loop_wait
+    }
+    async fn member_add(
+        &self,
+        req: &AddMemberRequest,
+    ) -> std::result::Result<MemberOpOk, MemberOpError> {
+        let deadline = tokio::time::Instant::now() + LEADER_WAIT;
+        loop {
+            let (is_leader, leader) = {
+                let metrics = self.raft.metrics().borrow().clone();
+                (
+                    metrics.state == openraft::ServerState::Leader,
+                    metrics.current_leader,
+                )
+            };
+            let outcome = if is_leader {
+                Some(self.member_add_local(req).await)
+            } else if let Some(leader_id) = leader {
+                Some(self.forward_member_add(leader_id, req).await)
+            } else {
+                None
+            };
+            match outcome {
+                Some(Err(e)) if e.code == MemberOpCode::NotRaftLeader => {}
+                Some(result) => return result,
+                None => {}
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(MemberOpError::new(
+                    MemberOpCode::NoRaftLeader,
+                    "no Raft leader could take the request within 5 seconds",
+                    serde_json::Value::Null,
+                ));
+            }
+            tokio::time::sleep(FORWARD_RETRY_INTERVAL).await;
+        }
+    }
+    async fn membership_view(&self) -> Option<MembershipView> {
+        let metrics = self.raft.metrics().borrow().clone();
+        let membership = metrics.membership_config.membership();
+        let is_leader = metrics.state == openraft::ServerState::Leader;
+        let last = metrics.last_log_index.unwrap_or(0);
+        let records: Vec<Member> = self
+            .store
+            .get_prefix(&self.members_path())
+            .await
+            .values()
+            .filter_map(|e| serde_json::from_str::<Member>(&e.value).ok())
+            .collect();
+        let voter_ids: std::collections::BTreeSet<NodeId> = membership.voter_ids().collect();
+        let mut nodes = Vec::new();
+        for (id, node) in membership.nodes() {
+            let hex = fmt_node_id(*id);
+            let name = records
+                .iter()
+                .find(|m| m.node_id.as_deref() == Some(hex.as_str()))
+                .map(|m| m.name.clone());
+            let lag = is_leader.then(|| {
+                if *id == metrics.id {
+                    Some(0)
+                } else {
+                    metrics
+                        .replication
+                        .as_ref()
+                        .and_then(|r| r.get(id))
+                        .and_then(|matched| matched.as_ref())
+                        .map(|m| last.saturating_sub(m.index))
+                }
+            });
+            let lag = lag.flatten();
+            nodes.push(MembershipNode {
+                node_id: hex,
+                addr: node.addr.clone(),
+                name,
+                role: if voter_ids.contains(id) {
+                    "voter"
+                } else {
+                    "learner"
+                }
+                .to_string(),
+                caught_up: is_leader.then(|| lag.is_some_and(|l| l <= CATCH_UP_LAG)),
+                lag_entries: lag,
+            });
+        }
+        let voters: Vec<String> = voter_ids.iter().map(|id| fmt_node_id(*id)).collect();
+        let learners: Vec<String> = membership
+            .learner_ids()
+            .map(fmt_node_id)
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let mut notices = Vec::new();
+        if !voters.is_empty() && voters.len().is_multiple_of(2) {
+            notices.push("even_voter_count".to_string());
+        }
+        Some(MembershipView {
+            raft_leader: metrics.current_leader.map(fmt_node_id),
+            voters,
+            learners,
+            joint: membership.get_joint_config().len() > 1,
+            nodes,
+            change: None,
+            notices,
+        })
     }
     fn node_identity(&self) -> Option<pg_ha_core::dcs::NodeIdentityInfo> {
         let id = self.store.identity();
@@ -2149,5 +2517,7 @@ mod tests {
 mod crash_cluster_tests;
 #[cfg(test)]
 mod identity_tests;
+#[cfg(test)]
+mod member_add_tests;
 #[cfg(test)]
 mod membership_tests;

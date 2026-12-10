@@ -418,3 +418,87 @@ async fn the_stall_error_is_logged_once_per_interval_for_q_at_least_v_or_a_stall
     assert_eq!(count(), 4);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ─────────── quorum_settled in the member record ───────────
+async fn published(ha: &Ha, dcs: &MockDcs) -> serde_json::Value {
+    ha.touch_member().await.unwrap();
+    dcs.last_member_data.lock().unwrap().clone().unwrap()
+}
+#[tokio::test]
+async fn primary_publishes_quorum_settled_for_a_quorum_sync_with_known_n() {
+    for (q, n, settled) in [(1, 1, true), (2, 1, false), (0, 2, true), (1, 0, false)] {
+        let (mut ha, dir, _tx, dcs) = leader_ha(
+            "settled-pub",
+            SynchronousMode::Quorum,
+            three([true, true]),
+            Some(sync_of("node2,node3", q, SyncKind::Quorum)),
+        );
+        ha.quorum_exec.set_observed_n_for_test(Some(n));
+        let data = published(&ha, &dcs).await;
+        assert_eq!(
+            data["quorum_settled"],
+            serde_json::json!(settled),
+            "q={q} n={n}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+#[tokio::test]
+async fn quorum_settled_is_absent_without_a_leading_quorum_executor_and_known_n() {
+    // n unknown.
+    let (ha, dir, _tx, dcs) = leader_ha(
+        "settled-no-n",
+        SynchronousMode::Quorum,
+        three([true, true]),
+        Some(sync_of("node2,node3", 1, SyncKind::Quorum)),
+    );
+    assert!(published(&ha, &dcs).await.get("quorum_settled").is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+    // Not the leader: the observed n is not ours.
+    let (mut ha, dir, _tx, dcs) = leader_ha(
+        "settled-follower",
+        SynchronousMode::Quorum,
+        three([true, true]),
+        Some(sync_of("node2,node3", 1, SyncKind::Quorum)),
+    );
+    ha.quorum_exec.set_observed_n_for_test(Some(1));
+    ha.is_leader = false;
+    assert!(published(&ha, &dcs).await.get("quorum_settled").is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+    // A priority /sync is not a quorum one.
+    let (mut ha, dir, _tx, dcs) = leader_ha(
+        "settled-priority",
+        SynchronousMode::Quorum,
+        three([true, true]),
+        Some(sync_of("node2,node3", 1, SyncKind::Priority)),
+    );
+    ha.quorum_exec.set_observed_n_for_test(Some(1));
+    assert!(published(&ha, &dcs).await.get("quorum_settled").is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+    // No /sync at all.
+    let (mut ha, dir, _tx, dcs) = leader_ha(
+        "settled-none",
+        SynchronousMode::Quorum,
+        three([true, true]),
+        None,
+    );
+    ha.quorum_exec.set_observed_n_for_test(Some(1));
+    assert!(published(&ha, &dcs).await.get("quorum_settled").is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+#[test]
+fn member_record_quorum_settled_round_trips_and_old_records_read_as_none() {
+    let old = r#"{"name":"n","conn_url":"","api_url":"","state":"running","role":"primary"}"#;
+    let member: Member = serde_json::from_str(old).unwrap();
+    assert_eq!(member.quorum_settled, None);
+    // None is not written, so an old reader sees the record it always saw.
+    assert!(
+        serde_json::to_value(&member)
+            .unwrap()
+            .get("quorum_settled")
+            .is_none()
+    );
+    let with = r#"{"name":"n","conn_url":"","api_url":"","state":"running","role":"primary","quorum_settled":false}"#;
+    let member: Member = serde_json::from_str(with).unwrap();
+    assert_eq!(member.quorum_settled, Some(false));
+}

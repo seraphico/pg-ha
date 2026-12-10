@@ -22,6 +22,7 @@ pub mod error;
 pub mod ha;
 pub mod history;
 pub mod live_wal;
+pub mod membership;
 pub mod peer_http;
 pub(crate) mod pg_conn;
 pub mod postgresql;
@@ -50,6 +51,9 @@ pub use error::{Error, Result};
 pub use ha::{ApiSnapshot, CommandSender, CycleResult, Ha, ShutdownOutcome, StatePublisher};
 pub use history::{History, HistoryEntry, HistoryEventType};
 pub use live_wal::{LiveWalProbe, VoteFencer};
+pub use membership::{
+    AddMemberRequest, MemberOpCode, MemberOpError, MemberOpOk, MembershipNode, MembershipView,
+};
 pub use postgresql::{PgLiveWalProbe, PgState, Postgresql, WalStatus, format_lsn, parse_lsn};
 pub use standby_cluster::{StandbyCluster, StandbyClusterConfig};
 pub use synchronous_mode::SynchronousMode;
