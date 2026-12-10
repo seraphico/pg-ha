@@ -1,6 +1,11 @@
 //! Management/command handlers for the router.
 
-use axum::{Json, extract::State, http::StatusCode, response::IntoResponse};
+use axum::{
+    Json,
+    extract::{Path, State},
+    http::StatusCode,
+    response::IntoResponse,
+};
 use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::mpsc;
@@ -294,6 +299,39 @@ pub(crate) async fn post_member(
     dcs.member_add(&req).await.map(Json).map_err(member_error)
 }
 
+/// POST /member/{node_id}/promote — make a learner a voting member.
+///
+/// The id is checked here; the DCS runs the checks that need the cluster
+/// state on the Raft leader. Repeating the call after an interruption
+/// completes the change.
+pub(crate) async fn post_member_promote(
+    State(state): State<RouterState>,
+    Path(node_id): Path<String>,
+) -> Result<Json<pg_ha_core::MemberOpOk>, ApiError> {
+    if pg_ha_core::membership::parse_node_id_hex(&node_id).is_none() {
+        return Err(member_error(pg_ha_core::MemberOpError::new(
+            pg_ha_core::MemberOpCode::InvalidRequest,
+            "node_id must be 16 hexadecimal digits and not zero",
+            json!({ "field": "node_id" }),
+        )));
+    }
+    let Some(dcs) = state.app.dcs() else {
+        return Err(ApiError::dcs_unavailable("DCS not available"));
+    };
+    dcs.member_promote(&node_id)
+        .await
+        .map(Json)
+        .map_err(member_error)
+}
+/// DELETE /membership/change — roll back an interrupted promote.
+pub(crate) async fn delete_membership_change(
+    State(state): State<RouterState>,
+) -> Result<Json<pg_ha_core::MemberOpOk>, ApiError> {
+    let Some(dcs) = state.app.dcs() else {
+        return Err(ApiError::dcs_unavailable("DCS not available"));
+    };
+    dcs.member_cancel().await.map(Json).map_err(member_error)
+}
 fn member_error(err: pg_ha_core::MemberOpError) -> ApiError {
     let status = StatusCode::from_u16(err.http_status()).unwrap_or(StatusCode::BAD_GATEWAY);
     ApiError::new(status, err.code.as_str(), err.message).with_details(err.details)

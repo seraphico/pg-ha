@@ -45,12 +45,7 @@ impl AddMemberRequest {
 
     /// The node id as a number; `None` unless it is 16 hex digits and not 0.
     pub fn node_id_value(&self) -> Option<u64> {
-        if self.node_id.len() != 16 || !self.node_id.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return None;
-        }
-        u64::from_str_radix(&self.node_id, 16)
-            .ok()
-            .filter(|id| *id != 0)
+        parse_node_id_hex(&self.node_id)
     }
 }
 
@@ -98,6 +93,13 @@ fn check_addr(addr: &str) -> Result<(), &'static str> {
     }
 }
 
+/// A node id as written in URLs and logs: 16 hex digits, not zero.
+pub fn parse_node_id_hex(text: &str) -> Option<u64> {
+    if text.len() != 16 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u64::from_str_radix(text, 16).ok().filter(|id| *id != 0)
+}
 /// The address in the form used to compare two addresses: the host is
 /// case-insensitive, the port is not changed. No name resolution happens, so
 /// an IP address and a name for the same machine stay different.
@@ -131,10 +133,17 @@ pub enum MemberOpCode {
     NotRaftLeader,
     /// This DCS has no membership operations.
     DcsUnavailable,
+    /// The node asked for is not in the Raft membership.
+    MemberNotFound,
+    /// The membership is in a joint configuration after an interrupted
+    /// change; repeating the operation completes it.
+    MembershipJoint,
+    /// The change cannot be undone any more.
+    ChangePastPointOfNoReturn,
 }
 
 impl MemberOpCode {
-    pub const ALL: [MemberOpCode; 9] = [
+    pub const ALL: [MemberOpCode; 12] = [
         Self::InvalidRequest,
         Self::MemberChangeRefused,
         Self::MemberConflict,
@@ -144,6 +153,9 @@ impl MemberOpCode {
         Self::RaftUnavailable,
         Self::NotRaftLeader,
         Self::DcsUnavailable,
+        Self::MemberNotFound,
+        Self::MembershipJoint,
+        Self::ChangePastPointOfNoReturn,
     ];
 
     pub fn as_str(&self) -> &'static str {
@@ -157,6 +169,9 @@ impl MemberOpCode {
             Self::RaftUnavailable => "raft_unavailable",
             Self::NotRaftLeader => "not_raft_leader",
             Self::DcsUnavailable => "dcs_unavailable",
+            Self::MemberNotFound => "member_not_found",
+            Self::MembershipJoint => "membership_joint",
+            Self::ChangePastPointOfNoReturn => "change_past_point_of_no_return",
         }
     }
 
@@ -164,12 +179,17 @@ impl MemberOpCode {
     pub fn http_status(&self) -> u16 {
         match self {
             Self::InvalidRequest => 400,
-            Self::MemberChangeRefused | Self::MemberConflict | Self::JoinerMismatch => 409,
+            Self::MemberChangeRefused
+            | Self::MemberConflict
+            | Self::JoinerMismatch
+            | Self::ChangePastPointOfNoReturn => 409,
+            Self::MemberNotFound => 404,
             Self::JoinerUnreachable => 502,
             Self::NoRaftLeader
             | Self::RaftUnavailable
             | Self::NotRaftLeader
-            | Self::DcsUnavailable => 503,
+            | Self::DcsUnavailable
+            | Self::MembershipJoint => 503,
         }
     }
 }
@@ -232,10 +252,20 @@ pub const OUTCOME_ADDED: &str = "member_added";
 /// `code` of a repeated add of a node that is already a member.
 pub const OUTCOME_ALREADY_MEMBER: &str = "already_member";
 
+/// `code` of a promote that made a learner a voting member.
+pub const OUTCOME_PROMOTED: &str = "member_promoted";
+/// `code` of a promote of a node that already votes.
+pub const OUTCOME_ALREADY_VOTER: &str = "already_voter";
+/// `code` of a cancelled joint configuration.
+pub const OUTCOME_CHANGE_CANCELLED: &str = "change_cancelled";
+/// Notice: the voting members are an even number.
+pub const NOTICE_EVEN_VOTER_COUNT: &str = "even_voter_count";
 /// Success body of a membership operation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MemberOpOk {
-    /// What happened: [`OUTCOME_ADDED`] or [`OUTCOME_ALREADY_MEMBER`].
+    /// What happened: [`OUTCOME_ADDED`], [`OUTCOME_ALREADY_MEMBER`],
+    /// [`OUTCOME_PROMOTED`], [`OUTCOME_ALREADY_VOTER`] or
+    /// [`OUTCOME_CHANGE_CANCELLED`].
     pub code: String,
     pub message: String,
     pub node_id: Option<String>,
@@ -257,7 +287,7 @@ pub struct MembershipView {
     /// The membership is in a joint configuration.
     pub joint: bool,
     pub nodes: Vec<MembershipNode>,
-    /// The change in progress; none exists yet.
+    /// The change in progress: a joint configuration, or none.
     pub change: Option<Value>,
     pub notices: Vec<String>,
 }

@@ -141,6 +141,13 @@ fn code_strings_and_statuses_are_fixed() {
         (MemberOpCode::RaftUnavailable, "raft_unavailable", 503),
         (MemberOpCode::NotRaftLeader, "not_raft_leader", 503),
         (MemberOpCode::DcsUnavailable, "dcs_unavailable", 503),
+        (MemberOpCode::MemberNotFound, "member_not_found", 404),
+        (MemberOpCode::MembershipJoint, "membership_joint", 503),
+        (
+            MemberOpCode::ChangePastPointOfNoReturn,
+            "change_past_point_of_no_return",
+            409,
+        ),
     ];
     assert_eq!(table.len(), MemberOpCode::ALL.len());
     for (code, text, status) in table {

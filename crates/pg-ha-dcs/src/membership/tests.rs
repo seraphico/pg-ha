@@ -544,3 +544,230 @@ fn an_answer_this_build_cannot_read_is_unreachable() {
         MemberOpCode::JoinerUnreachable
     );
 }
+fn set(ids: &[NodeId]) -> BTreeSet<NodeId> {
+    ids.iter().copied().collect()
+}
+/// Three voters and the learner `NEW`.
+fn uniform() -> MembershipState {
+    MembershipState {
+        nodes: set(&[A, B, C, NEW]),
+        configs: vec![set(&[A, B, C])],
+        committed: true,
+    }
+}
+/// The joint step of promoting `NEW`.
+fn joint() -> MembershipState {
+    MembershipState {
+        configs: vec![set(&[A, B, C]), set(&[A, B, C, NEW])],
+        ..uniform()
+    }
+}
+fn plan_reason(r: Result<PromotePlan, Refusal>) -> (MemberOpCode, &'static str) {
+    let e = r.unwrap_err();
+    (e.code, e.reason)
+}
+#[test]
+fn promote_of_a_learner_starts_and_of_a_voter_is_a_repeat() {
+    assert_eq!(plan_promote(NEW, &uniform()), Ok(PromotePlan::Start));
+    assert_eq!(plan_promote(A, &uniform()), Ok(PromotePlan::AlreadyVoter));
+}
+#[test]
+fn promote_of_an_unknown_node_is_not_found() {
+    assert_eq!(
+        plan_reason(plan_promote(0x99, &uniform())),
+        (MemberOpCode::MemberNotFound, "not_a_member")
+    );
+}
+#[test]
+fn promote_waits_for_an_uncommitted_configuration() {
+    for state in [uniform(), joint()] {
+        let state = MembershipState {
+            committed: false,
+            ..state
+        };
+        for target in [NEW, A] {
+            assert_eq!(
+                plan_reason(plan_promote(target, &state)),
+                (MemberOpCode::MemberChangeRefused, "change_in_progress"),
+                "{state:?} {target}"
+            );
+        }
+    }
+}
+#[test]
+fn promote_during_its_own_joint_configuration_completes_it() {
+    // The target already votes in the union, so a repeat must not read as
+    // `already_voter`.
+    assert_eq!(plan_promote(NEW, &joint()), Ok(PromotePlan::CompleteJoint));
+}
+#[test]
+fn promote_of_another_node_during_a_joint_configuration_is_refused() {
+    let mut state = joint();
+    state.nodes.insert(0x0e);
+    let r = plan_promote(0x0e, &state).unwrap_err();
+    assert_eq!(
+        (r.code, r.reason),
+        (MemberOpCode::MemberChangeRefused, "change_in_progress")
+    );
+    assert_eq!(r.details["joint_target"], fmt_node_id(NEW));
+    // An old voter is not the target either.
+    assert_eq!(
+        plan_reason(plan_promote(A, &state)),
+        (MemberOpCode::MemberChangeRefused, "change_in_progress")
+    );
+}
+#[test]
+fn joint_shapes_other_than_a_promote_are_not_completed() {
+    // A removal: the new set is a subset of the old one.
+    let removal = MembershipState {
+        configs: vec![set(&[A, B, C, NEW]), set(&[A, B, C])],
+        ..uniform()
+    };
+    assert_eq!(removal.promote_target(), None);
+    assert_eq!(
+        plan_reason(plan_promote(NEW, &removal)),
+        (MemberOpCode::MemberChangeRefused, "change_in_progress")
+    );
+    // Two ids added at once, a replacement, three sets.
+    for configs in [
+        vec![set(&[A, B]), set(&[A, B, C, NEW])],
+        vec![set(&[A, B, C]), set(&[A, B, NEW])],
+        vec![set(&[A, B, C]), set(&[A, B, C])],
+        vec![set(&[A]), set(&[A, B]), set(&[A, B, C])],
+    ] {
+        let state = MembershipState {
+            configs,
+            ..uniform()
+        };
+        assert_eq!(state.promote_target(), None, "{state:?}");
+        assert!(plan_promote(NEW, &state).is_err());
+    }
+    assert_eq!(joint().promote_target(), Some(NEW));
+    assert_eq!(uniform().promote_target(), None);
+}
+fn promote_gate(c: &Cluster, m: &MetricsSummary, lag: Option<u64>) -> &'static str {
+    check_promote_ready(c, m, NEW, lag).unwrap_err().reason
+}
+#[test]
+fn promote_gates_are_the_add_gates_without_the_member_limit() {
+    assert!(check_promote_ready(&healthy(), &metrics(), NEW, Some(0)).is_ok());
+    let mut m = metrics();
+    m.joint = true;
+    assert_eq!(promote_gate(&healthy(), &m, Some(0)), "change_in_progress");
+    let mut c = healthy();
+    c.members.retain(|m| m.name != "n3");
+    assert_eq!(promote_gate(&c, &metrics(), Some(0)), "voter_offline");
+    let mut m = metrics();
+    m.voters[1].1 = Some(101);
+    assert_eq!(promote_gate(&healthy(), &m, Some(0)), "voter_not_caught_up");
+    let mut c = healthy();
+    c.leader = None;
+    assert_eq!(promote_gate(&c, &metrics(), Some(0)), "no_primary");
+    let mut c = healthy();
+    c.config = Some(ClusterConfig {
+        version: 1,
+        data: HashMap::from([("pause".into(), json!(true))]),
+    });
+    assert_eq!(promote_gate(&c, &metrics(), Some(0)), "cluster_paused");
+    let mut c = healthy();
+    c.recovery = Some(grant());
+    assert_eq!(
+        promote_gate(&c, &metrics(), Some(0)),
+        "recovery_grant_active"
+    );
+    let mut c = healthy();
+    c.failover = Some(Failover {
+        leader: Some("n1".into()),
+        candidate: None,
+        scheduled_at: None,
+    });
+    assert_eq!(promote_gate(&c, &metrics(), Some(0)), "switchover_pending");
+    let mut c = healthy();
+    c.sync_state = Some(quorum_sync());
+    assert_eq!(promote_gate(&c, &metrics(), Some(0)), "sync_not_settled");
+    c.members[0].quorum_settled = Some(true);
+    assert!(check_promote_ready(&c, &metrics(), NEW, Some(0)).is_ok());
+    // A full cluster may still promote: the limit counts nodes, and a
+    // promote adds none. The add refuses the same state.
+    let mut m = metrics();
+    m.node_count = MEMBER_LIMIT;
+    assert!(check_promote_ready(&healthy(), &m, NEW, Some(0)).is_ok());
+    assert_eq!(
+        reason(check_add_preconditions(&healthy(), &m)),
+        "member_limit"
+    );
+}
+#[test]
+fn a_learner_more_than_100_entries_behind_is_not_caught_up() {
+    // 100 passes (the control), 101 and "no acknowledgement" do not.
+    assert!(check_promote_ready(&healthy(), &metrics(), NEW, Some(100)).is_ok());
+    let r = check_promote_ready(&healthy(), &metrics(), NEW, Some(101)).unwrap_err();
+    assert_eq!(
+        (r.code, r.reason),
+        (MemberOpCode::MemberChangeRefused, "learner_not_caught_up")
+    );
+    assert_eq!(r.details["lag_entries"], 101);
+    assert_eq!(r.details["node_id"], fmt_node_id(NEW));
+    let r = check_promote_ready(&healthy(), &metrics(), NEW, None).unwrap_err();
+    assert_eq!(r.reason, "learner_not_caught_up");
+    assert!(r.details["lag_entries"].is_null());
+    // The health gates come first.
+    let mut c = healthy();
+    c.leader = None;
+    assert_eq!(promote_gate(&c, &metrics(), None), "no_primary");
+}
+#[test]
+fn cancel_rolls_a_joint_promote_back_to_the_old_voters() {
+    let plan = plan_cancel(&joint(), &|_| false).unwrap();
+    assert_eq!(plan.old, set(&[A, B, C]));
+    assert_eq!(plan.target, NEW);
+}
+#[test]
+fn cancel_without_a_joint_configuration_is_not_found() {
+    let r = plan_cancel(&uniform(), &|_| false).unwrap_err();
+    assert_eq!(
+        (r.code, r.reason),
+        (MemberOpCode::MemberNotFound, "no_change")
+    );
+}
+#[test]
+fn cancel_is_refused_when_a_removed_node_is_involved() {
+    for removed in [A, NEW] {
+        let r = plan_cancel(&joint(), &|id| id == removed).unwrap_err();
+        assert_eq!(r.code, MemberOpCode::ChangePastPointOfNoReturn, "{removed}");
+        assert_eq!(r.details["node_id"], fmt_node_id(removed));
+    }
+    // Control: a removed id outside both sets does not matter.
+    assert!(plan_cancel(&joint(), &|id| id == 0x99).is_ok());
+    // Past the point of no return wins over the other refusals.
+    let removal = MembershipState {
+        configs: vec![set(&[A, B, C, NEW]), set(&[A, B, C])],
+        committed: false,
+        ..uniform()
+    };
+    assert_eq!(
+        plan_cancel(&removal, &|id| id == NEW).unwrap_err().code,
+        MemberOpCode::ChangePastPointOfNoReturn
+    );
+}
+#[test]
+fn cancel_waits_for_a_commit_and_refuses_other_joint_shapes() {
+    let uncommitted = MembershipState {
+        committed: false,
+        ..joint()
+    };
+    let r = plan_cancel(&uncommitted, &|_| false).unwrap_err();
+    assert_eq!(
+        (r.code, r.reason),
+        (MemberOpCode::MemberChangeRefused, "change_in_progress")
+    );
+    let removal = MembershipState {
+        configs: vec![set(&[A, B, C, NEW]), set(&[A, B, C])],
+        ..uniform()
+    };
+    let r = plan_cancel(&removal, &|_| false).unwrap_err();
+    assert_eq!(
+        (r.code, r.reason),
+        (MemberOpCode::MemberChangeRefused, "change_in_progress")
+    );
+}

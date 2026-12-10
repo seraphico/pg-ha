@@ -1,5 +1,6 @@
 #!/bin/bash
 # tests/e2e/test_membership.sh — adding a node to a running cluster (member add)
+# and promoting it to a voting member (member promote, member cancel)
 #
 # The cluster is healthy and running; new nodes (docker-compose.membership.yml:
 # join4..join6, host names node4..node6) start empty, wait to be added and join
@@ -13,6 +14,26 @@
 #     precondition) and then joins while the Raft leader is killed.
 #   5 nodes (MEMB_NODES=5): node6 joins a 5-node cluster.
 #
+# Promote (MEMB_PART=promote or promote-main, 3 nodes, a fresh cluster each):
+#   promote-main   node4 joins as a learner; a learner that is not caught up is
+#     refused (SIGSTOP + 200 writes), then promoted once it is caught up: 4
+#     voters, the notice even_voter_count, the repeat is already_voter; an old
+#     voter is killed and the DCS and a PG primary keep working (3 of 4
+#     voters); a full cluster restart keeps the 4 voters; a writer checks
+#     that no acknowledged row is lost. This is the part to run on PostgreSQL
+#     16 as well.
+#   promote        first two checks on the learner before it is promoted: a
+#     learner cut off from the network cannot get the PG lock (the others
+#     elect a primary), and a learner with the default tags is elected PG
+#     primary. Then promote-main, then a promote interrupted half way (the
+#     client gives up while the joint configuration is being committed): the
+#     state is visible in GET /cluster, the Raft leader is killed, and
+#     repeating the promote completes it; in another run DELETE
+#     /membership/change rolls it back.
+# The interruption has to hit a window of a few milliseconds; the script
+# sweeps the client timeout until the joint configuration shows. When it never
+# shows, the premise is reported as INVALID (a failure), never as a pass.
+#
 # Every refusal is preceded by proof that the same request is accepted by the
 # gates on the healthy cluster: a request with a wrong node id reaches the
 # joiner check on a healthy cluster (409 joiner_mismatch) and stops at the
@@ -25,6 +46,9 @@
 #   ./tests/e2e/run_tests.sh --no-build --no-setup membership
 # 5 nodes (docker-compose.5node.yml, started by hand):
 #   MEMB_NODES=5 ./tests/e2e/run_tests.sh --no-build --no-setup membership
+# Promote (a fresh 3-node cluster each time; make PG_VERSION=16 up for PG 16):
+#   MEMB_PART=promote ./tests/e2e/run_tests.sh --no-build --no-setup membership
+#   MEMB_PART=promote-main ./tests/e2e/run_tests.sh --no-build --no-setup membership
 #
 # The script ends with `docker compose down -v` (base file and the joiners) and
 # checks that no container, volume or network of the project is left.
@@ -32,6 +56,12 @@ set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/lib.sh"
 MEMB_NODES="${MEMB_NODES:-3}"
+MEMB_PART="${MEMB_PART:-add}"
+case "$MEMB_PART" in
+    add) ;;
+    promote | promote-main) [ "$MEMB_NODES" = 3 ] || { echo "MEMB_PART=$MEMB_PART needs MEMB_NODES=3"; exit 2; } ;;
+    *) echo "MEMB_PART must be add, promote or promote-main"; exit 2 ;;
+esac
 case "$MEMB_NODES" in
     3) CPFX=pg-ha-node; BASE_FILE=docker-compose.yml; NET=pg-ha-net ;;
     5) CPFX=pg-ha5-node; BASE_FILE=docker-compose.5node.yml; NET=pg-ha5-net ;;
@@ -139,7 +169,7 @@ live_node() {
 # answering node when none has them.
 cluster_view() {
     local n j fallback=""
-    for n in $(seq 1 "$MEMB_NODES"); do
+    for n in $(seq 1 6); do
         running "$n" || continue
         j=$(curl "${CURL_OPTS[@]}" "${REST_AUTH[@]}" -m 5 "$(nurl "$n")/cluster" 2>/dev/null)
         [ -n "$j" ] || continue
@@ -696,6 +726,356 @@ test_f9_f1() {
     return 0
 }
 
+# ---- POST /member/<id>/promote and DELETE /membership/change ----
+mreq() { # <method> <url> <path>: sets M_CODE (HTTP status) and M_BODY
+    local out
+    out=$(curl "${CURL_OPTS[@]}" "${REST_AUTH[@]}" --max-time 100 -X "$1" -w '\n%{http_code}' "$2$3" 2>/dev/null)
+    if [ -z "$out" ]; then M_CODE=000; M_BODY=""; return; fi
+    M_CODE=${out##*$'\n'}
+    M_BODY=${out%$'\n'*}
+}
+mpromote() { mreq POST "$1" "/member/$2/promote"; }   # <url> <node_id>
+mcancel() { mreq DELETE "$1" "/membership/change"; }  # <url>
+# Repeat a request until it is answered 200, for at most <timeout> seconds.
+# Answers that pass by themselves are retried: no answer, 503, and the 409
+# refusals of a cluster that is still settling after a failover or a change.
+retry_ok() { # <timeout> <command...>
+    local deadline=$((SECONDS + $1)) why
+    shift
+    while true; do
+        "$@"
+        [ "$M_CODE" = 200 ] && return 0
+        why=$(mj .details.reason)
+        case "$M_CODE:$why" in
+            000: | 503:* | 409:change_in_progress | 409:sync_not_settled | 409:voter_offline | 409:voter_not_caught_up | 409:no_primary) ;;
+            *) return 1 ;;
+        esac
+        [ $SECONDS -ge $deadline ] && return 1
+        sleep 3
+    done
+}
+# What the Raft leader's GET /cluster says about node <id>: joint (the
+# membership is joint), voter, learner, or none.
+promote_state() { # <node_id>
+    local l j
+    l=$(raft_leader_node) || { echo none; return; }
+    j=$(curl "${CURL_OPTS[@]}" "${REST_AUTH[@]}" -m 5 "$(nurl "$l")/cluster" 2>/dev/null)
+    if [ "$(printf '%s' "$j" | jq -r '.membership.joint' 2>/dev/null)" = true ]; then echo joint; return; fi
+    printf '%s' "$j" | jq -r ".membership.nodes[] | select(.node_id == \"$1\") | .role" 2>/dev/null | head -1
+}
+# Interrupt the promote of learner <node_id> half way: the client gives up
+# after <ms> milliseconds, which cancels the request on the Raft leader. Too
+# early nothing is written, too late the promote is complete; in between the
+# joint configuration is committed and stays. The timeout is swept upwards.
+# Returns 0 with the group in the joint configuration (INTR_MS is the client
+# timeout that did it), 1 when it never was (still a learner), 2 when the
+# promote went through whole.
+interrupt_promote() { # <node_id>
+    local id="$1" l url ms st round
+    l=$(raft_leader_node) || return 1
+    url=$(nurl "$l")
+    for round in 1 2 3; do
+        for ms in $(seq 4 2 200); do
+            curl "${CURL_OPTS[@]}" "${REST_AUTH[@]}" -m "0.$(printf '%03d' "$ms")" -o /dev/null -X POST "$url/member/$id/promote" 2>/dev/null
+            st=$(promote_state "$id")
+            case "$st" in
+                joint) INTR_MS=$ms; return 0 ;;
+                voter) return 2 ;;
+            esac
+        done
+    done
+    return 1
+}
+net_of() { docker inspect -f '{{range $k,$v := .NetworkSettings.Networks}}{{$k}}{{"\n"}}{{end}}' "$(cname "$1")" 2>/dev/null | head -1; }
+pg_exec() { # <n> <sql>: run inside the container (reachable even when the port mapping is gone)
+    docker exec -e PGPASSWORD="$PG_PASSWORD" "$(cname "$1")" psql -X -h 127.0.0.1 -U "$PG_USER" -d postgres -tA -c "$2" 2>/dev/null | head -1
+}
+freeze_procs() { # <n> <comm> <STOP|CONT>
+    docker exec "$(cname "$1")" sh -c "for p in /proc/[0-9]*; do [ \"\$(cat \$p/comm 2>/dev/null)\" = $2 ] && kill -$3 \"\${p#/proc/}\"; done" > /dev/null 2>&1
+}
+# Four writers, 50 config writes each: 200 Raft log entries.
+config_writes() { # <url>
+    local i w pids=()
+    for w in 0 1 2 3; do
+        for i in $(seq 1 50); do
+            curl "${CURL_OPTS[@]}" "${REST_AUTH[@]}" -m 5 -o /dev/null -X PATCH -H 'Content-Type: application/json' \
+                -d "{\"maximum_lag_on_failover\": $((1048576 + w * 50 + i))}" "$1/config"
+        done &
+        pids+=($!)
+    done
+    wait "${pids[@]}"
+    curl "${CURL_OPTS[@]}" "${REST_AUTH[@]}" -m 5 -o /dev/null -X PATCH -H 'Content-Type: application/json' -d '{"maximum_lag_on_failover": null}' "$1/config"
+}
+# Wait until node <n> is the PG primary.
+wait_primary_is() { # <n> <timeout>
+    local deadline=$((SECONDS + $2))
+    while [ $SECONDS -lt $deadline ]; do
+        [ "$(ncode "$1" primary)" = 200 ] && return 0
+        sleep 2
+    done
+    return 1
+}
+# A graceful switchover from the current primary to <n>, then wait for it.
+switchover_to() { # <n>
+    local p
+    p=$(find_primary) || return 1
+    [ "$p" = "$1" ] && return 0
+    curl "${CURL_OPTS[@]}" "${REST_AUTH[@]}" -m 20 -o /dev/null -X POST -H 'Content-Type: application/json' \
+        -d "{\"leader\":\"node$p\",\"candidate\":\"node$1\"}" "$(nurl "$p")/switchover" 2>/dev/null
+    wait_primary_is "$1" 120 && wait_ready 240
+}
+pass() { TESTS_RUN=$((TESTS_RUN + 1)); TESTS_PASSED=$((TESTS_PASSED + 1)); log_pass "$1"; }
+fail() { TESTS_RUN=$((TESTS_RUN + 1)); TESTS_FAILED=$((TESTS_FAILED + 1)); log_fail "$1"; }
+# ---- promote: setup ----
+test_p_setup() {
+    log_info "promote: PostgreSQL $(pgq "$(npg "$(find_primary)")" 'select version()')"
+    join_node 4 3 1 plain || return 1
+    ID4=$(node_id_of 4)
+    assert_eq "3" "$(mem_voters)" "promote: setup, 3 voters and the learner node4"
+    return 0
+}
+# ---- a learner cut off from the network cannot get the PG lock ----
+test_learner_partition() {
+    local p c4 ip net np deadline contacts rec
+    log_info "learner partition: node4 (a learner, default tags) is cut off, then the primary is stopped"
+    p=$(find_primary) || { invalid "learner partition: no primary"; return 1; }
+    [ "$p" != 4 ] || { invalid "learner partition: node4 is the primary"; return 1; }
+    c4=$(cname 4); ip=$(node_ip 4); net=$(net_of 4)
+    [ -n "$ip" ] && [ -n "$net" ] || { invalid "learner partition: cannot read node4's address or network"; return 1; }
+    assert_eq "t" "$(pg_exec 4 'select pg_is_in_recovery()')" "learner partition: control, node4 is a standby before the cut"
+    contacts=$(nlog_count 4 "no contact with the Raft leader")
+    docker network disconnect "$net" "$c4" > /dev/null || { invalid "learner partition: network disconnect failed"; return 1; }
+    deadline=$((SECONDS + 90))
+    while [ "$(nlog_count 4 "no contact with the Raft leader")" -le "$contacts" ] && [ $SECONDS -lt $deadline ]; do sleep 3; done
+    if [ "$(nlog_count 4 "no contact with the Raft leader")" -gt "$contacts" ]; then
+        pass "learner partition: node4 reports that it lost contact with the Raft leader"
+    else
+        invalid "learner partition: node4 never reported the loss of contact"
+    fi
+    docker stop -t 20 "$(cname "$p")" > /dev/null
+    deadline=$((SECONDS + 150)); np=""
+    while [ $SECONDS -lt $deadline ]; do
+        np=$(find_primary) && [ "$np" != "$p" ] && break
+        np=""; sleep 3
+    done
+    if [ -n "$np" ]; then
+        assert_ne "4" "$np" "learner partition: the new primary (node$np) is not the cut-off learner"
+    else
+        invalid "learner partition: the other voters elected no primary in 150 s"
+    fi
+    sleep 20
+    assert_eq "t" "$(pg_exec 4 'select pg_is_in_recovery()')" "learner partition: node4 is still a standby (it did not take the lock)"
+    [ -n "$np" ] && assert_eq "f" "$(pgq "$(npg "$np")" 'select pg_is_in_recovery()')" "learner partition: control, the new primary is not in recovery"
+    rec=$(nlog_count 4 "Promoting PostgreSQL from standby to primary")
+    assert_eq "0" "$rec" "learner partition: node4 never logged a promotion (the same line is logged when it is elected, see learner primary)"
+    docker network connect --ip "$ip" --alias node4 "$net" "$c4" > /dev/null || invalid "learner partition: reconnect failed"
+    docker start "$(cname "$p")" > /dev/null
+    wait_ready 300 || { invalid "learner partition: the cluster is not ready after the cut ended"; return 1; }
+    if wait_cloned 4 300; then pass "learner partition: node4 streams again after the cut"; else fail "learner partition: node4 did not return"; fi
+    return 0
+}
+# ---- a learner with the default tags is elected PG primary ----
+test_learner_primary() {
+    local p n frozen=() np
+    log_info "learner primary: the other voters cannot be candidates, the primary is stopped"
+    p=$(find_primary) || { invalid "learner primary: no primary"; return 1; }
+    [ "$p" != 4 ] || { invalid "learner primary: node4 is the primary already"; return 1; }
+    assert_eq "learner" "$(curl "${CURL_OPTS[@]}" -m 5 "$(nurl 4)/node" | jq -r '.raft_role')" "learner primary: node4 is a Raft learner"
+    assert_eq "false" "$(curl "${CURL_OPTS[@]}" -m 5 "$(nurl 4)/node" | jq -r '.tags.nofailover // false')" "learner primary: node4 has the default tags (no nofailover)"
+    for n in 1 2 3; do
+        [ "$n" != "$p" ] || continue
+        freeze_procs "$n" postgres STOP
+        frozen+=("$n")
+    done
+    docker stop -t 20 "$(cname "$p")" > /dev/null
+    if wait_primary_is 4 150; then
+        pass "learner primary: node4, a learner with the default tags, became the PG primary"
+    else
+        fail "learner primary: node4 did not become the primary in 150 s"
+    fi
+    assert_eq "f" "$(pgq "$(npg 4)" 'select pg_is_in_recovery()')" "learner primary: node4 accepts writes (not in recovery)"
+    assert_ne "0" "$(nlog_count 4 "Promoting PostgreSQL from standby to primary")" "learner primary: node4 logged its promotion (the line the partition check looks for)"
+    assert_eq "learner" "$(curl "${CURL_OPTS[@]}" -m 5 "$(nurl 4)/node" | jq -r '.raft_role')" "learner primary: node4 is still a learner while it is the primary"
+    pgq "$(npg 4)" 'create table if not exists memb_lp (id int)' > /dev/null
+    assert_eq "INSERT 0 1" "$(pgq "$(npg 4)" 'insert into memb_lp values (1)')" "learner primary: a write on node4 succeeds"
+    for n in "${frozen[@]}"; do freeze_procs "$n" postgres CONT; done
+    docker start "$(cname "$p")" > /dev/null
+    np=$(find_primary)
+    assert_eq "4" "$np" "learner primary: node4 is still the primary after the others resume"
+    # back to a base node as the primary (a graceful switchover)
+    sleep 20
+    if switchover_to 1; then
+        pass "learner primary: switchover back to node1 done, cluster ready"
+    else
+        invalid "learner primary: could not move the primary back to node1"
+        return 1
+    fi
+    if wait_cloned 4 300; then pass "learner primary: node4 is a streaming replica again"; else fail "learner primary: node4 is not a streaming replica again"; fi
+    return 0
+}
+# ---- main promote ----
+test_p_main() {
+    local p r l url ok deadline
+    log_info "promote: a learner that is not caught up, then the promote, on a writer's load"
+    writer_start
+    sleep 3
+    p=$(find_primary) || { invalid "promote: no primary"; return 1; }
+    assert_eq "1" "$(mem_learners)" "promote: control, node4 is a learner before the promote"
+    assert_eq "0" "$(mem '.membership.notices | length')" "promote: control, no even_voter_count notice with 3 voters"
+    # not caught up: node4's process is stopped while 200 entries are written
+    freeze_procs 4 pg-ha STOP
+    config_writes "$(nurl "$p")"
+    mpromote "$(nurl "$p")" "$ID4"
+    assert_eq "409" "$M_CODE" "promote not caught up: HTTP 409"
+    assert_eq "member_change_refused" "$(mj .code)" "promote not caught up: code member_change_refused"
+    assert_eq "learner_not_caught_up" "$(mj .details.reason)" "promote not caught up: details.reason is learner_not_caught_up"
+    assert_eq "true" "$(mj '(.details.lag_entries == null) or (.details.lag_entries > 100)')" "promote not caught up: details.lag_entries is above 100 (or unknown)"
+    assert_eq "3" "$(mem_voters)" "promote not caught up: nothing changed, 3 voters"
+    freeze_procs 4 pg-ha CONT
+    wait_caught_up node4:2380 120 || { invalid "promote: node4 never caught up after SIGCONT"; return 1; }
+    # the same request now
+    url=$(nurl "$(find_primary)")
+    retry_ok 90 mpromote "$url" "$ID4"
+    assert_eq "200" "$M_CODE" "promote: control, the same request after the catch-up gets 200"
+    assert_eq "member_promoted" "$(mj .code)" "promote: code member_promoted"
+    assert_eq "voter" "$(mj .role)" "promote: the node is a voter"
+    assert_eq "true" "$(mj '.notices | index("even_voter_count") != null')" "promote: the reply carries the even_voter_count notice"
+    assert_eq "4" "$(mem_voters)" "promote: 4 voters"
+    assert_eq "0" "$(mem_learners)" "promote: no learner left"
+    assert_eq "false" "$(mem '.membership.joint')" "promote: the configuration is not joint"
+    assert_eq "true" "$(mem '.membership.notices | index("even_voter_count") != null')" "promote: GET /cluster shows the even_voter_count notice"
+    mpromote "$(nurl 2)" "$ID4"
+    assert_eq "200" "$M_CODE" "promote repeat: a repeat gets 200"
+    assert_eq "already_voter" "$(mj .code)" "promote repeat: code already_voter"
+    r=$(curl "${CURL_OPTS[@]}" -m 5 "$(nurl 4)/node" | jq -r '.raft_role')
+    case "$r" in follower | leader) pass "promote: node4 is a Raft $r now" ;; *) fail "promote: node4's raft_role is '$r'" ;; esac
+    # an old voter is killed: 3 of 4 voters keep the DCS and a PG primary
+    p=$(find_primary); l=$(raft_leader_node) || l=""
+    if [ -n "$l" ] && [ "$l" != "$p" ] && [ "$l" -le 3 ]; then r=$l; else r=$(quiet_replica); fi
+    [ -n "$r" ] && [ "$r" -le 3 ] || { invalid "promote: no old voter that is not the primary to kill"; return 1; }
+    log_info "promote: killing old voter node$r (primary node$p)"
+    docker kill "$(cname "$r")" > /dev/null
+    sleep 5
+    ok=no; deadline=$((SECONDS + 90))
+    while [ $SECONDS -lt $deadline ]; do
+        if p=$(find_primary) && l=$(raft_leader_node) && [ "$l" != "$r" ]; then ok=yes; break; fi
+        sleep 3
+    done
+    assert_eq "yes" "$ok" "promote one voter down: a PG primary and a Raft leader exist with node$r dead"
+    url=$(nurl "$(find_primary)")
+    assert_eq "200" "$(curl "${CURL_OPTS[@]}" "${REST_AUTH[@]}" -m 10 -o /dev/null -w '%{http_code}' -X PATCH -H 'Content-Type: application/json' -d '{"maximum_lag_on_failover": 1048577}' "$url/config")" "promote one voter down: the DCS takes a write with 3 of 4 voters"
+    curl "${CURL_OPTS[@]}" "${REST_AUTH[@]}" -m 10 -o /dev/null -X PATCH -H 'Content-Type: application/json' -d '{"maximum_lag_on_failover": null}' "$url/config"
+    assert_eq "4" "$(mem_voters)" "promote one voter down: the membership still has 4 voters"
+    docker start "$(cname "$r")" > /dev/null
+    wait_ready 300 || { invalid "promote: the cluster is not ready after node$r returned"; return 1; }
+    # a full cluster restart
+    log_info "promote: stopping and starting all four nodes"
+    docker stop -t 30 "$(cname 1)" "$(cname 2)" "$(cname 3)" "$(cname 4)" > /dev/null
+    docker start "$(cname 1)" "$(cname 2)" "$(cname 3)" "$(cname 4)" > /dev/null
+    wait_ready 400 || { invalid "promote: the cluster is not ready after the full restart"; return 1; }
+    ok=no; deadline=$((SECONDS + 120))
+    while [ $SECONDS -lt $deadline ]; do
+        if [ "$(mem_voters)" = 4 ] && [ "$(mem_learners)" = 0 ]; then ok=yes; break; fi
+        sleep 3
+    done
+    assert_eq "yes" "$ok" "promote full restart: 4 voters and no learner after every node restarted (voters $(mem_voters), learners $(mem_learners))"
+    assert_eq "false" "$(mem '.membership.joint')" "promote full restart: the configuration is not joint"
+    assert_eq "$ID4" "$(node_id_of 4)" "promote full restart: node4 kept its node_id"
+    if wait_cloned 4 300; then pass "promote full restart: node4 streams again"; else fail "promote full restart: node4 does not stream"; fi
+    return 0
+}
+test_p_writer_end() {
+    [ -n "$WR_DIR" ] || return 0
+    writer_stop
+    writer_verify "promote"
+}
+# ---- a promote interrupted half way ----
+# <n> = node to promote. Sets JOINT_ID.
+reach_joint() {
+    local n="$1" id st
+    id=$(node_id_of "$n")
+    JOINT_ID="$id"
+    interrupt_promote "$id"
+    st=$?
+    case "$st" in
+        0) pass "interrupted promote: node$n's promote stopped in the joint configuration (client timeout ${INTR_MS} ms)"; return 0 ;;
+        1) invalid "interrupted promote: node$n's promote was never caught in the joint configuration (every timeout left a learner)"; return 1 ;;
+        *) invalid "interrupted promote: node$n's promote went through whole before it could be interrupted"; return 1 ;;
+    esac
+}
+test_p_joint_leader() {
+    local id leader ok=no deadline survivor v p
+    log_info "interrupted promote: node5 joins, its promote is stopped in the joint configuration, the Raft leader is killed"
+    join_node 5 4 1 plain || return 1
+    # the Raft leader must not be the PG primary: its death would lose async writes
+    leader=$(raft_leader_node) || { invalid "interrupted promote: no Raft leader"; return 1; }
+    p=$(find_primary) || { invalid "interrupted promote: no primary"; return 1; }
+    if [ "$leader" = "$p" ]; then
+        switchover_to "$(quiet_replica)" || { invalid "interrupted promote: switchover failed"; return 1; }
+    fi
+    reach_joint 5 || return 1
+    id="$JOINT_ID"
+    assert_eq "true" "$(mem '.membership.joint')" "interrupted promote: GET /cluster shows joint: true"
+    assert_eq "promote" "$(mem '.membership.change.op')" "interrupted promote: membership.change.op is promote"
+    assert_eq "$id" "$(mem '.membership.change.node_id')" "interrupted promote: membership.change names node5's id"
+    assert_eq "joint" "$(mem '.membership.change.phase')" "interrupted promote: membership.change.phase is joint"
+    # another promote is refused while the configuration is joint
+    mpromote "$(nurl 1)" "$ID4"
+    assert_eq "409" "$M_CODE" "interrupted promote: another promote is refused while the configuration is joint"
+    assert_eq "change_in_progress" "$(mj .details.reason)" "interrupted promote: details.reason is change_in_progress"
+    assert_eq "true" "$(mem '.membership.joint')" "interrupted promote: the refused promote left the joint configuration as it was"
+    leader=$(raft_leader_node) || { invalid "interrupted promote: no Raft leader"; return 1; }
+    log_info "interrupted promote: killing the Raft leader node$leader"
+    docker kill "$(cname "$leader")" > /dev/null
+    deadline=$((SECONDS + 90))
+    while [ $SECONDS -lt $deadline ]; do
+        v=$(cluster_view)
+        if [ "$(printf '%s' "$v" | jq -r '.membership.joint')" = true ] && [ -n "$(printf '%s' "$v" | jq -r '.membership.raft_leader // empty')" ]; then ok=yes; break; fi
+        sleep 2
+    done
+    assert_eq "yes" "$ok" "interrupted promote: after the leader's death the survivors still show the joint configuration"
+    survivor=$(EXCLUDE="$leader" live_node)
+    retry_ok 120 mpromote "$(nurl "$survivor")" "$id"
+    assert_eq "200" "$M_CODE" "interrupted promote: repeating the promote completes it (answer: $(mj .code))"
+    assert_eq "member_promoted" "$(mj .code)" "interrupted promote: code member_promoted"
+    assert_eq "false" "$(mem '.membership.joint')" "interrupted promote: the configuration is uniform again"
+    assert_eq "5" "$(mem_voters)" "interrupted promote: 5 voters (node$leader is down but still a voter)"
+    assert_eq "0" "$(mem_learners)" "interrupted promote: no learner left"
+    assert_eq "null" "$(mem '.membership.change')" "interrupted promote: membership.change is null again"
+    assert_eq "true" "$(mj '.notices | length == 0')" "interrupted promote: 5 voters is odd, no even_voter_count notice"
+    docker start "$(cname "$leader")" > /dev/null
+    wait_ready 300 || invalid "interrupted promote: the cluster is not ready after node$leader returned"
+    if wait_cloned 5 300; then pass "interrupted promote: node5 streams"; else fail "interrupted promote: node5 does not stream"; fi
+    return 0
+}
+test_p_joint_cancel() {
+    local id
+    log_info "interrupted promote: node6 joins, its promote is stopped in the joint configuration, then cancelled"
+    join_node 6 5 1 plain || return 1
+    mcancel "$(nurl 1)"
+    assert_eq "404" "$M_CODE" "cancel: control, nothing to cancel without a joint configuration gets 404"
+    assert_eq "member_not_found" "$(mj .code)" "cancel: code member_not_found"
+    assert_eq "no_change" "$(mj .details.reason)" "cancel: details.reason is no_change"
+    reach_joint 6 || return 1
+    id="$JOINT_ID"
+    assert_eq "true" "$(mem '.membership.joint')" "cancel: GET /cluster shows joint: true"
+    mcancel "$(nurl 2)"
+    assert_eq "200" "$M_CODE" "cancel: DELETE /membership/change gets 200 (answer: $(mj .code))"
+    assert_eq "change_cancelled" "$(mj .code)" "cancel: code change_cancelled"
+    assert_eq "learner" "$(mj .role)" "cancel: the node is a learner again"
+    assert_eq "false" "$(mem '.membership.joint')" "cancel: the configuration is uniform"
+    assert_eq "5" "$(mem_voters)" "cancel: 5 voters"
+    assert_eq "learner" "$(mem_role node6:2380)" "cancel: node6 is a learner and still listed"
+    assert_eq "1" "$(mem_count node6:2380)" "cancel: node6 is listed once"
+    mcancel "$(nurl 3)"
+    assert_eq "404" "$M_CODE" "cancel: a second cancel finds nothing (404)"
+    wait_caught_up node6:2380 120 || invalid "cancel: node6 is not caught up after the rollback"
+    retry_ok 90 mpromote "$(nurl 1)" "$id"
+    assert_eq "200" "$M_CODE" "cancel: control, node6 can be promoted after the rollback"
+    assert_eq "6" "$(mem_voters)" "cancel: 6 voters after the second promote"
+    assert_eq "true" "$(mj '.notices | index("even_voter_count") != null')" "cancel: 6 voters is even, the notice is there"
+    return 0
+}
 # ---- cleanup: everything is removed and nothing is left ----
 cleanup_all() {
     log_info "docker compose down -v (cluster and joiners)"
@@ -714,13 +1094,25 @@ cleanup_all() {
     assert_eq "0" "$left" "no network of the project is left"
 }
 
-log_section "TEST: member add ($MEMB_NODES nodes)"
+log_section "TEST: member $MEMB_PART ($MEMB_NODES nodes)"
 if test_preconditions; then
-    if [ "$MEMB_NODES" = 3 ]; then
-        test_a1 && test_f5 && test_i4 && test_a4 && test_i3 && test_refusals && test_f9_f1
-    else
-        test_a2
-    fi
+    case "$MEMB_PART" in
+        add)
+            if [ "$MEMB_NODES" = 3 ]; then
+                test_a1 && test_f5 && test_i4 && test_a4 && test_i3 && test_refusals && test_f9_f1
+            else
+                test_a2
+            fi
+            ;;
+        promote-main)
+            test_p_setup && test_p_main
+            test_p_writer_end
+            ;;
+        promote)
+            test_p_setup && test_learner_partition && test_learner_primary && test_p_main && test_p_joint_leader && test_p_joint_cancel
+            test_p_writer_end
+            ;;
+    esac
 fi
 cleanup_all
 print_results

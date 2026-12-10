@@ -13,10 +13,10 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 const MEMBERS: &str = "/service/identity/members/";
-const REMOVED_KEY: &str = "/service/identity/removed_nodes";
+pub(super) const REMOVED_KEY: &str = "/service/identity/removed_nodes";
 
 /// A node of the test cluster that serves the member-op route too.
-async fn start_node(
+pub(super) async fn start_node(
     name: &str,
     dir: &std::path::Path,
     addr: &str,
@@ -41,16 +41,16 @@ async fn start_node(
     }
 }
 
-struct Fx {
-    base: PathBuf,
-    nodes: Vec<TestNode>,
-    joiners: Vec<TestNode>,
+pub(super) struct Fx {
+    pub(super) base: PathBuf,
+    pub(super) nodes: Vec<TestNode>,
+    pub(super) joiners: Vec<TestNode>,
 }
 
 impl Fx {
     /// Three formed nodes `node0..node2`; `node0` is the PostgreSQL primary
     /// in the member records, whichever node leads Raft.
-    async fn start(label: &str) -> Fx {
+    pub(super) async fn start(label: &str) -> Fx {
         let base = test_dir(label);
         let addrs = free_addrs(3).await;
         let mut nodes = Vec::new();
@@ -75,7 +75,7 @@ impl Fx {
         fx
     }
 
-    fn leader(&self) -> &TestNode {
+    pub(super) fn leader(&self) -> &TestNode {
         let id = leader_of(&self.nodes[0]).expect("a leader");
         self.nodes
             .iter()
@@ -83,7 +83,7 @@ impl Fx {
             .expect("the leader is one of the nodes")
     }
 
-    fn follower(&self) -> &TestNode {
+    pub(super) fn follower(&self) -> &TestNode {
         let id = leader_of(&self.nodes[0]).expect("a leader");
         self.nodes
             .iter()
@@ -94,7 +94,7 @@ impl Fx {
     /// Healthy member records, the lock held by `node0` running as primary,
     /// and every voter caught up on the leader. `settled` is the
     /// `quorum_settled` the primary publishes.
-    async fn heal(&self, settled: Option<bool>) {
+    pub(super) async fn heal(&self, settled: Option<bool>) {
         for (i, n) in self.nodes.iter().enumerate() {
             let mut data = json!({
                 "name": format!("node{i}"),
@@ -135,7 +135,7 @@ impl Fx {
     }
 
     /// A pristine node that waits to be added.
-    async fn joiner(&mut self, name: &str) -> usize {
+    pub(super) async fn joiner(&mut self, name: &str) -> usize {
         let mut configured = self.nodes[0].configured.clone();
         let addr = free_addrs(1).await.remove(0);
         configured.push(addr.clone());
@@ -145,7 +145,7 @@ impl Fx {
         self.joiners.len() - 1
     }
 
-    fn request(&self, joiner: usize, name: &str) -> AddMemberRequest {
+    pub(super) fn request(&self, joiner: usize, name: &str) -> AddMemberRequest {
         let j = &self.joiners[joiner];
         AddMemberRequest {
             name: name.into(),
@@ -155,13 +155,13 @@ impl Fx {
     }
 
     /// Voters and learners as the leader sees them.
-    fn membership(&self) -> (BTreeSet<NodeId>, BTreeSet<NodeId>) {
+    pub(super) fn membership(&self) -> (BTreeSet<NodeId>, BTreeSet<NodeId>) {
         let m = self.leader().dcs.raft().metrics().borrow().clone();
         let ms = m.membership_config.membership();
         (ms.voter_ids().collect(), ms.learner_ids().collect())
     }
 
-    async fn stop(self) {
+    pub(super) async fn stop(self) {
         for n in self.joiners.into_iter().chain(self.nodes) {
             let _ = n.stop().await;
         }
@@ -169,7 +169,7 @@ impl Fx {
     }
 }
 
-async fn eventually(what: &str, mut ok: impl FnMut() -> bool) {
+pub(super) async fn eventually(what: &str, mut ok: impl FnMut() -> bool) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     while !ok() {
         assert!(tokio::time::Instant::now() < deadline, "timed out: {what}");
@@ -177,11 +177,11 @@ async fn eventually(what: &str, mut ok: impl FnMut() -> bool) {
     }
 }
 
-fn reason(e: &MemberOpError) -> &str {
+pub(super) fn reason(e: &MemberOpError) -> &str {
     e.reason().unwrap_or("")
 }
 
-fn hex(n: &TestNode) -> String {
+pub(super) fn hex(n: &TestNode) -> String {
     fmt_node_id(n.dcs.identity().node_id)
 }
 
@@ -329,7 +329,7 @@ async fn a_pristine_node_added_after_the_log_was_purged_catches_up_by_snapshot()
     fx.stop().await;
 }
 
-fn tombstone_value(ids: &[NodeId]) -> String {
+pub(super) fn tombstone_value(ids: &[NodeId]) -> String {
     let ids: Vec<String> = ids.iter().map(|i| fmt_node_id(*i)).collect();
     json!({"format_version": 1, "ids": ids}).to_string()
 }
@@ -446,7 +446,7 @@ async fn conflicts_and_joiner_checks_refuse_without_changing_the_membership() {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum Break {
+pub(super) enum Break {
     Paused,
     Switchover,
     Recovery,
@@ -478,7 +478,7 @@ fn grant() -> String {
 
 impl Fx {
     /// Put the cluster into (`on`) or out of the condition.
-    async fn set(&self, case: Break, on: bool) {
+    pub(super) async fn set(&self, case: Break, on: bool) {
         let dcs = &self.leader().dcs;
         match (case, on) {
             (Break::Paused, true) => {

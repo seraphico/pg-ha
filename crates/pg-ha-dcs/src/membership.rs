@@ -1,4 +1,4 @@
-//! The rules of `member add` as pure functions over plain data: which health
+//! The rules of `member add`, `member promote` and `member cancel` as pure functions over plain data: which health
 //! conditions refuse the change, which names collide, and whether a request
 //! repeats a node that is already a member. Nothing here touches Raft; the
 //! caller reads the membership, the member records and the metrics and passes
@@ -11,6 +11,7 @@
 use pg_ha_core::cluster::{Cluster, Member, MemberRole, MemberState, SyncKind};
 use pg_ha_core::membership::{AddMemberRequest, MemberOpCode, MemberOpError, normalize_addr};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 
 use crate::bootstrap::fmt_node_id;
 use crate::store::NodeId;
@@ -41,6 +42,14 @@ impl Refusal {
         }
     }
 
+    fn not_found(reason: &'static str, message: impl Into<String>, details: Value) -> Self {
+        Self {
+            code: MemberOpCode::MemberNotFound,
+            reason,
+            message: message.into(),
+            details,
+        }
+    }
     fn conflict(reason: &'static str, message: impl Into<String>, details: Value) -> Self {
         Self {
             code: MemberOpCode::MemberConflict,
@@ -114,6 +123,19 @@ fn running_primary(cluster: &Cluster) -> Option<&Member> {
 /// `no_primary`, `cluster_paused`, `recovery_grant_active`,
 /// `switchover_pending`, `sync_not_settled`, `member_limit`.
 pub fn check_add_preconditions(cluster: &Cluster, metrics: &MetricsSummary) -> Result<(), Refusal> {
+    check_health(cluster, metrics)?;
+    if metrics.node_count >= MEMBER_LIMIT {
+        return Err(Refusal::refused(
+            "member_limit",
+            format!("the cluster already has {MEMBER_LIMIT} nodes"),
+            json!({ "limit": MEMBER_LIMIT, "nodes": metrics.node_count }),
+        ));
+    }
+    Ok(())
+}
+/// The health gates every membership change shares, in the order of
+/// [`check_add_preconditions`] without `member_limit`.
+fn check_health(cluster: &Cluster, metrics: &MetricsSummary) -> Result<(), Refusal> {
     if metrics.joint {
         return Err(Refusal::refused(
             "change_in_progress",
@@ -189,13 +211,6 @@ pub fn check_add_preconditions(cluster: &Cluster, metrics: &MetricsSummary) -> R
             "sync_not_settled",
             "the quorum synchronous state is not settled yet",
             json!({ "quorum_settled": primary.and_then(|p| p.quorum_settled) }),
-        ));
-    }
-    if metrics.node_count >= MEMBER_LIMIT {
-        return Err(Refusal::refused(
-            "member_limit",
-            format!("the cluster already has {MEMBER_LIMIT} nodes"),
-            json!({ "limit": MEMBER_LIMIT, "nodes": metrics.node_count }),
         ));
     }
     Ok(())
@@ -285,5 +300,167 @@ pub fn is_replay(target: &AddTarget, nodes: &[(NodeId, String)], members: &[Memb
     !renamed
 }
 
+/// The Raft membership as the promote and cancel rules read it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MembershipState {
+    /// Every node: voters and learners.
+    pub nodes: BTreeSet<NodeId>,
+    /// The voter sets of the configuration: one, or two while joint (the
+    /// old set first).
+    pub configs: Vec<BTreeSet<NodeId>>,
+    /// The configuration is committed and applied.
+    pub committed: bool,
+}
+impl MembershipState {
+    pub fn is_joint(&self) -> bool {
+        self.configs.len() > 1
+    }
+    /// Voters of the configuration; during a joint configuration the voters
+    /// of both sets.
+    pub fn voters(&self) -> BTreeSet<NodeId> {
+        self.configs.iter().flatten().copied().collect()
+    }
+    /// The node a promote is adding, when the configuration is the joint step
+    /// of a promote: the old voters plus exactly one id.
+    pub fn promote_target(&self) -> Option<NodeId> {
+        let [old, new] = self.configs.as_slice() else {
+            return None;
+        };
+        if !old.is_subset(new) {
+            return None;
+        }
+        let mut added = new.difference(old);
+        match (added.next(), added.next()) {
+            (Some(id), None) => Some(*id),
+            _ => None,
+        }
+    }
+}
+/// What `member promote` has to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromotePlan {
+    /// The node already votes and the configuration is settled.
+    AlreadyVoter,
+    /// The configuration is the joint step of this very promote: finish it.
+    /// The health gates and the catch-up check do not apply any more.
+    CompleteJoint,
+    /// A learner to promote: check health and catch-up, then change.
+    Start,
+}
+fn change_in_progress(message: impl Into<String>, details: Value) -> Refusal {
+    Refusal::refused("change_in_progress", message, details)
+}
+/// Decide what a promote of `target` does, from the membership alone.
+/// Nothing is changed by a refusal.
+pub fn plan_promote(target: NodeId, state: &MembershipState) -> Result<PromotePlan, Refusal> {
+    let hex = fmt_node_id(target);
+    if !state.nodes.contains(&target) {
+        return Err(Refusal::not_found(
+            "not_a_member",
+            format!("node {hex} is not in the Raft membership; add it first"),
+            json!({ "node_id": hex }),
+        ));
+    }
+    if !state.committed {
+        return Err(change_in_progress(
+            "a membership change is still in progress",
+            json!({}),
+        ));
+    }
+    if state.is_joint() {
+        return match state.promote_target() {
+            Some(t) if t == target => Ok(PromotePlan::CompleteJoint),
+            Some(t) => Err(change_in_progress(
+                format!(
+                    "the promote of node {} is unfinished; repeat that promote or cancel it first",
+                    fmt_node_id(t)
+                ),
+                json!({ "joint_target": fmt_node_id(t) }),
+            )),
+            None => Err(change_in_progress(
+                "another membership change is in progress",
+                json!({}),
+            )),
+        };
+    }
+    if state.voters().contains(&target) {
+        Ok(PromotePlan::AlreadyVoter)
+    } else {
+        Ok(PromotePlan::Start)
+    }
+}
+/// The gates before a new promote: the health conditions of every change,
+/// then `learner_not_caught_up`. `lag` is how far the learner's matched log
+/// trails the leader's last entry; `None` while the leader has no
+/// acknowledgement from it, which also counts as not caught up.
+pub fn check_promote_ready(
+    cluster: &Cluster,
+    metrics: &MetricsSummary,
+    target: NodeId,
+    lag: Option<u64>,
+) -> Result<(), Refusal> {
+    check_health(cluster, metrics)?;
+    if lag.is_none_or(|l| l > CATCH_UP_LAG) {
+        return Err(Refusal::refused(
+            "learner_not_caught_up",
+            format!(
+                "node {} is not within {CATCH_UP_LAG} log entries of the leader yet",
+                fmt_node_id(target)
+            ),
+            json!({ "node_id": fmt_node_id(target), "lag_entries": lag }),
+        ));
+    }
+    Ok(())
+}
+/// What `member cancel` does: change the voters back to `old`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CancelPlan {
+    pub old: BTreeSet<NodeId>,
+    /// The node whose promote is rolled back.
+    pub target: NodeId,
+}
+/// Decide whether the joint configuration can be rolled back, in this order:
+/// no joint configuration (`no_change`), a removed node involved
+/// (`change_past_point_of_no_return`), not committed yet or not the joint
+/// step of a promote (`change_in_progress`).
+pub fn plan_cancel(
+    state: &MembershipState,
+    is_tombstoned: &dyn Fn(NodeId) -> bool,
+) -> Result<CancelPlan, Refusal> {
+    if !state.is_joint() {
+        return Err(Refusal::not_found(
+            "no_change",
+            "there is no membership change to cancel",
+            json!({}),
+        ));
+    }
+    if let Some(id) = state.voters().into_iter().find(|id| is_tombstoned(*id)) {
+        return Err(Refusal {
+            code: MemberOpCode::ChangePastPointOfNoReturn,
+            reason: "removed_node_involved",
+            message: format!(
+                "node {} was removed from this cluster; the change can only be completed",
+                fmt_node_id(id)
+            ),
+            details: json!({ "node_id": fmt_node_id(id) }),
+        });
+    }
+    if !state.committed {
+        return Err(change_in_progress(
+            "a membership change is still in progress",
+            json!({}),
+        ));
+    }
+    match state.promote_target() {
+        Some(target) => Ok(CancelPlan {
+            old: state.configs[0].clone(),
+            target,
+        }),
+        None => Err(change_in_progress(
+            "the joint configuration is not the step of a promote; only a promote can be cancelled",
+            json!({}),
+        )),
+    }
+}
 #[cfg(test)]
 mod tests;

@@ -1779,6 +1779,52 @@ mod tests {
             })?;
         }
 
+        /// Property: a joint membership (the step between two uniform ones, as a
+        /// promote leaves it) survives persist → reload with both voter sets,
+        /// their order and the node map.
+        #[test]
+        fn joint_membership_roundtrip(
+            last_applied_index in 1u64..=500,
+            leader_id in arb_node_id(),
+            old_ids in prop::collection::btree_set(1u64..=10, 1..=4),
+            added in 11u64..=20,
+        ) {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            rt.block_on(async {
+                let tmp_dir = tempdir();
+                let last_applied_log = Some(LogId::new(
+                    openraft::CommittedLeaderId::new(1, leader_id),
+                    last_applied_index,
+                ));
+                let mut new_ids = old_ids.clone();
+                new_ids.insert(added);
+                let nodes: BTreeMap<NodeId, BasicNode> = new_ids.iter()
+                    .map(|&id| (id, BasicNode { addr: format!("10.0.0.{}:2380", id) }))
+                    .collect();
+                let membership = openraft::Membership::new(
+                    vec![old_ids.clone(), new_ids.clone()],
+                    nodes.clone(),
+                );
+                let stored_membership = StoredMembership::new(last_applied_log, membership);
+                let store = open_store(tmp_dir.clone());
+                {
+                    let mut inner = store.inner.write().await;
+                    inner.last_applied_log = last_applied_log;
+                    inner.last_membership = stored_membership.clone();
+                    store.persist_membership(&inner).await.expect("persist failed");
+                }
+                let reloaded = open_store(tmp_dir);
+                let inner = reloaded.inner.read().await;
+                let got = inner.last_membership.membership();
+                prop_assert_eq!(got.get_joint_config(), &vec![old_ids, new_ids]);
+                prop_assert_eq!(got.nodes().count(), nodes.len());
+                prop_assert_eq!(
+                    inner.last_membership.log_id(),
+                    stored_membership.log_id()
+                );
+                Ok(())
+            })?;
+        }
         /// Property: full state round-trip (all 4 files) preserves complete store state
         #[test]
         fn full_state_roundtrip(

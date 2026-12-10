@@ -103,6 +103,29 @@ pub trait DcsAdapter: Send + Sync {
             serde_json::Value::Null,
         ))
     }
+    /// Make the non-voting member `node_id` (16 hex digits) a voting member.
+    /// Any node accepts the call. Repeating it after an interruption
+    /// completes the change.
+    async fn member_promote(
+        &self,
+        node_id: &str,
+    ) -> std::result::Result<MemberOpOk, MemberOpError> {
+        let _ = node_id;
+        Err(MemberOpError::new(
+            MemberOpCode::DcsUnavailable,
+            "this DCS does not support membership changes",
+            serde_json::Value::Null,
+        ))
+    }
+    /// Roll back an interrupted promote (a joint configuration) so that the
+    /// node is a non-voting member again. Any node accepts the call.
+    async fn member_cancel(&self) -> std::result::Result<MemberOpOk, MemberOpError> {
+        Err(MemberOpError::new(
+            MemberOpCode::DcsUnavailable,
+            "this DCS does not support membership changes",
+            serde_json::Value::Null,
+        ))
+    }
     /// The consensus group's membership for `GET /cluster`. None for adapters
     /// without one.
     async fn membership_view(&self) -> Option<MembershipView> {
