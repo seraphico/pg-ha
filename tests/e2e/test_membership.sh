@@ -947,6 +947,15 @@ test_p_main() {
     mpromote "$(nurl 2)" "$ID4"
     assert_eq "200" "$M_CODE" "promote repeat: a repeat gets 200"
     assert_eq "already_voter" "$(mj .code)" "promote repeat: code already_voter"
+    # the same through pg-ha-ctl (inside a container: the Linux build of the image)
+    out=$(docker exec "$(cname 1)" pg-ha-ctl -e "$SCHEME://127.0.0.1:8008" --username admin --password secret member promote node4 2>&1); rc=$?
+    assert_eq "0" "$rc" "ctl promote: a repeat by name exits 0"
+    assert_eq "true" "$([[ "$out" == *"already"* || "$out" == *"voter"* ]] && echo true || echo false)" "ctl promote: the answer says node4 is a voter ($out)"
+    out=$(docker exec "$(cname 1)" pg-ha-ctl -e "$SCHEME://127.0.0.1:8008" --username admin --password secret member promote nosuchnode 2>&1); rc=$?
+    assert_eq "2" "$rc" "ctl promote: an unknown name is a usage error (exit 2)"
+    out=$(docker exec "$(cname 1)" pg-ha-ctl -e "$SCHEME://127.0.0.1:8008" --username admin --password secret member cancel 2>&1); rc=$?
+    assert_eq "1" "$rc" "ctl cancel: without a joint configuration exits 1"
+    assert_eq "true" "$([[ "$out" == *no_change* ]] && echo true || echo false)" "ctl cancel: the answer carries the code no_change ($out)"
     r=$(curl "${CURL_OPTS[@]}" -m 5 "$(nurl 4)/node" | jq -r '.raft_role')
     case "$r" in follower | leader) pass "promote: node4 is a Raft $r now" ;; *) fail "promote: node4's raft_role is '$r'" ;; esac
     # an old voter is killed: 3 of 4 voters keep the DCS and a PG primary

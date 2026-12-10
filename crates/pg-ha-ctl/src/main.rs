@@ -67,7 +67,7 @@ enum Commands {
     Pause,
     /// Resume automatic failover
     Resume,
-    /// Raft membership: show it, or add a node to it
+    /// Raft membership: show it, add a node, promote it, cancel a promote
     Member {
         #[command(subcommand)]
         command: MemberCommand,
@@ -115,6 +115,15 @@ enum MemberCommand {
         #[arg(long)]
         node_id: String,
     },
+    /// Make a caught-up learner a voting member. Repeating it completes a
+    /// promote that stopped half way.
+    Promote {
+        /// The learner's name (as `member list` shows it) or node id (16 hex digits)
+        target: String,
+    },
+    /// Roll an unfinished promote (a joint configuration) back: the node is a
+    /// learner again.
+    Cancel,
 }
 /// How long `recover --lost` waits for the candidate to become primary.
 const RECOVER_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
@@ -350,6 +359,53 @@ async fn run() -> Result<(), i32> {
                     client
                         .post(format!("{}/member", cli.endpoint))
                         .json(&payload),
+                    creds.as_ref(),
+                ))
+                .await?;
+                match render_member_add(status, &body, sent_auth) {
+                    Ok(text) => println!("{text}"),
+                    Err(text) => {
+                        eprintln!("{text}");
+                        return Err(1);
+                    }
+                }
+            }
+            MemberCommand::Promote { target } => {
+                let node_id = if is_node_id(&target) {
+                    target.to_ascii_lowercase()
+                } else {
+                    let cluster = send_json(
+                        apply_basic_auth(
+                            client.get(format!("{}/cluster", cli.endpoint)),
+                            creds.as_ref(),
+                        ),
+                        sent_auth,
+                    )
+                    .await?;
+                    match resolve_member(&cluster, &target) {
+                        Ok(id) => id,
+                        Err(text) => {
+                            eprintln!("{text}");
+                            return Err(2);
+                        }
+                    }
+                };
+                let (status, body) = read_body(apply_basic_auth(
+                    client.post(format!("{}/member/{node_id}/promote", cli.endpoint)),
+                    creds.as_ref(),
+                ))
+                .await?;
+                match render_member_add(status, &body, sent_auth) {
+                    Ok(text) => println!("{text}"),
+                    Err(text) => {
+                        eprintln!("{text}");
+                        return Err(1);
+                    }
+                }
+            }
+            MemberCommand::Cancel => {
+                let (status, body) = read_body(apply_basic_auth(
+                    client.delete(format!("{}/membership/change", cli.endpoint)),
                     creds.as_ref(),
                 ))
                 .await?;
@@ -625,6 +681,30 @@ fn render_member_list(cluster: &Value) -> Option<String> {
     }
     Some(out)
 }
+/// True for a node id as printed in the startup log: 16 hex digits.
+fn is_node_id(s: &str) -> bool {
+    s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+/// The node id of the member called `name` in a `GET /cluster` body; an
+/// unknown or ambiguous name is an error text.
+fn resolve_member(cluster: &Value, name: &str) -> Result<String, String> {
+    let ids: Vec<&str> = cluster["membership"]["nodes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|n| n["name"].as_str() == Some(name))
+        .filter_map(|n| n["node_id"].as_str())
+        .collect();
+    match ids.as_slice() {
+        [id] => Ok((*id).to_string()),
+        [] => Err(format!(
+            "no member named {name}; pass its node id (see `member list`)"
+        )),
+        _ => Err(format!(
+            "several members are named {name}; pass the node id (see `member list`)"
+        )),
+    }
+}
 /// The `member add` answer: the message and every notice on success; the
 /// status line, then the error code and reason, on failure.
 fn render_member_add(
@@ -777,6 +857,70 @@ mod tests {
         assert!(render_member_list(&serde_json::json!({})).is_none());
     }
 
+    #[test]
+    fn member_promote_and_cancel_parse() {
+        match member(&["promote", "node4"]).unwrap() {
+            Commands::Member {
+                command: MemberCommand::Promote { target },
+            } => assert_eq!(target, "node4"),
+            _ => panic!("not member promote"),
+        }
+        assert!(matches!(
+            member(&["cancel"]).unwrap(),
+            Commands::Member {
+                command: MemberCommand::Cancel
+            }
+        ));
+        for args in [&["promote"][..], &["cancel", "x"], &["promote", "a", "b"]] {
+            let e = match member(args) {
+                Err(e) => e,
+                Ok(_) => panic!("{args:?} accepted"),
+            };
+            assert_eq!(e.exit_code(), 2, "{args:?}");
+        }
+    }
+    #[test]
+    fn member_target_is_an_id_or_a_unique_name() {
+        assert!(is_node_id("00000000000000a1"));
+        assert!(!is_node_id("node4"));
+        assert!(!is_node_id("00000000000000a"));
+        assert!(!is_node_id("00000000000000g1"));
+        let c = serde_json::json!({"membership": {"nodes": [
+            {"name": "node1", "node_id": "0000000000000001"},
+            {"name": "node4", "node_id": "00000000000000a4"},
+            {"name": "dup", "node_id": "00000000000000b1"},
+            {"name": "dup", "node_id": "00000000000000b2"},
+        ]}});
+        assert_eq!(resolve_member(&c, "node4").unwrap(), "00000000000000a4");
+        assert!(
+            resolve_member(&c, "node9")
+                .unwrap_err()
+                .contains("no member named node9")
+        );
+        assert!(
+            resolve_member(&c, "dup")
+                .unwrap_err()
+                .contains("several members")
+        );
+        assert!(resolve_member(&serde_json::json!({}), "node4").is_err());
+    }
+    #[test]
+    fn member_promote_prints_the_notice_and_the_joint_error() {
+        let body = serde_json::json!({
+            "code": "member_promoted", "message": "node4 is a voter",
+            "notices": ["even_voter_count"],
+        });
+        assert_eq!(
+            render_member_add(reqwest::StatusCode::OK, &body, true).unwrap(),
+            "[200] node4 is a voter\nnotice: even_voter_count"
+        );
+        let body = serde_json::json!({
+            "code": "membership_joint", "message": "stopped half way", "details": null,
+        });
+        let err =
+            render_member_add(reqwest::StatusCode::SERVICE_UNAVAILABLE, &body, true).unwrap_err();
+        assert_eq!(err, "[503] stopped half way\ncode: membership_joint");
+    }
     #[test]
     fn member_add_prints_message_and_every_notice() {
         let body = serde_json::json!({
