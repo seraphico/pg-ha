@@ -67,6 +67,11 @@ enum Commands {
     Pause,
     /// Resume automatic failover
     Resume,
+    /// Raft membership: show it, or add a node to it
+    Member {
+        #[command(subcommand)]
+        command: MemberCommand,
+    },
     /// Quorum recovery for voters that are gone for good. Without flags it
     /// only explains (reads, never writes). Exit codes: 0 done or nothing to
     /// do, 1 error, 2 usage, 3 will heal by itself, 4 refused or needs
@@ -93,6 +98,24 @@ enum Commands {
     },
 }
 
+#[derive(Subcommand)]
+enum MemberCommand {
+    /// Show the Raft membership
+    List,
+    /// Add a node as a learner. The node must already run with an empty Raft
+    /// directory; its node id is in its "Raft node identity" startup log line.
+    Add {
+        /// Name of the new node (its `name` setting)
+        #[arg(long)]
+        name: String,
+        /// Raft address of the new node, host:port
+        #[arg(long)]
+        addr: String,
+        /// Node id of the new node (16 hex digits)
+        #[arg(long)]
+        node_id: String,
+    },
+}
 /// How long `recover --lost` waits for the candidate to become primary.
 const RECOVER_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
@@ -299,6 +322,46 @@ async fn run() -> Result<(), i32> {
             .await?;
             println!("{}", render_list(&body));
         }
+        Commands::Member { command } => match command {
+            MemberCommand::List => {
+                let body = send_json(
+                    apply_basic_auth(
+                        client.get(format!("{}/cluster", cli.endpoint)),
+                        creds.as_ref(),
+                    ),
+                    sent_auth,
+                )
+                .await?;
+                match render_member_list(&body) {
+                    Some(text) => println!("{text}"),
+                    None => {
+                        println!("{MEMBERSHIP_UNAVAILABLE}");
+                        return Err(1);
+                    }
+                }
+            }
+            MemberCommand::Add {
+                name,
+                addr,
+                node_id,
+            } => {
+                let payload = serde_json::json!({ "name": name, "addr": addr, "node_id": node_id });
+                let (status, body) = read_body(apply_basic_auth(
+                    client
+                        .post(format!("{}/member", cli.endpoint))
+                        .json(&payload),
+                    creds.as_ref(),
+                ))
+                .await?;
+                match render_member_add(status, &body, sent_auth) {
+                    Ok(text) => println!("{text}"),
+                    Err(text) => {
+                        eprintln!("{text}");
+                        return Err(1);
+                    }
+                }
+            }
+        },
         Commands::Switchover { leader, candidate } => {
             let payload = serde_json::json!({ "leader": leader, "candidate": candidate });
             let line = send_line(
@@ -522,9 +585,227 @@ fn render_list(body: &Value) -> String {
         body["node_id"].as_str().unwrap_or("-"),
     )
 }
+/// Printed by `member list` when the node reports no membership.
+const MEMBERSHIP_UNAVAILABLE: &str = "no Raft membership reported by this node";
+/// The `member list` table, from a `GET /cluster` body; `None` when the
+/// `membership` key is null or missing.
+fn render_member_list(cluster: &Value) -> Option<String> {
+    let m = cluster["membership"].as_object()?;
+    let mut out = format!(
+        "  {:<14} {:<18} {:<24} {:<8} {:<10} {}\n",
+        "Name", "Node ID", "Addr", "Role", "Caught up", "Lag"
+    );
+    for n in m
+        .get("nodes")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let caught_up = match n["caught_up"].as_bool() {
+            Some(true) => "yes",
+            Some(false) => "no",
+            None => "-",
+        };
+        let lag = n["lag_entries"]
+            .as_u64()
+            .map_or_else(|| "-".to_string(), |l| l.to_string());
+        out.push_str(&format!(
+            "  {:<14} {:<18} {:<24} {:<8} {:<10} {}\n",
+            n["name"].as_str().unwrap_or("-"),
+            n["node_id"].as_str().unwrap_or("?"),
+            n["addr"].as_str().unwrap_or("?"),
+            n["role"].as_str().unwrap_or("?"),
+            caught_up,
+            lag
+        ));
+    }
+    match m.get("change").filter(|c| !c.is_null()) {
+        Some(c) => out.push_str(&format!("Change: {c}")),
+        None => out.push_str("Change: none"),
+    }
+    Some(out)
+}
+/// The `member add` answer: the message and every notice on success; the
+/// status line, then the error code and reason, on failure.
+fn render_member_add(
+    status: reqwest::StatusCode,
+    body: &Value,
+    sent_auth: bool,
+) -> Result<String, String> {
+    match format_http_result(status, body, sent_auth) {
+        Ok(mut out) => {
+            for notice in body["notices"].as_array().into_iter().flatten() {
+                if let Some(n) = notice.as_str() {
+                    out.push_str(&format!("\nnotice: {n}"));
+                }
+            }
+            Ok(out)
+        }
+        Err(mut out) => {
+            if let Some(code) = body["code"].as_str() {
+                out.push_str(&format!("\ncode: {code}"));
+                if let Some(reason) = body["details"]["reason"].as_str() {
+                    out.push_str(&format!(" (reason: {reason})"));
+                }
+            }
+            Err(out)
+        }
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn member(args: &[&str]) -> Result<Commands, clap::Error> {
+        let mut all = vec!["pg-ha-ctl", "member"];
+        all.extend_from_slice(args);
+        Cli::try_parse_from(all).map(|c| c.command)
+    }
+
+    #[test]
+    fn member_add_takes_three_required_flags() {
+        let ok = member(&[
+            "add",
+            "--name",
+            "node4",
+            "--addr",
+            "node4:2380",
+            "--node-id",
+            "00000000000000a1",
+        ])
+        .unwrap();
+        match ok {
+            Commands::Member {
+                command:
+                    MemberCommand::Add {
+                        name,
+                        addr,
+                        node_id,
+                    },
+            } => {
+                assert_eq!(name, "node4");
+                assert_eq!(addr, "node4:2380");
+                assert_eq!(node_id, "00000000000000a1");
+            }
+            _ => panic!("not member add"),
+        }
+        assert!(matches!(
+            member(&["list"]).unwrap(),
+            Commands::Member {
+                command: MemberCommand::List
+            }
+        ));
+    }
+
+    #[test]
+    fn member_usage_errors_exit_2() {
+        for args in [
+            &["add"][..],
+            &["add", "--name", "n", "--addr", "h:1"],
+            &["add", "--name", "n", "--node-id", "00000000000000a1"],
+            &["add", "--addr", "h:1", "--node-id", "00000000000000a1"],
+            &[],
+            &["remove"],
+        ] {
+            let e = match member(args) {
+                Err(e) => e,
+                Ok(_) => panic!("{args:?} accepted"),
+            };
+            assert_eq!(e.exit_code(), 2, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn member_list_renders_voter_learner_and_unknown_progress() {
+        let cluster = serde_json::json!({"membership": {
+            "change": null,
+            "nodes": [
+                {"node_id": "00000000000000a1", "addr": "node1:2380", "name": "node1",
+                 "role": "voter", "caught_up": true, "lag_entries": 0},
+                {"node_id": "00000000000000a4", "addr": "node4:2380", "name": null,
+                 "role": "learner", "caught_up": false, "lag_entries": 130},
+                {"node_id": "00000000000000a5", "addr": "node5:2380", "name": "node5",
+                 "role": "learner", "caught_up": null, "lag_entries": null},
+            ],
+        }});
+        let text = render_member_list(&cluster).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 5, "{text}");
+        for h in ["Name", "Node ID", "Addr", "Role", "Caught up", "Lag"] {
+            assert!(lines[0].contains(h), "{text}");
+        }
+        let cells = |l: &str| l.split_whitespace().map(str::to_string).collect::<Vec<_>>();
+        assert_eq!(
+            cells(lines[1]),
+            [
+                "node1",
+                "00000000000000a1",
+                "node1:2380",
+                "voter",
+                "yes",
+                "0"
+            ]
+        );
+        assert_eq!(
+            cells(lines[2]),
+            [
+                "-",
+                "00000000000000a4",
+                "node4:2380",
+                "learner",
+                "no",
+                "130"
+            ]
+        );
+        assert_eq!(
+            cells(lines[3]),
+            [
+                "node5",
+                "00000000000000a5",
+                "node5:2380",
+                "learner",
+                "-",
+                "-"
+            ]
+        );
+        assert_eq!(lines[4], "Change: none");
+    }
+
+    #[test]
+    fn member_list_without_membership_is_none() {
+        assert!(render_member_list(&serde_json::json!({"membership": null})).is_none());
+        assert!(render_member_list(&serde_json::json!({})).is_none());
+    }
+
+    #[test]
+    fn member_add_prints_message_and_every_notice() {
+        let body = serde_json::json!({
+            "code": "member_added", "message": "node4 joined as a learner",
+            "notices": ["even_voter_count", "second"],
+        });
+        let text = render_member_add(reqwest::StatusCode::OK, &body, true).unwrap();
+        assert_eq!(
+            text,
+            "[200] node4 joined as a learner\nnotice: even_voter_count\nnotice: second"
+        );
+    }
+
+    #[test]
+    fn member_add_error_prints_code_and_reason() {
+        let body = serde_json::json!({
+            "code": "member_change_refused", "message": "no primary",
+            "details": {"reason": "no_primary"},
+        });
+        let err = render_member_add(reqwest::StatusCode::CONFLICT, &body, true).unwrap_err();
+        assert_eq!(
+            err,
+            "[409] no primary\ncode: member_change_refused (reason: no_primary)"
+        );
+        let body = serde_json::json!({"code": "raft_unavailable", "message": "m", "details": null});
+        let err =
+            render_member_add(reqwest::StatusCode::SERVICE_UNAVAILABLE, &body, true).unwrap_err();
+        assert_eq!(err, "[503] m\ncode: raft_unavailable");
+    }
     fn recover(args: &[&str]) -> Result<Commands, clap::Error> {
         let mut all = vec!["pg-ha-ctl", "recover"];
         all.extend_from_slice(args);

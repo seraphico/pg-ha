@@ -524,10 +524,34 @@ struct ConfigDcs {
     identity: std::sync::Mutex<Option<pg_ha_core::dcs::NodeIdentityInfo>>,
     /// The role `raft_role_name` reports.
     raft_role: std::sync::Mutex<Option<&'static str>>,
+    /// What `member_add` answers (None: an error like the trait default).
+    member_reply:
+        std::sync::Mutex<Option<Result<pg_ha_core::MemberOpOk, pg_ha_core::MemberOpError>>>,
+    /// The requests `member_add` received.
+    member_seen: std::sync::Mutex<Vec<pg_ha_core::AddMemberRequest>>,
+    /// What `membership_view` reports.
+    membership: std::sync::Mutex<Option<pg_ha_core::MembershipView>>,
 }
 
 #[async_trait::async_trait]
 impl pg_ha_core::dcs::DcsAdapter for ConfigDcs {
+    async fn member_add(
+        &self,
+        req: &pg_ha_core::AddMemberRequest,
+    ) -> Result<pg_ha_core::MemberOpOk, pg_ha_core::MemberOpError> {
+        self.member_seen.lock().unwrap().push(req.clone());
+        match self.member_reply.lock().unwrap().clone() {
+            Some(reply) => reply,
+            None => Err(pg_ha_core::MemberOpError::new(
+                pg_ha_core::MemberOpCode::DcsUnavailable,
+                "no membership operations",
+                serde_json::Value::Null,
+            )),
+        }
+    }
+    async fn membership_view(&self) -> Option<pg_ha_core::MembershipView> {
+        self.membership.lock().unwrap().clone()
+    }
     fn node_identity(&self) -> Option<pg_ha_core::dcs::NodeIdentityInfo> {
         self.identity.lock().unwrap().clone()
     }
@@ -619,6 +643,9 @@ fn config_state(stored: &str) -> (AppState, std::sync::Arc<ConfigDcs>) {
         fail_get_cluster: std::sync::atomic::AtomicBool::new(false),
         identity: std::sync::Mutex::new(None),
         raft_role: std::sync::Mutex::new(None),
+        member_reply: std::sync::Mutex::new(None),
+        member_seen: std::sync::Mutex::new(Vec::new()),
+        membership: std::sync::Mutex::new(None),
     });
     let state = AppState::with_dcs(
         "node1".into(),
@@ -3219,13 +3246,14 @@ async fn node_has_the_fixed_body_and_patroni_is_gone() {
     assert_error_object(&json, "not_found");
 }
 
-const CLUSTER_KEYS: [&str; 6] = [
+const CLUSTER_KEYS: [&str; 7] = [
     "scope",
     "cluster_id",
     "members",
     "sync",
     "election",
     "recovery",
+    "membership",
 ];
 const MEMBER_KEYS: [&str; 5] = ["name", "node_id", "role", "upstream", "replicatefrom"];
 
@@ -3667,5 +3695,251 @@ async fn role_checks_answer_ha_loop_stalled_when_the_loop_is_stale() {
             assert_eq!(json_of(&state, "/node").await.0, StatusCode::OK);
             assert_eq!(json_of(&state, "/cluster").await.0, StatusCode::OK);
         }
+    }
+}
+
+mod member {
+    use super::*;
+    use pg_ha_core::{MemberOpCode, MemberOpError, MemberOpOk, MembershipNode, MembershipView};
+    use serde_json::{Value, json};
+    use std::sync::Arc;
+
+    const ID: &str = "00000000000000a1";
+
+    fn good_body() -> String {
+        json!({"name": "node4", "addr": "node4:2380", "node_id": ID}).to_string()
+    }
+
+    fn ok_reply() -> MemberOpOk {
+        MemberOpOk {
+            code: "member_added".into(),
+            message: "node4 joined as a learner".into(),
+            node_id: Some(ID.into()),
+            name: Some("node4".into()),
+            addr: Some("node4:2380".into()),
+            role: Some("learner".into()),
+            change: None,
+            notices: vec!["even_voter_count".into()],
+        }
+    }
+
+    fn auth_router(state: AppState, auth: bool) -> axum::Router {
+        let auth = if auth {
+            AuthConfig {
+                username: Some("u".into()),
+                password: Some("p".into()),
+            }
+        } else {
+            AuthConfig {
+                username: None,
+                password: None,
+            }
+        };
+        build_router_with_commands(state, None, auth)
+    }
+
+    async fn post(
+        app: axum::Router,
+        body: &str,
+        authorization: Option<&str>,
+    ) -> (StatusCode, Value) {
+        let mut req = Request::builder()
+            .method("POST")
+            .uri("/member")
+            .header("content-type", "application/json");
+        if let Some(a) = authorization {
+            req = req.header("authorization", a);
+        }
+        let resp = app
+            .oneshot(req.body(Body::from(body.to_string())).unwrap())
+            .await
+            .unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    fn assert_error_shape(body: &Value, code: &str) {
+        let obj = body.as_object().expect("error object");
+        assert_eq!(obj.len(), 3, "{body}");
+        assert_eq!(obj["code"], code, "{body}");
+        assert!(obj["message"].is_string(), "{body}");
+        assert!(obj.contains_key("details"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn requires_basic_auth() {
+        let (state, dcs) = config_state("{}");
+        *dcs.member_reply.lock().unwrap() = Some(Ok(ok_reply()));
+        let app = auth_router(state, true);
+        let (status, _) = post(app.clone(), &good_body(), None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        // base64("u:wrong")
+        let (status, _) = post(app.clone(), &good_body(), Some("Basic dTp3cm9uZw==")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(dcs.member_seen.lock().unwrap().is_empty());
+        // base64("u:p")
+        let (status, _) = post(app, &good_body(), Some("Basic dTpw")).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn rejects_bad_bodies_before_the_dcs() {
+        let (state, dcs) = config_state("{}");
+        *dcs.member_reply.lock().unwrap() = Some(Ok(ok_reply()));
+        let app = auth_router(state, false);
+        let bad = [
+            "not json".to_string(),
+            "{}".to_string(),
+            json!({"name": "node4", "addr": "node4:2380", "node_id": ID, "extra": 1}).to_string(),
+            json!({"name": "-bad", "addr": "node4:2380", "node_id": ID}).to_string(),
+            json!({"name": "node4", "addr": "node4", "node_id": ID}).to_string(),
+            json!({"name": "node4", "addr": "node4:0", "node_id": ID}).to_string(),
+            json!({"name": "node4", "addr": "node4:2380", "node_id": "xyz"}).to_string(),
+            json!({"name": "node4", "addr": "node4:2380", "node_id": "0000000000000000"})
+                .to_string(),
+        ];
+        for body in &bad {
+            let (status, json) = post(app.clone(), body, None).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert_error_shape(&json, "invalid_request");
+        }
+        assert!(dcs.member_seen.lock().unwrap().is_empty());
+        let (status, _) = post(app, &good_body(), None).await;
+        assert_eq!(status, StatusCode::OK, "negative control");
+    }
+
+    #[tokio::test]
+    async fn success_body_has_the_eight_keys() {
+        let (state, dcs) = config_state("{}");
+        *dcs.member_reply.lock().unwrap() = Some(Ok(ok_reply()));
+        let (status, body) = post(auth_router(state, false), &good_body(), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let mut keys: Vec<&str> = body
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "addr", "change", "code", "message", "name", "node_id", "notices", "role"
+            ]
+        );
+        assert_eq!(body["code"], "member_added");
+        assert_eq!(body["role"], "learner");
+        assert_eq!(body["notices"], json!(["even_voter_count"]));
+        let seen = dcs.member_seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].name, "node4");
+    }
+
+    #[tokio::test]
+    async fn every_error_code_keeps_status_and_the_three_keys() {
+        for code in MemberOpCode::ALL {
+            for details in [Value::Null, json!({"reason": "x", "addr": "a:1"})] {
+                let (state, dcs) = config_state("{}");
+                *dcs.member_reply.lock().unwrap() =
+                    Some(Err(MemberOpError::new(code, "refused", details.clone())));
+                let (status, body) = post(auth_router(state, false), &good_body(), None).await;
+                assert_eq!(status.as_u16(), code.http_status(), "{code:?}");
+                assert_error_shape(&body, code.as_str());
+                assert_eq!(body["message"], "refused");
+                assert_eq!(body["details"], details, "{code:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn no_dcs_is_503_dcs_unavailable() {
+        let app = build_router(test_state());
+        let (status, body) = post(app, &good_body(), None).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_error_shape(&body, "dcs_unavailable");
+    }
+
+    async fn get_cluster_json(state: AppState) -> Value {
+        let resp = build_router(state)
+            .oneshot(
+                Request::builder()
+                    .uri("/cluster")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn cluster_has_the_membership_key() {
+        let (state, dcs) = config_state("{}");
+        let json = get_cluster_json(state.clone()).await;
+        assert!(json["membership"].is_null(), "{json}");
+        let mut old: Vec<&str> = json
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        old.sort_unstable();
+        assert_eq!(
+            old,
+            [
+                "cluster_id",
+                "election",
+                "members",
+                "membership",
+                "recovery",
+                "scope",
+                "sync"
+            ]
+        );
+
+        *dcs.membership.lock().unwrap() = Some(MembershipView {
+            raft_leader: Some(ID.into()),
+            voters: vec![ID.into()],
+            learners: vec!["00000000000000a2".into()],
+            joint: false,
+            nodes: vec![MembershipNode {
+                node_id: "00000000000000a2".into(),
+                addr: "node4:2380".into(),
+                name: None,
+                role: "learner".into(),
+                caught_up: Some(false),
+                lag_entries: None,
+            }],
+            change: None,
+            notices: vec![],
+        });
+        let json = get_cluster_json(state.clone()).await;
+        let m = &json["membership"];
+        assert_eq!(m["raft_leader"], ID);
+        assert_eq!(m["learners"], json!(["00000000000000a2"]));
+        assert_eq!(m["joint"], false);
+        assert!(m["change"].is_null());
+        assert_eq!(m["nodes"][0]["role"], "learner");
+        assert!(m["nodes"][0]["name"].is_null());
+        assert_eq!(m["nodes"][0]["caught_up"], false);
+        assert!(m["nodes"][0]["lag_entries"].is_null());
+        assert_eq!(json["scope"], "test-cluster");
+
+        // A failed DCS read still answers with the key.
+        dcs.fail_get_cluster
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let json = get_cluster_json(state).await;
+        assert!(json["membership"].is_null(), "{json}");
+        assert_eq!(json["members"], json!([]));
+        let _ = Arc::strong_count(&dcs);
     }
 }

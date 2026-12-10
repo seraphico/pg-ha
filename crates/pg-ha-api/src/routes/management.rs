@@ -8,6 +8,7 @@ use tokio::sync::mpsc;
 use super::error::{ApiError, ApiJson};
 use super::fmt::lsn_opt;
 use super::router_state::RouterState;
+use pg_ha_core::AddMemberRequest;
 use pg_ha_core::commands::{CommandResponse, CommandStatus, ManagementCommand};
 use pg_ha_core::quorum::recovery::{Assessment, Outcome};
 
@@ -272,4 +273,28 @@ pub(crate) async fn post_recovery(
 /// DELETE /recovery — delete an unused grant.
 pub(crate) async fn delete_recovery(State(state): State<RouterState>) -> impl IntoResponse {
     send_command(state, ManagementCommand::RecoveryCancel, StatusCode::OK).await
+}
+
+/// POST /member — add a node to the Raft membership as a learner.
+///
+/// The body is validated here, then handed to the DCS, which runs the checks
+/// that need the cluster state (the leader does, and a follower forwards).
+/// Errors keep the DCS's code, message and details unchanged.
+pub(crate) async fn post_member(
+    State(state): State<RouterState>,
+    ApiJson(body): ApiJson<serde_json::Value>,
+) -> Result<Json<pg_ha_core::MemberOpOk>, ApiError> {
+    // Missing, unknown or mistyped fields are 400 like every other bad value.
+    let req: AddMemberRequest = serde_json::from_value(body)
+        .map_err(|e| ApiError::invalid_request(format!("invalid body: {e}")))?;
+    req.validate().map_err(member_error)?;
+    let Some(dcs) = state.app.dcs() else {
+        return Err(ApiError::dcs_unavailable("DCS not available"));
+    };
+    dcs.member_add(&req).await.map(Json).map_err(member_error)
+}
+
+fn member_error(err: pg_ha_core::MemberOpError) -> ApiError {
+    let status = StatusCode::from_u16(err.http_status()).unwrap_or(StatusCode::BAD_GATEWAY);
+    ApiError::new(status, err.code.as_str(), err.message).with_details(err.details)
 }

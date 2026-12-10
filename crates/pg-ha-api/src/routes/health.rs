@@ -256,6 +256,7 @@ pub(crate) async fn get_cluster(State(state): State<RouterState>) -> impl IntoRe
             Ok(cluster) => {
                 let cluster_id = dcs.node_identity().and_then(|i| i.cluster_id);
                 let topology = pg_ha_core::CascadeManager::build_cascade_topology(&cluster);
+                let membership = dcs.membership_view().await;
                 return Json(json!({
                     "scope": s.scope,
                     "cluster_id": cluster_id,
@@ -263,6 +264,7 @@ pub(crate) async fn get_cluster(State(state): State<RouterState>) -> impl IntoRe
                     "sync": sync_json(cluster.sync_state.as_ref(), s.quorum_n),
                     "election": election_json(&s),
                     "recovery": recovery_json(cluster.recovery.as_ref()),
+                    "membership": membership,
                 }))
                 .into_response();
             }
@@ -279,6 +281,7 @@ pub(crate) async fn get_cluster(State(state): State<RouterState>) -> impl IntoRe
         "sync": null,
         "election": election_json(&s),
         "recovery": null,
+        "membership": null,
     }))
     .into_response()
 }
