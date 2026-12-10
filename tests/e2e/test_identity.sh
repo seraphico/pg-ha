@@ -448,7 +448,14 @@ wait_for_add_case() { # <victim>
     assert_eq "true" "$(docker inspect -f '{{.State.Running}}' "$c")" "lost data directory: $c is still running 20 s later"
     assert_ne "0" "$(node_log_count "$victim" "pg-ha-ctl member add --name $victim --addr ")" "lost data directory: the log has the member add command with this node's name"
     check_wiped_volume "$victim"
-    node_json=$(curl "${CURL_OPTS[@]}" -m 3 -s "$(ident_url "$victim")/node")
+    # The REST API starts after the 30 s readiness wait of the first bootstrap.
+    node_json=""
+    deadline=$((SECONDS + 60))
+    while [ $SECONDS -lt $deadline ]; do
+        node_json=$(curl "${CURL_OPTS[@]}" -m 3 -s "$(ident_url "$victim")/node")
+        [ -n "$node_json" ] && break
+        sleep 2
+    done
     assert_contains "$node_json" '"raft_role":null' "lost data directory: /node has raft_role null"
     assert_ne "200" "$(ident_code "$victim" primary)" "lost data directory: $c is not the primary"
     assert_eq "$init_before" "$(node_log_count "$victim" "$init_text")" "lost data directory: $c ran no initialization"
