@@ -21,6 +21,10 @@ pub const IDENTIFY_FORMAT_VERSION: u32 = 1;
 pub struct IdentifyResponse {
     pub format_version: u32,
     pub node_id: String,
+    /// The node's name in the cluster. Empty in the answer of a node that
+    /// predates this field.
+    #[serde(default)]
+    pub name: String,
     pub cluster_id: Option<String>,
     /// The node holds no Raft state (no vote, log, snapshot).
     pub pristine: bool,
@@ -315,6 +319,7 @@ mod tests {
         IdentifyResponse {
             format_version: IDENTIFY_FORMAT_VERSION,
             node_id: fmt_node_id(id),
+            name: String::new(),
             cluster_id: None,
             pristine: true,
             addrs: addrs(),

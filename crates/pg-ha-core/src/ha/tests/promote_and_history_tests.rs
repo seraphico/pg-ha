@@ -108,7 +108,7 @@ async fn test_unmarked_standby_behind_timeline_stands_aside() {
 async fn test_marked_standby_without_key_compares_member_timelines() {
     // Without a record the latest is inferred only when every node
     // reported; then the highest history decides.
-    for (own, voters, takes_part) in [(1, Some(2), false), (2, Some(2), true), (2, None, false)] {
+    for (own, nodes, takes_part) in [(1, Some(2), false), (2, Some(2), true), (2, None, false)] {
         let dcs = Arc::new(MockDcs::new());
         let label = format!("c4-marked-nokey-{own}");
         let (mut ha, dir) = identity_test_ha("test_node", &label, dcs.clone(), Some(true), true);
@@ -121,13 +121,13 @@ async fn test_marked_standby_without_key_compares_member_timelines() {
             ],
             None,
         );
-        ha.cluster.dcs_voters = voters;
+        ha.cluster.dcs_nodes = nodes;
 
         let result = ha.process_unhealthy_cluster().await;
 
         assert_eq!(ha.is_leader(), takes_part, "own {own}: {result}");
         if !takes_part {
-            let expected = if voters.is_some() {
+            let expected = if nodes.is_some() {
                 "timeline 1 is not shown to be the latest timeline 2"
             } else {
                 "the latest timeline is unknown"
@@ -1495,7 +1495,7 @@ async fn test_legacy_key_elects_on_the_highest_history_once_every_node_reported(
         None,
     );
     ha.cluster.timeline = dcs.timeline_value();
-    ha.cluster.dcs_voters = Some(2);
+    ha.cluster.dcs_nodes = Some(2);
 
     let _ = ha.process_unhealthy_cluster().await;
 

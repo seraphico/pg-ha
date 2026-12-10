@@ -3,8 +3,9 @@
 //! Uses HTTP/JSON via reqwest (client) and axum (server) for inter-node Raft RPCs.
 //! Endpoints: POST /raft/vote, POST /raft/append, POST /raft/snapshot
 //!
-//! Every RPC carries two identity headers, checked by the receiver (see
-//! `raft_server`): [`CLUSTER_ID_HEADER`] and [`TARGET_ID_HEADER`].
+//! Every RPC carries identity headers, checked by the receiver (see
+//! `raft_server`): [`CLUSTER_ID_HEADER`], [`TARGET_ID_HEADER`] and
+//! [`SENDER_ID_HEADER`].
 
 use std::future::Future;
 use std::sync::Arc;
@@ -20,6 +21,7 @@ use openraft::storage::Snapshot;
 use openraft::{BasicNode, RaftNetwork, RaftNetworkFactory};
 use tracing::warn;
 
+use crate::raft_server::{REJECT_LOG_INTERVAL, RejectLog};
 use crate::store::{MemStore, NodeId, TypeConfig};
 
 /// Request header carrying the sender's cluster id (32 lowercase hex digits).
@@ -30,15 +32,34 @@ pub const CLUSTER_ID_HEADER: &str = "x-pg-ha-cluster-id";
 /// expects to reach. The receiver answers 409 when it is not that node.
 pub const TARGET_ID_HEADER: &str = "x-pg-ha-target-id";
 
+/// Request header carrying the sender's own node id (16 lowercase hex digits).
+/// The receiver refuses a sender whose id is in the removed-node record. A
+/// request without it (a sender that predates the header) is not refused for
+/// that.
+pub const SENDER_ID_HEADER: &str = "x-pg-ha-sender-id";
+
+/// Start of the body of the 409 a node sends to a sender it has removed.
+pub const REMOVED_PREFIX: &str = "node removed:";
+
 /// Add the identity headers of an outbound Raft RPC: the id of the node the
-/// request is meant for, and the sender's cluster id when it has one.
+/// request is meant for, the sender's own id, and the sender's cluster id when
+/// it has one. A sender without a store has no identity and sends neither the
+/// sender id nor the cluster id.
 pub(crate) fn with_identity_headers(
     req: reqwest::RequestBuilder,
     store: Option<&MemStore>,
     target: NodeId,
 ) -> reqwest::RequestBuilder {
     let req = req.header(TARGET_ID_HEADER, crate::bootstrap::fmt_node_id(target));
-    match store.and_then(|s| s.identity().cluster_id) {
+    let Some(store) = store else {
+        return req;
+    };
+    let identity = store.identity();
+    let req = req.header(
+        SENDER_ID_HEADER,
+        crate::bootstrap::fmt_node_id(identity.node_id),
+    );
+    match identity.cluster_id {
         Some(id) => req.header(CLUSTER_ID_HEADER, crate::bootstrap::fmt_cluster_id(id)),
         None => req,
     }
@@ -53,6 +74,8 @@ pub struct NetworkFactory {
     tls_enabled: bool,
     /// Source of the cluster id sent with every RPC.
     identity: Option<Arc<MemStore>>,
+    /// Limits the `node removed:` WARN to one per target per interval.
+    removed_log: Arc<RejectLog>,
 }
 
 impl NetworkFactory {
@@ -66,6 +89,7 @@ impl NetworkFactory {
                 .unwrap_or_default(),
             tls_enabled: false,
             identity: None,
+            removed_log: Arc::new(RejectLog::new(REJECT_LOG_INTERVAL)),
         }
     }
 
@@ -80,6 +104,7 @@ impl NetworkFactory {
             client,
             tls_enabled: true,
             identity: None,
+            removed_log: Arc::new(RejectLog::new(REJECT_LOG_INTERVAL)),
         })
     }
 
@@ -113,6 +138,7 @@ impl RaftNetworkFactory<TypeConfig> for NetworkFactory {
             target_id: target,
             client: self.client.clone(),
             identity: self.identity.clone(),
+            removed_log: self.removed_log.clone(),
         }
     }
 }
@@ -127,6 +153,7 @@ pub struct NetworkConnection {
     target_id: NodeId,
     client: reqwest::Client,
     identity: Option<Arc<MemStore>>,
+    removed_log: Arc<RejectLog>,
 }
 
 impl NetworkConnection {
@@ -154,14 +181,37 @@ impl NetworkConnection {
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
             if status == reqwest::StatusCode::CONFLICT {
-                warn!(
-                    peer = %self.target_addr,
-                    "Raft RPC {path} rejected by the peer (409): {text}"
-                );
+                if text.starts_with(REMOVED_PREFIX) {
+                    // A removed node keeps campaigning and replicating, so
+                    // this repeats every few hundred milliseconds: one line
+                    // per target per interval.
+                    if let Some(store) = &self.identity {
+                        store.set_raft_removed(true);
+                    }
+                    if self
+                        .removed_log
+                        .should_log(&self.target_addr, std::time::Instant::now())
+                    {
+                        warn!(
+                            peer = %self.target_addr,
+                            "Raft RPC {path} rejected by the peer (409): {text}. This node was \
+                             removed from the cluster (further rejections from this peer are \
+                             not logged for {REJECT_LOG_INTERVAL:?})"
+                        );
+                    }
+                } else {
+                    warn!(
+                        peer = %self.target_addr,
+                        "Raft RPC {path} rejected by the peer (409): {text}"
+                    );
+                }
             }
             return Err(Unreachable::new(&std::io::Error::other(format!(
                 "{url} answered {status}: {text}"
             ))));
+        }
+        if let Some(store) = &self.identity {
+            store.set_raft_removed(false);
         }
         resp.json().await.map_err(|e| Unreachable::new(&e))
     }
@@ -652,3 +702,5 @@ mod tests {
         assert_eq!(conn_http.target_addr, "http://192.168.1.2:2380");
     }
 }
+#[cfg(test)]
+mod header_tests;

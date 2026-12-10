@@ -204,6 +204,9 @@ impl RaftDcs {
         tls: Option<&pg_ha_core::config::RaftTlsConfig>,
     ) -> std::result::Result<Self, Box<dyn std::error::Error>> {
         let node_id = store.identity().node_id;
+        store
+            .configure(&node_name, format!("/{namespace}/{scope}/removed_nodes"))
+            .await;
         let config = RaftConfig {
             heartbeat_interval: 500,
             election_timeout_min: 1500,
@@ -267,6 +270,30 @@ impl RaftDcs {
                 .load(std::sync::atomic::Ordering::Relaxed)
                 .max(1),
         )
+    }
+
+    /// Where this node stands in the Raft group, from the current metrics.
+    fn raft_role(&self) -> RaftRole {
+        let metrics = self.raft.metrics().borrow().clone();
+        if metrics.state == openraft::ServerState::Leader {
+            return RaftRole::Leader {
+                quorum_ack_ms: metrics.millis_since_quorum_ack,
+            };
+        }
+        let is_learner = metrics
+            .membership_config
+            .membership()
+            .learner_ids()
+            .any(|id| id == metrics.id);
+        if is_learner {
+            RaftRole::Learner {
+                leader_contact_ms: self.store.millis_since_leader_contact(),
+            }
+        } else {
+            RaftRole::Follower {
+                knows_leader: metrics.current_leader.is_some(),
+            }
+        }
     }
 
     /// This node's identity (node id, and cluster id once assigned).
@@ -723,6 +750,9 @@ impl RaftDcs {
             let text = resp.text().await.unwrap_or_default();
             let err = Error::Dcs(format!("Leader rejected write: {text}"));
             if status == reqwest::StatusCode::CONFLICT {
+                if text.starts_with(crate::network::REMOVED_PREFIX) {
+                    self.store.set_raft_removed(true);
+                }
                 // Refused on identity before the write was looked at.
                 warn!("Forwarded write rejected by the Raft leader at {leader_addr} (409): {text}");
                 Attempt::NotApplied(err.to_string())
@@ -770,17 +800,34 @@ fn repeat_is_harmless(request: &Request) -> bool {
 /// follower in the majority hears a heartbeat every 500 ms; past this bound
 /// the majority has elected another leader or this leader is cut off.
 const QUORUM_ACK_MAX_MS: u64 = 3000;
+/// How a node stands towards the Raft leader, for [`raft_quorum_confirmed`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RaftRole {
+    /// Raft leader; `quorum_ack_ms` is the time since a quorum acknowledged it.
+    Leader { quorum_ack_ms: Option<u64> },
+    /// Voting member that is not the leader.
+    Follower { knows_leader: bool },
+    /// Non-voting member. openraft never starts an election on a learner, so
+    /// its `current_leader` stays at the last value when the leader stops
+    /// sending; only the time since the leader's last append or snapshot tells.
+    Learner { leader_contact_ms: Option<u64> },
+}
 /// The condition behind [`DcsAdapter::quorum_confirmed`]. A follower
 /// is confirmed while it knows a current leader (openraft clears it when the
 /// election timeout fires without heartbeats). A leader is confirmed only
 /// while a quorum acknowledged it within [`QUORUM_ACK_MAX_MS`]: openraft 0.9
 /// keeps a minority leader in place (R19), so `current_leader` alone is not
-/// enough there.
-fn raft_quorum_confirmed(is_leader: bool, knows_leader: bool, quorum_ack_ms: Option<u64>) -> bool {
-    if is_leader {
-        quorum_ack_ms.is_some_and(|ms| ms <= QUORUM_ACK_MAX_MS)
-    } else {
-        knows_leader
+/// enough there. A learner is confirmed only while the leader reached it
+/// within the same bound (the leader sends a heartbeat every 500 ms).
+fn raft_quorum_confirmed(role: RaftRole) -> bool {
+    match role {
+        RaftRole::Leader { quorum_ack_ms } => {
+            quorum_ack_ms.is_some_and(|ms| ms <= QUORUM_ACK_MAX_MS)
+        }
+        RaftRole::Follower { knows_leader } => knows_leader,
+        RaftRole::Learner { leader_contact_ms } => {
+            leader_contact_ms.is_some_and(|ms| ms <= QUORUM_ACK_MAX_MS)
+        }
     }
 }
 fn is_not_leader_rejection(status: reqwest::StatusCode, body: &str) -> bool {
@@ -789,6 +836,19 @@ fn is_not_leader_rejection(status: reqwest::StatusCode, body: &str) -> bool {
 #[async_trait::async_trait]
 impl DcsAdapter for RaftDcs {
     async fn get_cluster(&self) -> Result<Cluster> {
+        // A learner that lost the Raft leader holds an old copy of the state:
+        // the lock may look held, or expired, long after it changed. Refuse to
+        // present it; the HA loop treats an error as "DCS unreachable" and
+        // does not start an election on it. Voters and the leader are not
+        // affected.
+        if let RaftRole::Learner { leader_contact_ms } = self.raft_role()
+            && !leader_contact_ms.is_some_and(|ms| ms <= QUORUM_ACK_MAX_MS)
+        {
+            return Err(Error::Dcs(match leader_contact_ms {
+                Some(ms) => format!("no contact with the Raft leader for {ms} ms"),
+                None => "no contact with the Raft leader since this node started".to_string(),
+            }));
+        }
         // Read leader key
         let leader = match self.store.get(&self.leader_path()).await {
             Some(entry) => Some(Leader {
@@ -877,15 +937,15 @@ impl DcsAdapter for RaftDcs {
             .await
             .map(|e| History::from_json(&e.value).into_entries())
             .unwrap_or_default();
-        // Raft voters = pg-ha nodes (all members are voters, see
-        // bootstrap_cluster).
-        let dcs_voters = Some(
+        // Every node of the Raft membership, voters and learners: each can
+        // publish timeline evidence (a learner may be a PG primary).
+        let dcs_nodes = Some(
             self.raft
                 .metrics()
                 .borrow()
                 .membership_config
                 .membership()
-                .voter_ids()
+                .nodes()
                 .count(),
         );
 
@@ -898,7 +958,7 @@ impl DcsAdapter for RaftDcs {
             failover,
             history,
             timeline,
-            dcs_voters,
+            dcs_nodes,
             recovery,
         })
     }
@@ -1158,12 +1218,7 @@ impl DcsAdapter for RaftDcs {
         })
     }
     fn quorum_confirmed(&self) -> bool {
-        let metrics = self.raft.metrics().borrow().clone();
-        raft_quorum_confirmed(
-            metrics.state == openraft::ServerState::Leader,
-            metrics.current_leader.is_some(),
-            metrics.millis_since_quorum_ack,
-        )
+        raft_quorum_confirmed(self.raft_role())
     }
 
     fn set_lock_timing(&self, ttl: u64, retry_timeout: u64) {
@@ -1300,24 +1355,76 @@ mod tests {
 
     #[test]
     fn raft_quorum_confirmed_table() {
-        // (is_leader, knows_leader, quorum_ack_ms, confirmed)
+        use RaftRole::{Follower, Leader, Learner};
         let table = [
-            (false, false, None, false),
-            (false, true, None, true),
-            (true, true, None, false),
-            (true, true, Some(0), true),
-            (true, true, Some(QUORUM_ACK_MAX_MS), true),
-            (true, true, Some(QUORUM_ACK_MAX_MS + 1), false),
-            (true, true, Some(60_000), false),
+            (
+                Follower {
+                    knows_leader: false,
+                },
+                false,
+            ),
+            (Follower { knows_leader: true }, true),
+            (
+                Leader {
+                    quorum_ack_ms: None,
+                },
+                false,
+            ),
+            (
+                Leader {
+                    quorum_ack_ms: Some(0),
+                },
+                true,
+            ),
+            (
+                Leader {
+                    quorum_ack_ms: Some(QUORUM_ACK_MAX_MS),
+                },
+                true,
+            ),
+            (
+                Leader {
+                    quorum_ack_ms: Some(QUORUM_ACK_MAX_MS + 1),
+                },
+                false,
+            ),
+            (
+                Leader {
+                    quorum_ack_ms: Some(60_000),
+                },
+                false,
+            ),
+            // A learner counts only the leader's recent traffic.
+            (
+                Learner {
+                    leader_contact_ms: None,
+                },
+                false,
+            ),
+            (
+                Learner {
+                    leader_contact_ms: Some(0),
+                },
+                true,
+            ),
+            (
+                Learner {
+                    leader_contact_ms: Some(QUORUM_ACK_MAX_MS),
+                },
+                true,
+            ),
+            (
+                Learner {
+                    leader_contact_ms: Some(QUORUM_ACK_MAX_MS + 1),
+                },
+                false,
+            ),
         ];
-        for (is_leader, knows, ack, expected) in table {
-            assert_eq!(
-                raft_quorum_confirmed(is_leader, knows, ack),
-                expected,
-                "{is_leader} {knows} {ack:?}"
-            );
+        for (role, expected) in table {
+            assert_eq!(raft_quorum_confirmed(role), expected, "{role:?}");
         }
     }
+
     #[test]
     fn history_write_is_a_cas_without_ttl() {
         let hkey = "/service/test/history";
@@ -1980,3 +2087,5 @@ mod tests {
 mod crash_cluster_tests;
 #[cfg(test)]
 mod identity_tests;
+#[cfg(test)]
+mod membership_tests;

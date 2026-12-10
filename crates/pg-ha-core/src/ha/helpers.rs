@@ -992,7 +992,7 @@ impl Ha {
         lineage::resolve_latest(
             &self.cluster.timeline,
             &self.cluster.members,
-            self.cluster.dcs_voters,
+            self.cluster.dcs_nodes,
         )
     }
 
@@ -1233,7 +1233,7 @@ impl Ha {
             &self.config.name,
             &self.cluster.timeline,
             &self.cluster.members,
-            self.cluster.dcs_voters,
+            self.cluster.dcs_nodes,
             own,
             own_generation,
         ) {

@@ -5,12 +5,14 @@
 //! - Log + state machine store (RaftStorage trait) with optional disk persistence
 //! - Snapshot support via serde serialization of KvStateMachine
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::io::Cursor;
 use std::ops::RangeBounds;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use openraft::TokioRuntime;
 use openraft::entry::RaftPayload;
@@ -212,6 +214,54 @@ pub struct MemStore {
     /// lock, which is held across fsync and compaction. The cluster id is
     /// updated after its record is durable, inside the WAL lock.
     identity: Arc<Mutex<Identity>>,
+    /// Node-local state derived from the replicated data or from RPC traffic.
+    local: Arc<LocalState>,
+}
+
+/// Node-local state of a [`MemStore`]; nothing here is replicated or persisted.
+#[derive(Debug, Default)]
+struct LocalState {
+    /// The node's name in the cluster (reported by `identify`).
+    name: Mutex<String>,
+    tombstones: Mutex<TombstoneCache>,
+    /// When this node last heard from a valid Raft leader (append or snapshot).
+    leader_contact: Mutex<Option<Instant>>,
+    /// The last RPC to a peer was refused because this node was removed.
+    removed: AtomicBool,
+}
+
+/// The ids in the `removed_nodes` key, parsed once per key version so that
+/// checking an incoming RPC does not parse JSON.
+#[derive(Debug, Default)]
+struct TombstoneCache {
+    /// Full key (`/<namespace>/<scope>/removed_nodes`); `None` until configured.
+    key: Option<String>,
+    /// Version of the key the ids come from; `Some(None)` = key absent.
+    loaded: Option<Option<u64>>,
+    ids: HashSet<NodeId>,
+}
+
+/// Value of the `removed_nodes` key: `{"format_version":1,"ids":["<16 hex>",...]}`.
+#[derive(Deserialize)]
+struct RemovedNodes {
+    ids: Vec<String>,
+}
+
+/// Parse the value of the `removed_nodes` key. Entries that are not a 16-digit
+/// node id are skipped, and an unreadable value yields no ids: a damaged
+/// record must not lock healthy nodes out.
+fn parse_removed_ids(value: &str) -> HashSet<NodeId> {
+    match serde_json::from_str::<RemovedNodes>(value) {
+        Ok(r) => r
+            .ids
+            .iter()
+            .filter_map(|i| crate::bootstrap::parse_node_id(i))
+            .collect(),
+        Err(e) => {
+            warn!("Ignoring unreadable removed_nodes record: {e}");
+            HashSet::new()
+        }
+    }
 }
 
 /// Why [`MemStore::adopt_cluster_id`] did not adopt.
@@ -295,6 +345,7 @@ impl Default for MemStore {
                 node_id: 0,
                 cluster_id: None,
             })),
+            local: Arc::new(LocalState::default()),
         }
     }
 }
@@ -319,6 +370,97 @@ impl MemStore {
     /// This node's identity (does not wait for WAL writes or compaction).
     pub fn identity(&self) -> Identity {
         *self.identity.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Tell the store the node's name and the key of the removed-node record,
+    /// and load that record from the state machine already held (restart).
+    /// From here on the cache follows every apply and snapshot install.
+    pub async fn configure(&self, name: &str, tombstone_key: String) {
+        *self.local.name.lock().unwrap_or_else(|e| e.into_inner()) = name.to_string();
+        let inner = self.inner.read().await;
+        {
+            let mut cache = self
+                .local
+                .tombstones
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            cache.key = Some(tombstone_key);
+            cache.loaded = None;
+        }
+        self.refresh_tombstones(&inner);
+    }
+
+    /// The node's name, empty until [`configure`](Self::configure) ran.
+    pub fn node_name(&self) -> String {
+        self.local
+            .name
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Reload the cached removed-node ids when the key changed since the
+    /// last load. Called with the state machine of `inner` after every apply
+    /// and snapshot install, so it must stay cheap: one map lookup.
+    fn refresh_tombstones(&self, inner: &MemStoreInner) {
+        let mut cache = self
+            .local
+            .tombstones
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(key) = cache.key.clone() else {
+            return;
+        };
+        let entry = inner.state_machine.get(&key);
+        let version = entry.map(|e| e.version);
+        if cache.loaded == Some(version) {
+            return;
+        }
+        cache.ids = entry
+            .map(|e| parse_removed_ids(&e.value))
+            .unwrap_or_default();
+        cache.loaded = Some(version);
+    }
+
+    /// True when `id` is in the removed-node record: the cluster removed that
+    /// node and refuses its Raft traffic.
+    pub fn is_tombstoned(&self, id: NodeId) -> bool {
+        self.local
+            .tombstones
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .ids
+            .contains(&id)
+    }
+
+    /// Record that a valid Raft leader just reached this node.
+    pub(crate) fn note_leader_contact(&self) {
+        *self
+            .local
+            .leader_contact
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+    }
+
+    /// Milliseconds since a valid Raft leader last reached this node;
+    /// `None` when none has since the process started.
+    pub fn millis_since_leader_contact(&self) -> Option<u64> {
+        let at = (*self
+            .local
+            .leader_contact
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()))?;
+        Some(u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX))
+    }
+
+    /// Set or clear the "this node was removed" flag (see `raft_removed`).
+    pub(crate) fn set_raft_removed(&self, removed: bool) {
+        self.local.removed.store(removed, Ordering::Relaxed);
+    }
+
+    /// True while peers answer this node's Raft RPCs with `node removed:`.
+    pub fn raft_removed(&self) -> bool {
+        self.local.removed.load(Ordering::Relaxed)
     }
 
     /// True when the node holds no Raft state: no vote, committed id, log,
@@ -583,6 +725,7 @@ impl MemStore {
             data_dir: Some(data_dir),
             wal,
             identity: Arc::new(Mutex::new(identity)),
+            local: Arc::new(LocalState::default()),
         })
     }
 
@@ -1035,6 +1178,7 @@ impl RaftStorage<TypeConfig> for Arc<MemStore> {
             };
             results.push(resp);
         }
+        self.refresh_tombstones(&inner);
 
         // Persist state machine and membership after applying entries
         self.persist_state_machine(&inner)
@@ -1072,6 +1216,7 @@ impl RaftStorage<TypeConfig> for Arc<MemStore> {
 
         let mut inner = self.inner.write().await;
         inner.state_machine = state_machine;
+        self.refresh_tombstones(&inner);
         inner.last_applied_log = meta.last_log_id;
         inner.last_membership = meta.last_membership.clone();
         inner.snapshot = Some(StoredSnapshot {
