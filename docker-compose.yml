@@ -1,5 +1,8 @@
 # 3-node pg-ha cluster for local development / testing
 # RUST_TARGET is set by the Makefile for Mac Intel / Mac ARM / Linux amd64.
+# TLS: the shared dev cert docker/tls/server.crt has SANs for node1..node6 (and the 5-node
+# container names), so one cert serves every compose file, including the nodes that
+# docker-compose.membership.yml adds to a running cluster.
 
 services:
   node1:
