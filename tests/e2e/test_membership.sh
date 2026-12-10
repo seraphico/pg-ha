@@ -508,7 +508,16 @@ test_a4() {
     wait_waiting 5 150 || { invalid "nosync: node5 never waited to be added"; return 1; }
     local id5
     id5=$(node_id_of 5)
-    madd "$(nurl 1)" node5 node5:2380 "$id5"
+    # The gate reads quorum_settled from the primary's member record, which
+    # can trail sync.settled of GET /cluster by one HA cycle: retry while the
+    # refusal is sync_not_settled, for a bounded time.
+    local deadline=$((SECONDS + 30))
+    while :; do
+        madd "$(nurl 1)" node5 node5:2380 "$id5"
+        [ "$M_CODE" = 409 ] && [ "$(mj .details.reason)" = sync_not_settled ] && [ $SECONDS -lt $deadline ] || break
+        log_info "nosync: add refused with sync_not_settled, retrying"
+        sleep 3
+    done
     assert_eq "200" "$M_CODE" "nosync: add of node5 gets 200"
     assert_eq "member_added" "$(mj .code)" "nosync: code member_added"
     if wait_cloned 5 300; then
@@ -591,11 +600,17 @@ test_refusals() {
     log_info "refusal voter_not_caught_up: SIGSTOP on node$r, 200 writes"
     docker exec "$(cname "$r")" sh -c 'for p in /proc/[0-9]*; do [ "$(cat $p/comm 2>/dev/null)" = pg-ha ] && kill -STOP "${p#/proc/}"; done'
     p=$(find_primary)
-    local i
-    for i in $(seq 1 200); do
-        curl "${CURL_OPTS[@]}" "${REST_AUTH[@]}" -m 5 -o /dev/null -X PATCH -H 'Content-Type: application/json' \
-            -d "{\"maximum_lag_on_failover\": $((1048576 + i))}" "$(nurl "$p")/config"
+    # Four writers in parallel: the writes must finish well before the stopped
+    # voter's member record expires (voter_offline is checked first).
+    local i w pids=()
+    for w in 0 1 2 3; do
+        for i in $(seq 1 50); do
+            curl "${CURL_OPTS[@]}" "${REST_AUTH[@]}" -m 5 -o /dev/null -X PATCH -H 'Content-Type: application/json' \
+                -d "{\"maximum_lag_on_failover\": $((1048576 + w * 50 + i))}" "$(nurl "$p")/config"
+        done &
+        pids+=($!)
     done
+    wait "${pids[@]}"
     expect_refusal "refusal voter_not_caught_up" voter_not_caught_up "$p" node6 30 1
     docker exec "$(cname "$r")" sh -c 'for p in /proc/[0-9]*; do [ "$(cat $p/comm 2>/dev/null)" = pg-ha ] && kill -CONT "${p#/proc/}"; done'
     curl "${CURL_OPTS[@]}" "${REST_AUTH[@]}" -m 5 -o /dev/null -X PATCH -H 'Content-Type: application/json' -d '{"maximum_lag_on_failover": null}' "$(nurl "$p")/config"
