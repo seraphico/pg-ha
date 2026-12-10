@@ -241,7 +241,7 @@ async fn form_cluster(nodes: &[TestNode]) -> usize {
         while let Some(done) = round.join_next().await {
             match done.unwrap() {
                 Ok(BootstrapStep::Initialized { .. }) => initialized += 1,
-                Ok(BootstrapStep::Waiting(_)) => {}
+                Ok(BootstrapStep::Waiting(_) | BootstrapStep::WaitingForAdd(_)) => {}
                 Err(e) => panic!("bootstrap refused: {e}"),
             }
         }
@@ -1145,10 +1145,10 @@ async fn startup_refuses_an_own_address_that_differs_from_the_membership() {
 
 /// A node whose data directory was lost starts with a new id. Leader traffic
 /// that reaches it first (addressed to its old id, carrying the cluster id)
-/// is refused and adopts nothing; the node then leaves with the
-/// data-dir-lost message and the other two keep serving.
+/// is refused and adopts nothing; the node then waits to be added (it does
+/// not exit) and the other two keep serving.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn lost_data_dir_does_not_adopt_the_leaders_cluster_id_and_is_refused() {
+async fn lost_data_dir_does_not_adopt_the_leaders_cluster_id_and_waits_to_be_added() {
     let _serial = ONE_AT_A_TIME.lock().await;
     let (base, mut nodes) = start_three("lost-dir").await;
     form_cluster(&nodes).await;
@@ -1182,26 +1182,33 @@ async fn lost_data_dir_does_not_adopt_the_leaders_cluster_id_and_is_refused() {
     assert!(fresh.dcs.store().is_pristine().await);
     assert_ne!(fresh.dcs.identity().cluster_id, Some(cluster_id));
 
-    // The identify exchange then finds the cluster without this node.
+    // The identify exchange then finds the cluster without this node: it
+    // waits to be added and keeps polling instead of leaving.
+    let step = fresh.step().await.unwrap();
+    match step {
+        BootstrapStep::WaitingForAdd(why) => assert!(
+            why.contains(&format!(
+                "cluster {cluster} exists and node {} is not a member",
+                hex_node(&fresh)
+            )),
+            "{why}"
+        ),
+        other => panic!("expected waiting to be added, got {other:?}"),
+    }
     let drive = drive(&fresh);
-    let r = tokio::time::timeout(Duration::from_secs(30), drive)
-        .await
-        .expect("the node did not refuse")
-        .unwrap();
-    match r {
-        Err(BootstrapError::Refused(why)) => {
-            assert!(
-                why.contains(&format!(
-                    "cluster {cluster} already exists and node {} is not a member",
-                    hex_node(&fresh)
-                )) && why.contains(
-                    "Replacing a node whose data directory was lost is not supported yet; \
-                     rebuild the cluster"
-                ),
-                "{why}"
-            );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1500), drive)
+            .await
+            .is_err(),
+        "the node left the first-bootstrap loop"
+    );
+    // It is in no membership, so it has no Raft role; the members have one.
+    assert_eq!(fresh.dcs.raft_role_name(), None);
+    for (i, n) in nodes.iter().enumerate() {
+        let want = if i == leader { "leader" } else { "follower" };
+        if i != lost {
+            assert_eq!(n.dcs.raft_role_name(), Some(want), "node {i}");
         }
-        other => panic!("expected the data-dir-lost refusal, got {other:?}"),
     }
     assert_eq!(fresh.dcs.identity().cluster_id, None);
     let _ = fresh.stop().await;
@@ -1219,4 +1226,18 @@ async fn lost_data_dir_does_not_adopt_the_leaders_cluster_id_and_is_refused() {
         let _ = n.stop().await;
     }
     let _ = std::fs::remove_dir_all(&base);
+}
+
+/// The waiting node's log text carries the command with its own values, and
+/// says the command does not exist in this version yet.
+#[test]
+fn waiting_node_log_text_has_the_member_add_command() {
+    let text = member_add_hint("node4", "10.0.0.4:7000", "00ab12cd34ef5678");
+    assert!(
+        text.contains(
+            "`pg-ha-ctl member add --name node4 --addr 10.0.0.4:7000 --node-id 00ab12cd34ef5678`"
+        ),
+        "{text}"
+    );
+    assert!(text.contains("not available in this version yet"), "{text}");
 }

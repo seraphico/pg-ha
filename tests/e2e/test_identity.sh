@@ -7,11 +7,12 @@
 #   (b) exactly one node bootstrapped the cluster;
 #   (c) restarting nodes one by one, and stopping and starting all of them,
 #       keeps every node_id and the cluster_id, and bootstraps nothing again;
-#   (d) refusals (each with a precondition and a negative control, a normal
-#       restart that must pass): a node whose raft volume was wiped exits with
-#       the data-dir-lost message, records no cluster_id and the other nodes
-#       keep serving; a node holding another cluster's WAL exits with the
-#       cluster id mismatch; a node holding a copy of another node's raft
+#   (d) refusals and waiting (each with a precondition and a negative control,
+#       a normal restart that must pass): a node whose raft volume was wiped
+#       does not exit, logs that it waits to be added, records no cluster_id,
+#       is not the primary, has no raft_role and runs no initdb, and the other
+#       nodes keep serving; a node holding another cluster's WAL exits with
+#       the cluster id mismatch; a node holding a copy of another node's raft
 #       directory exits because the membership lists that node's address.
 #
 # The identity is read from the first bytes of /var/lib/pg-ha/raft/raft_log.wal
@@ -413,6 +414,68 @@ PY
     got=$(vol_identity "$vol" "$img")
     [ "${got%% *}" = "${ID0[$(node_index "$1")]}" ] && [ "${got#* }" != "${CL0[$(node_index "$1")]}" ] && [ "${got#* }" != INVALID ]
 }
+# Stop <victim>, wipe its raft volume, start it and expect it to wait to be
+# added: still running, the waiting text and the command in its log, no cluster
+# id, not the primary, no raft_role, no initialization. Then restore its
+# original raft volume and start it again: that normal restart must pass.
+wait_for_add_case() { # <victim>
+    local victim="$1" c wait_text="is not a member; waiting to be added" init_text="Won initialization race"
+    local deadline waiting=no node_json
+    c=$(ident_c "$victim")
+    log_info "(d) lost data directory: $c waits to be added"
+    if ! wait_ready 150; then invalid "lost data directory: the cluster is not ready before the case"; return 1; fi
+    assert_eq "0" "$(node_log_count "$victim" "$wait_text")" "lost data directory: precondition, the waiting text is not in $c's log yet"
+    local before_lines init_before
+    before_lines=$(identity_lines "$victim")
+    init_before=$(node_log_count "$victim" "$init_text")
+    docker stop -t 20 "$c" > /dev/null
+    backup_raft "$victim" || { invalid "lost data directory: cannot back up the raft volume of $c"; docker start "$c" > /dev/null; return 1; }
+    if ! mutate_wipe "$victim"; then
+        invalid "lost data directory: the wipe of the raft volume failed"
+        restore_raft "$victim"; docker start "$c" > /dev/null
+        return 1
+    fi
+    docker start "$c" > /dev/null
+    deadline=$((SECONDS + 120))
+    while [ $SECONDS -lt $deadline ]; do
+        [ "$(node_log_count "$victim" "$wait_text")" != 0 ] && { waiting=yes; break; }
+        sleep 2
+    done
+    assert_eq "yes" "$waiting" "lost data directory: $c logged that it waits to be added"
+    assert_eq "$((before_lines + 1))" "$(identity_lines "$victim")" "lost data directory: $c started once more (new 'Raft node identity' line)"
+    # It keeps running (the old behaviour was an exit with a non-zero code).
+    sleep 20
+    assert_eq "true" "$(docker inspect -f '{{.State.Running}}' "$c")" "lost data directory: $c is still running 20 s later"
+    assert_ne "0" "$(node_log_count "$victim" "pg-ha-ctl member add --name $victim --addr ")" "lost data directory: the log has the member add command with this node's name"
+    check_wiped_volume "$victim"
+    # The REST API starts after the 30 s readiness wait of the first bootstrap.
+    node_json=""
+    deadline=$((SECONDS + 60))
+    while [ $SECONDS -lt $deadline ]; do
+        node_json=$(curl "${CURL_OPTS[@]}" -m 3 -s "$(ident_url "$victim")/node")
+        [ -n "$node_json" ] && break
+        sleep 2
+    done
+    assert_contains "$node_json" '"raft_role":null' "lost data directory: /node has raft_role null"
+    assert_ne "200" "$(ident_code "$victim" primary)" "lost data directory: $c is not the primary"
+    assert_eq "$init_before" "$(node_log_count "$victim" "$init_text")" "lost data directory: $c ran no initialization"
+    local serving=no
+    deadline=$((SECONDS + 60))
+    while [ $SECONDS -lt $deadline ]; do
+        others_serve "$victim" && { serving=yes; break; }
+        sleep 2
+    done
+    assert_eq "yes" "$serving" "lost data directory: the other nodes keep serving"
+    # Negative control: with its own raft volume back, the same node starts and joins.
+    local waits
+    waits=$(node_log_count "$victim" "$wait_text")
+    docker stop -t 20 "$c" > /dev/null
+    restore_raft "$victim"
+    docker start "$c" > /dev/null
+    if ! wait_ready 180; then invalid "lost data directory: the cluster is not ready after restoring $c"; return 1; fi
+    assert_eq "$waits" "$(node_log_count "$victim" "$wait_text")" "lost data directory: negative control, the normal restart added no waiting line"
+    assert_same_identities "after the lost data directory case"
+}
 node_index() { local i; for i in $(seq 0 $((IDENT_NODES - 1))); do [ "${NODES[$i]}" = "$1" ] && echo "$i"; done; }
 # Another node's raft directory copied over this node's volume (cp -a keeps the owner).
 COPY_SOURCE=""
@@ -420,7 +483,7 @@ mutate_copy_of_other_node() { # <node>
     vol_sh "$(node_image "$1")" "$(raft_volume "$1")" "$BAK_PREFIX-$COPY_SOURCE" 'rm -rf /raft/* /raft/.[!.]*; cp -a /bak/. /raft/'
 }
 test_refusals() {
-    log_info "(d) refusals: lost data directory, another cluster's WAL, a copied directory"
+    log_info "(d) lost data directory (waits to be added), another cluster's WAL, a copied directory"
     if ! command -v python3 > /dev/null; then invalid "python3 is needed on the host to build the foreign-cluster WAL"; return 1; fi
     # Negative control of the helpers: the volume reader sees the identity the running node has.
     local v n
@@ -431,12 +494,9 @@ test_refusals() {
     docker start "$(ident_c "$n")" > /dev/null
     if ! wait_ready 180; then invalid "the cluster is not ready after the reader check"; return 1; fi
 
-    # 1. data directory lost
+    # 1. data directory lost: the node waits to be added
     n=$(pick_replica) || { invalid "no replica to use as the victim"; return 1; }
-    refusal_case "lost data directory" "$n" mutate_wipe \
-        "is not a member. Replacing a node whose data directory was lost is not supported yet; rebuild the cluster" \
-        check_wiped_volume || return 1
-
+    wait_for_add_case "$n" || return 1
     # 2. another cluster's WAL
     n=$(pick_replica) || { invalid "no replica to use as the victim"; return 1; }
     refusal_case "another cluster's raft volume" "$n" mutate_foreign_cluster \

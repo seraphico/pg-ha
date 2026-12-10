@@ -91,6 +91,12 @@ pub trait DcsAdapter: Send + Sync {
     fn node_identity(&self) -> Option<NodeIdentityInfo> {
         None
     }
+    /// This node's role in the DCS's own consensus group: `leader`,
+    /// `follower` (voting member) or `learner`. None for adapters without one
+    /// and for a node that is in no membership yet (it waits to be added).
+    fn raft_role_name(&self) -> Option<&'static str> {
+        None
+    }
     /// Get the configured TTL written into the leader lock
     fn ttl(&self) -> u64;
 

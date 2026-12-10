@@ -522,12 +522,17 @@ struct ConfigDcs {
     fail_get_cluster: std::sync::atomic::AtomicBool,
     /// The identity `node_identity` reports (None: an adapter without one).
     identity: std::sync::Mutex<Option<pg_ha_core::dcs::NodeIdentityInfo>>,
+    /// The role `raft_role_name` reports.
+    raft_role: std::sync::Mutex<Option<&'static str>>,
 }
 
 #[async_trait::async_trait]
 impl pg_ha_core::dcs::DcsAdapter for ConfigDcs {
     fn node_identity(&self) -> Option<pg_ha_core::dcs::NodeIdentityInfo> {
         self.identity.lock().unwrap().clone()
+    }
+    fn raft_role_name(&self) -> Option<&'static str> {
+        *self.raft_role.lock().unwrap()
     }
     async fn get_cluster(&self) -> pg_ha_core::Result<pg_ha_core::cluster::Cluster> {
         if self
@@ -613,6 +618,7 @@ fn config_state(stored: &str) -> (AppState, std::sync::Arc<ConfigDcs>) {
         members: std::sync::Mutex::new(Vec::new()),
         fail_get_cluster: std::sync::atomic::AtomicBool::new(false),
         identity: std::sync::Mutex::new(None),
+        raft_role: std::sync::Mutex::new(None),
     });
     let state = AppState::with_dcs(
         "node1".into(),
@@ -3176,6 +3182,7 @@ async fn node_has_the_fixed_body_and_patroni_is_gone() {
             "scope",
             "node_id",
             "cluster_id",
+            "raft_role",
             "role",
             "state",
             "timeline",
@@ -3577,6 +3584,11 @@ async fn node_and_cluster_show_the_identity_as_hex_strings() {
     let (_, node) = json_of(&state, "/node").await;
     assert!(is_lower_hex(&node["cluster_id"], 32));
     assert_eq!(node["cluster_id"], CLUSTER_HEX);
+    // `raft_role` is null for a node in no membership, then the role name.
+    assert!(node["raft_role"].is_null());
+    *dcs.raft_role.lock().unwrap() = Some("learner");
+    let (_, node) = json_of(&state, "/node").await;
+    assert_eq!(node["raft_role"], "learner");
     // /cluster: top-level cluster_id, member node_id string or null.
     let mut n1 = dcs_member("n1", "primary");
     n1.node_id = Some("ffffffffffffffff".into());

@@ -50,6 +50,7 @@ curl -s http://localhost:8008/node | jq .
   "scope": "prod-cluster",
   "node_id": "00ab12cd34ef5678",
   "cluster_id": "0123456789abcdef00ab12cd34ef5678",
+  "raft_role": "leader",
   "role": "primary",
   "state": "running",
   "timeline": 1,
@@ -120,6 +121,7 @@ Basic Auth 现在用常量时间比较用户名和密码。没有文档说明的
 - `/patroni` 已删除，没有别名，请求它得到 `404` 错误对象。改用 `/node`。
 - 字段改名：`/node` 的 `replication_lag` 改为 `replication_lag_bytes`；健康检查里的 `lag` 改为 `replication_lag_bytes`；`/replica?lag=N` 的上限在 `lag_limit_bytes` 里回显（原来的 `max_lag`）。
 - 节点身份（v0.2.1 新增，向后兼容：只加键）：`/node` 有 `node_id`（16 位小写十六进制）和 `cluster_id`（32 位小写十六进制，节点加入集群之前为 `null`）；`/cluster` 顶层有 `cluster_id`，每个成员有 `node_id`（成员记录里没有时为 `null`，例如旧版本节点）。id 是十六进制**字符串**，不是数字：大于 2^53 的整数在 JSON 解析器里会丢失精度。`/node` 和 `/cluster` 不要求认证，id 不是凭据。`pg-ha-ctl list` 多一列 `Node ID`。
+- Raft 角色（只加键）：`/node` 有 `raft_role`：`leader`、`follower`（投票成员）或 `learner`；节点不在任何 Raft 成员表里时为 `null`（例如数据目录丢失后正在等待被加入的节点，见场景 5a）。
 - LSN 是字符串，写法与 PostgreSQL 的 `pg_lsn` 一致（`%X/%X`，大写十六进制，如 `"0/3039"`），未知时为 `null`。适用于 `/node` 和健康检查的 `wal_position`，`/history` 的 `lsn`，以及 `/wal` 和 `/vote` 的 `wal_position` 与 `timeline_history[].switchpoint`。
 - **节点之间的协议（`GET /wal`、`POST /vote`）也变了**：两者的 200 响应是同一个固定形状（见下面「`GET /wal`」），`wal_position` 和 `switchpoint` 从数字变成 LSN 字符串，`/vote` 新增 `pg_ha_version` 和 `timeline_history`，`/wal` 新增 `fenced`（`false`）。读取方只接受新形状，不同时接受数字和字符串：拿到数字或不合法 LSN 的响应按坏响应处理，这一票不计（fail closed）。**所以混合版本的集群无法进行 quorum 选举**：v0.2.0 的候选节点读不懂旧版本节点的应答，旧版本候选节点也读不懂新版本的应答。所有节点必须运行相同版本，一起停、一起启动，不能滚动升级。
 - `/history` 的 `timestamp` 是 RFC 3339 UTC 字符串（如 `2026-11-26T06:20:29Z`），不再是 Unix 秒数。DCS 里存的历史记录格式不变。
@@ -1615,18 +1617,18 @@ sudo systemctl start pg-ha
 ```
 
 ### 场景 5a：单个节点的 Raft 数据目录丢失（换盘、误删）
-
-该节点启动时 `raft_log.wal` 是新建的，得到一个新的随机 `node_id`。它向其他节点请求 identify，发现集群已经存在而新 ID 不在成员表里，退出（非零退出码），日志：
-
+该节点启动时 `raft_log.wal` 是新建的，得到一个新的随机 `node_id`。它向其他节点请求 identify，发现集群已经存在而新 ID 不在成员表里，于是进入「等待被加入」状态：进程不退出，继续轮询，也不会成为集群成员。日志在等待原因变化时记一条 INFO，之后每 60 秒记一条 WARN（首条在启动 30 秒后），内容包含这个节点的名字、地址和 `node_id`：
 ```
-ERROR pg_ha: Raft first bootstrap refused: cluster <cluster_id> already exists and node <node_id> is not a member. Replacing a node whose data directory was lost is not supported yet; rebuild the cluster
+INFO pg_ha_dcs::raft_dcs: Raft first bootstrap: cluster <cluster_id> exists and node <node_id> is not a member; waiting to be added; to add it, a cluster member runs `pg-ha-ctl member add --name <name> --addr <self_addr> --node-id <node_id>` (that command is not available in this version yet, so the node cannot join for now)
 ```
+**本版本还没有 `pg-ha-ctl member add`，所以这个节点现在加不回去。** 日志里的命令是之后版本里加入它的方式，当前版本运行它会失败。在这种状态下：
+- 这个节点没有 Raft 成员身份：`/node` 的 `raft_role` 为 `null`，`cluster_id` 为 `null`，它不持有 leader lock，不会成为主库，也不会运行 `initdb`（没有 Raft 状态时它的所有 DCS 写都失败，没有 leader 可以转发）。
+- 其余节点不受影响，继续服务。leader 发给它的 RPC 带的是旧 ID，新节点用 409 拒绝，不会采纳集群的 `cluster_id`；新节点每个对端每 30 秒最多记一条 ERROR `Rejected Raft RPC ... target node id mismatch`，发送方每次被拒记一条 WARN。
+- 不要把别的节点的数据目录拷过来（ID 重复会被拒绝），也没有「把旧 ID 写回去」的办法。
 
-其余节点不受影响，继续服务。leader 发给它的 RPC 带的是旧 ID，新节点用 409 拒绝，不会采纳集群的 `cluster_id`，leader 的 RPC 先于这次 identify 到达也一样；新节点每个对端每 30 秒最多记一条 ERROR `Rejected Raft RPC ... target node id mismatch`，发送方每次被拒记一条 WARN。这个节点退出前不会加入集群，也不会写入 `cluster_id`。本版本没有在线替换节点的办法，也没有「把旧 ID 写回去」的办法：不要把别的节点的数据目录拷过来（ID 重复会被拒绝）。处理：
-
+处理：
 1. 其余节点仍有多数派时，集群继续服务；让这个节点保持停止。
-2. 要把它补回集群，只能按场景 5 重建所有节点的 Raft 数据。在线增删、替换节点和修改地址还没有做（见 [TODO.md](TODO.md)）。
-
+2. 要把它补回集群，当前只能按场景 5 重建所有节点的 Raft 数据。在线增删、替换节点和修改地址还没有做（见 [TODO.md](TODO.md)）。
 ### 场景 6：Raft 数据目录写失败（磁盘满 / IO 错误）
 
 Raft 数据落盘失败时，该节点的 Raft 会停止，不会继续把未落盘的状态当成已提交。进程本身不退出。

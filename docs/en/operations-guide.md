@@ -50,6 +50,7 @@ curl -s http://localhost:8008/node | jq .
   "scope": "prod-cluster",
   "node_id": "00ab12cd34ef5678",
   "cluster_id": "0123456789abcdef00ab12cd34ef5678",
+  "raft_role": "leader",
   "role": "primary",
   "state": "running",
   "timeline": 1,
@@ -120,6 +121,7 @@ Basic Auth now compares the user name and password in constant time. The undocum
 - `/patroni` is removed. There is no alias, and a request to it gets a `404` error object. Use `/node`.
 - Renamed fields: `replication_lag` on `/node` is now `replication_lag_bytes`; `lag` in the health checks is now `replication_lag_bytes`; the limit of `/replica?lag=N` is echoed as `lag_limit_bytes` (it was `max_lag`).
 - Node identity (new in v0.2.1, backward compatible: keys are only added): `/node` has `node_id` (16 lowercase hex digits) and `cluster_id` (32 lowercase hex digits, `null` until the node belongs to a cluster). `/cluster` has a top-level `cluster_id`, and every member has `node_id` (`null` when its member record has none, for example a node on an older version). Ids are hex **strings**, not numbers: integers above 2^53 lose precision in JSON parsers. `/node` and `/cluster` need no authentication, and an id is not a credential. `pg-ha-ctl list` has one more column, `Node ID`.
+- Raft role (keys only added): `/node` has `raft_role`: `leader`, `follower` (voting member) or `learner`. It is `null` when the node is in no Raft membership, for example a node that lost its data directory and waits to be added (scenario 5a).
 - LSNs are strings in the PostgreSQL `pg_lsn` form (`%X/%X`, upper-case hexadecimal, for example `"0/3039"`), and `null` when unknown. This applies to `wal_position` on `/node` and in the health checks, to `lsn` on `/history`, and to `wal_position` and `timeline_history[].switchpoint` on `/wal` and `/vote`.
 - **The node-to-node protocol (`GET /wal`, `POST /vote`) changes too.** Their `200` answers have one fixed shape (see "`GET /wal`" below). `wal_position` and `switchpoint` change from numbers to LSN strings, `/vote` gains `pg_ha_version` and `timeline_history`, and `/wal` gains `fenced` (`false`). Readers accept only the new shape and do not read numbers and strings both: an answer with a number or an invalid LSN is a bad answer and counts as no vote (fail closed). **A mixed-version cluster therefore cannot hold quorum elections**: a v0.2.0 candidate cannot read an older node's answer, and an older candidate cannot read a v0.2.0 answer. Every node must run the same version, stopped and started together; there is no rolling upgrade.
 - `timestamp` on `/history` is an RFC 3339 UTC string (for example `2026-11-26T06:20:29Z`), no longer Unix seconds. The history format stored in the DCS is unchanged.
@@ -1627,18 +1629,18 @@ sudo systemctl start pg-ha
 ```
 
 ### Scenario 5a: the Raft data directory of one node is lost (disk replaced, deleted by mistake)
-
-The node starts with a newly created `raft_log.wal` and gets a new random `node_id`. It asks the other nodes for identify, finds that the cluster exists and that its new ID is not in the membership, and exits with a non-zero code. The log says:
-
+The node starts with a newly created `raft_log.wal` and gets a new random `node_id`. It asks the other nodes for identify, finds that the cluster exists and that its new ID is not in the membership, and enters the "waiting to be added" state: the process does not exit, it keeps polling, and it does not become a cluster member. The log has one INFO line when the waiting reason changes and then a WARN every 60 seconds (the first one 30 seconds after the start). Both contain the node's name, address and `node_id`:
 ```
-ERROR pg_ha: Raft first bootstrap refused: cluster <cluster_id> already exists and node <node_id> is not a member. Replacing a node whose data directory was lost is not supported yet; rebuild the cluster
+INFO pg_ha_dcs::raft_dcs: Raft first bootstrap: cluster <cluster_id> exists and node <node_id> is not a member; waiting to be added; to add it, a cluster member runs `pg-ha-ctl member add --name <name> --addr <self_addr> --node-id <node_id>` (that command is not available in this version yet, so the node cannot join for now)
 ```
+**This version has no `pg-ha-ctl member add`, so the node cannot be added back now.** The command in the log is how a later version adds it; running it in this version fails. In this state:
+- The node has no Raft membership: `raft_role` in `/node` is `null` and so is `cluster_id`. It does not hold the leader lock, does not become the primary and does not run `initdb` (without Raft state every DCS write fails, because there is no leader to forward to).
+- The other nodes are not affected and keep serving. The RPCs the leader sends to it carry the old ID, and the new node refuses them with 409, so it does not adopt the cluster's `cluster_id`. The refusing node logs at most one ERROR per peer per 30 seconds (`Rejected Raft RPC ... target node id mismatch`), and the sender logs one WARN per refused RPC.
+- Do not copy another node's data directory over (a repeated ID is refused). There is no way to "write the old ID back".
 
-The other nodes are not affected and keep serving. The RPCs the leader sends to it carry the old ID, and the new node refuses them with 409, so it does not adopt the cluster's `cluster_id` even when the leader's RPC arrives before this identify exchange. The refusing node logs at most one ERROR per peer per 30 seconds (`Rejected Raft RPC ... target node id mismatch`), and the sender logs one WARN per refused RPC. The node joins nothing and records no `cluster_id` before it exits. This version has no way to replace a node online and no way to "write the old ID back": do not copy another node's data directory over (a repeated ID is refused). What to do:
-
+What to do:
 1. While the remaining nodes still form a majority, the cluster keeps serving; keep this node stopped.
-2. To bring it back into the cluster, rebuild the Raft data of every node as in scenario 5. Adding, removing and replacing nodes online, and changing a node's address, are not done yet (see [TODO.md](TODO.md)).
-
+2. To bring it back into the cluster, rebuild the Raft data of every node as in scenario 5 for now. Adding, removing and replacing nodes online, and changing a node's address, are not done yet (see [TODO.md](TODO.md)).
 ### Scenario 6: Raft data-directory write failure (disk full / IO error)
 
 When persisting Raft data fails, that node's Raft stops. It does not keep treating state that was not persisted as committed. The process itself does not exit.

@@ -30,6 +30,8 @@ use crate::store::{MemStore, NodeId, TypeConfig};
 pub enum BootstrapStep {
     /// Not this node's turn or not everyone is ready; the text says why.
     Waiting(String),
+    /// A cluster exists and does not list this node: it waits to be added.
+    WaitingForAdd(String),
     /// This node recorded the cluster id and initialized the cluster.
     Initialized { cluster_id: u128, members: usize },
 }
@@ -368,6 +370,7 @@ impl RaftDcs {
         let answers = self.identify_all(&partner_addrs).await;
         match decide(&local, &answers) {
             Decision::Wait(why) => Ok(BootstrapStep::Waiting(why)),
+            Decision::WaitForAdd(why) => Ok(BootstrapStep::WaitingForAdd(why)),
             Decision::Refuse(why) => Err(BootstrapError::Refused(why)),
             Decision::Initialize(members) => {
                 let cluster_id = self
@@ -394,6 +397,10 @@ impl RaftDcs {
     ///
     /// Logging: a changed waiting reason is logged at INFO; when `window` has
     /// passed without a cluster, one WARN, then a WARN every `timing.reminder`.
+    /// A node that waits to be added (a cluster exists and does not list it)
+    /// has the `member add` command in both. With mTLS the node cannot see the
+    /// cluster, so the WARN of a node without Raft state prints the command as
+    /// a hint.
     pub async fn drive_first_bootstrap(
         &self,
         self_addr: &str,
@@ -404,6 +411,9 @@ impl RaftDcs {
         let mut last_waiting = String::new();
         let mut window_warned = false;
         let mut last_reminder = start;
+        // Extra text of the WARN lines: the command, or the mTLS hint.
+        let mut warn_note = String::new();
+        let mut waiting_for_add = false;
         while self.store.is_pristine().await {
             match self.first_bootstrap_step(self_addr, partner_addrs).await? {
                 BootstrapStep::Initialized {
@@ -414,8 +424,25 @@ impl RaftDcs {
                     "Raft cluster bootstrapped with {members} members"
                 ),
                 BootstrapStep::Waiting(why) => {
+                    waiting_for_add = false;
+                    warn_note = if self.tls_enabled {
+                        format!(
+                            "; if this node is meant to join an existing cluster: {}",
+                            self.member_add_hint(self_addr)
+                        )
+                    } else {
+                        String::new()
+                    };
                     if why != last_waiting {
                         info!("Raft first bootstrap: {why}");
+                        last_waiting = why;
+                    }
+                }
+                BootstrapStep::WaitingForAdd(why) => {
+                    waiting_for_add = true;
+                    warn_note = format!("; {}", self.member_add_hint(self_addr));
+                    if why != last_waiting {
+                        info!("Raft first bootstrap: {why}{warn_note}");
                         last_waiting = why;
                     }
                 }
@@ -425,20 +452,34 @@ impl RaftDcs {
                 if !window_warned {
                     window_warned = true;
                     last_reminder = now;
-                    warn!(
-                        "Raft first bootstrap not finished after {:?}: still polling the partners ({last_waiting}); \
-                         start the missing nodes, no restart is needed",
-                        timing.window
-                    );
+                    if waiting_for_add {
+                        warn!(
+                            "Raft first bootstrap not finished after {:?}: {last_waiting}{warn_note}",
+                            timing.window
+                        );
+                    } else {
+                        warn!(
+                            "Raft first bootstrap not finished after {:?}: still polling the partners ({last_waiting}); \
+                             start the missing nodes, no restart is needed{warn_note}",
+                            timing.window
+                        );
+                    }
                 } else if now.duration_since(last_reminder) >= timing.reminder {
                     last_reminder = now;
-                    warn!("Raft first bootstrap still waiting: {last_waiting}");
+                    warn!("Raft first bootstrap still waiting: {last_waiting}{warn_note}");
                 }
             }
             tokio::time::sleep(timing.poll).await;
         }
         Ok(())
     }
+    /// The command that adds this node, with its name, address and node id,
+    /// for the logs of a node that waits to be added.
+    fn member_add_hint(&self, self_addr: &str) -> String {
+        let id = crate::bootstrap::fmt_node_id(self.store.identity().node_id);
+        member_add_hint(&self.node_name, self_addr, &id)
+    }
+
     /// Startup check of a node with a cluster id: its own entry in the local
     /// membership must carry `self_addr` (see
     /// [`check_own_address`](crate::bootstrap::check_own_address)). The error is
@@ -800,6 +841,15 @@ fn repeat_is_harmless(request: &Request) -> bool {
 /// follower in the majority hears a heartbeat every 500 ms; past this bound
 /// the majority has elected another leader or this leader is cut off.
 const QUORUM_ACK_MAX_MS: u64 = 3000;
+/// The log text for a node that waits to be added. `member add` does not
+/// exist in this version, so the text says so; drop the last sentence when it
+/// does.
+fn member_add_hint(name: &str, self_addr: &str, node_id: &str) -> String {
+    format!(
+        "to add it, a cluster member runs `pg-ha-ctl member add --name {name} --addr {self_addr} --node-id {node_id}` \
+         (that command is not available in this version yet, so the node cannot join for now)"
+    )
+}
 /// How a node stands towards the Raft leader, for [`raft_quorum_confirmed`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RaftRole {
@@ -1215,6 +1265,18 @@ impl DcsAdapter for RaftDcs {
         Some(pg_ha_core::dcs::NodeIdentityInfo {
             node_id: crate::bootstrap::fmt_node_id(id.node_id),
             cluster_id: id.cluster_id.map(crate::bootstrap::fmt_cluster_id),
+        })
+    }
+    fn raft_role_name(&self) -> Option<&'static str> {
+        let metrics = self.raft.metrics().borrow().clone();
+        let membership = metrics.membership_config.membership();
+        membership.get_node(&metrics.id)?;
+        Some(if metrics.state == openraft::ServerState::Leader {
+            "leader"
+        } else if membership.learner_ids().any(|id| id == metrics.id) {
+            "learner"
+        } else {
+            "follower"
         })
     }
     fn quorum_confirmed(&self) -> bool {
