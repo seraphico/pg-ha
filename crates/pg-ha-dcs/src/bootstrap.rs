@@ -60,6 +60,9 @@ pub struct LocalView {
 pub enum Decision {
     /// Nothing to do yet; the text says why.
     Wait(String),
+    /// A cluster exists and does not list this node: keep polling until a
+    /// member adds it (the leader's first RPC ends the wait). Not an error.
+    WaitForAdd(String),
     /// Stop: the configuration or the data directory is wrong.
     Refuse(String),
     /// This node must record the cluster id and call `initialize` with these
@@ -147,16 +150,7 @@ pub fn decide(local: &LocalView, answers: &[(String, Option<IdentifyResponse>)])
         }
     }
 
-    // 1. All nodes must be configured with the same address list.
-    for p in &peers {
-        if p.addrs != local.addrs {
-            return Decision::Refuse(format!(
-                "raft address lists differ: this node lists {:?}, {} lists {:?}",
-                local.addrs, p.addr, p.addrs
-            ));
-        }
-    }
-    // 2. Node ids must be unique (a copied data directory repeats one).
+    // 1. Node ids must be unique (a copied data directory repeats one).
     for (i, p) in peers.iter().enumerate() {
         if p.node_id == local.node_id {
             return Decision::Refuse(format!(
@@ -174,7 +168,7 @@ pub fn decide(local: &LocalView, answers: &[(String, Option<IdentifyResponse>)])
             ));
         }
     }
-    // 3. A cluster that already exists must be one this node belongs to.
+    // 2. A cluster that already exists must be one this node can wait for.
     let mut existing: Option<(u128, &PeerView)> = None;
     for p in &peers {
         let Some(c) = p.cluster_id else { continue };
@@ -204,7 +198,8 @@ pub fn decide(local: &LocalView, answers: &[(String, Option<IdentifyResponse>)])
     }
     if let Some((c, _)) = existing {
         // A listed node waits for the leader's RPCs, which carry the cluster
-        // id. An unlisted one cannot join (replacing nodes is not supported).
+        // id. An unlisted one waits to be added by an operator. Neither checks
+        // the address lists: a joiner's list differs from the cluster's.
         let not_listed = peers.iter().any(|p| {
             p.cluster_id == Some(c)
                 && p.member_ids
@@ -212,9 +207,8 @@ pub fn decide(local: &LocalView, answers: &[(String, Option<IdentifyResponse>)])
                     .is_some_and(|ids| !ids.contains(&local.node_id))
         });
         if not_listed {
-            return Decision::Refuse(format!(
-                "cluster {} already exists and node {} is not a member. Replacing a node whose \
-                 data directory was lost is not supported yet; rebuild the cluster",
+            return Decision::WaitForAdd(format!(
+                "cluster {} exists and node {} is not a member; waiting to be added",
                 fmt_cluster_id(c),
                 fmt_node_id(local.node_id)
             ));
@@ -223,6 +217,16 @@ pub fn decide(local: &LocalView, answers: &[(String, Option<IdentifyResponse>)])
             "cluster {} exists; waiting for its leader to contact this node",
             fmt_cluster_id(c)
         ));
+    }
+    // 3. No cluster exists yet: all nodes must be configured with the same
+    // address list.
+    for p in &peers {
+        if p.addrs != local.addrs {
+            return Decision::Refuse(format!(
+                "raft address lists differ: this node lists {:?}, {} lists {:?}",
+                local.addrs, p.addr, p.addrs
+            ));
+        }
     }
     // 4. Bootstrap only with every node present, pristine and cluster-less.
     if !unanswered.is_empty() {
@@ -393,6 +397,66 @@ mod tests {
         );
     }
 
+    /// Answers of an existing cluster of three that does not list a joiner,
+    /// whose own address list (itself and the three) differs from theirs.
+    fn existing_cluster_round() -> Vec<(String, Option<IdentifyResponse>)> {
+        let mut r = round([10, 11]);
+        for (_, a) in &mut r {
+            let a = a.as_mut().unwrap();
+            a.cluster_id = Some(fmt_cluster_id(9));
+            a.pristine = false;
+            a.member_ids = Some(vec![fmt_node_id(5), fmt_node_id(10), fmt_node_id(11)]);
+        }
+        r
+    }
+
+    #[test]
+    fn a_joiner_with_a_different_address_list_waits_to_be_added() {
+        let mut l = local(1);
+        l.addrs = vec!["a:1".into(), "b:1".into(), "c:1".into(), "d:1".into()];
+        let d = decide(&l, &existing_cluster_round());
+        assert!(
+            matches!(d, Decision::WaitForAdd(ref m) if m.contains("is not a member")),
+            "{d:?}"
+        );
+        // A listed node with a different list waits for the leader too.
+        let mut r = existing_cluster_round();
+        for (_, a) in &mut r {
+            a.as_mut().unwrap().member_ids =
+                Some(vec![fmt_node_id(1), fmt_node_id(10), fmt_node_id(11)]);
+        }
+        assert!(matches!(decide(&l, &r), Decision::Wait(_)));
+    }
+
+    #[test]
+    fn an_existing_cluster_still_refuses_collisions_and_other_clusters() {
+        let mut l = local(1);
+        l.addrs = vec!["a:1".into(), "z:1".into()];
+        // Same node id as a member.
+        l.node_id = 10;
+        let d = decide(&l, &existing_cluster_round());
+        assert!(
+            matches!(d, Decision::Refuse(ref m) if m.contains("collision with b:1")),
+            "{d:?}"
+        );
+        // The node's own cluster id differs.
+        let mut l = local(1);
+        l.cluster_id = Some(3);
+        let d = decide(&l, &existing_cluster_round());
+        assert!(
+            matches!(d, Decision::Refuse(ref m) if m.contains("belongs to cluster")),
+            "{d:?}"
+        );
+        // Peers disagree on the cluster.
+        let mut r = existing_cluster_round();
+        r[1].1.as_mut().unwrap().cluster_id = Some(fmt_cluster_id(8));
+        let d = decide(&local(1), &r);
+        assert!(
+            matches!(d, Decision::Refuse(ref m) if m.contains("reports cluster")),
+            "{d:?}"
+        );
+    }
+
     #[test]
     fn equal_ids_are_refused() {
         let d = decide(&local(10), &round([10, 11]));
@@ -430,7 +494,7 @@ mod tests {
     }
 
     #[test]
-    fn existing_cluster_listing_this_node_waits_and_unlisted_is_refused() {
+    fn existing_cluster_listing_this_node_waits_and_unlisted_waits_for_add() {
         let mut r = round([10, 11]);
         let c = Some(fmt_cluster_id(9));
         for (_, a) in &mut r {
@@ -442,7 +506,7 @@ mod tests {
         assert!(matches!(decide(&local(1), &r), Decision::Wait(_)));
         let d = decide(&local(2), &r);
         assert!(
-            matches!(d, Decision::Refuse(ref m) if m.contains("is not a member")),
+            matches!(d, Decision::WaitForAdd(ref m) if m.contains("is not a member")),
             "{d:?}"
         );
         // No membership yet (the leader has not initialized): keep waiting.
