@@ -229,6 +229,32 @@ fn legacy_key_is_inferred_only_when_every_node_reported() {
 }
 
 #[test]
+fn node_count_includes_learners_so_a_learner_cannot_stand_in_for_a_voter() {
+    // Two voters (a, b) and a learner (l) make three nodes. b is missing and
+    // l is on the newest timeline: counting only voters (two) would call the
+    // two reports complete and pick l's timeline without b's evidence.
+    let t13 = id(13, 0x13);
+    let t14 = id(14, 0x14);
+    let reported = [on("a", t13), on("l", t14)];
+    assert!(matches!(
+        resolve_latest(&ClusterTimeline::Absent, &reported, Some(3)),
+        Latest::Unknown(UnknownReason::Incomplete {
+            reported: 2,
+            nodes: Some(3)
+        })
+    ));
+    // Everyone reported: the learner's timeline counts.
+    let all = [on("a", t13), on("b", t13), on("l", t14)];
+    assert_eq!(
+        resolve_latest(&ClusterTimeline::Absent, &all, Some(3)),
+        Latest::Known {
+            id: t14,
+            generation: 0,
+            via: LatestVia::Inferred
+        }
+    );
+}
+#[test]
 fn legacy_conflicting_histories_or_generations_are_unknown() {
     let members = [on("a", id(14, 1)), on("b", id(14, 2))];
     assert!(matches!(

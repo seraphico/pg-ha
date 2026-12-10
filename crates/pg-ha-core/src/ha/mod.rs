@@ -1300,10 +1300,10 @@ impl Ha {
 
     /// Handle DCS communication failure.
     ///
-    /// Under the embedded `RaftDcs`, `get_cluster` is a local read that never
-    /// returns `Err`, so this path is unreachable in production; it is kept
-    /// only to honour the fallible `DcsAdapter::get_cluster` trait contract
-    /// (a different adapter could error). When a DCS read fails while we hold
+    /// Under the embedded `RaftDcs`, `get_cluster` is a local read that returns
+    /// `Err` only on a Raft learner that has lost contact with the Raft leader
+    /// (its copy of the state may be stale); a voting node never gets here. When
+    /// a DCS read fails while we hold
     /// the leader lock the only safe action is to demote and prevent
     /// split-brain. The "stay primary by confirming topology over REST"
     /// (Patroni failsafe) behaviour is intentionally absent: unreachable

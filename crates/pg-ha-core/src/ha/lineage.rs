@@ -41,7 +41,7 @@ pub(crate) enum UnknownReason {
     /// No current-format record and not every node published evidence.
     Incomplete {
         reported: usize,
-        voters: Option<usize>,
+        nodes: Option<usize>,
     },
     /// No current-format record and members are in different generations.
     MixedGenerations,
@@ -80,7 +80,7 @@ impl std::fmt::Display for UnknownReason {
                 f,
                 "members publish two different histories for the newest timeline: {a} and {b}"
             ),
-            Self::Incomplete { reported, voters } => match voters {
+            Self::Incomplete { reported, nodes } => match nodes {
                 Some(v) => write!(
                     f,
                     "no /timeline record and only {reported} of {v} nodes published their timeline history"
@@ -103,7 +103,7 @@ fn history_of(m: &Member) -> Option<&HistoryEvidence> {
 pub(crate) fn resolve_latest(
     timeline: &ClusterTimeline,
     members: &[Member],
-    voters: Option<usize>,
+    nodes: Option<usize>,
 ) -> Latest {
     match timeline {
         ClusterTimeline::Record { record, .. } => match &record.pending {
@@ -116,7 +116,7 @@ pub(crate) fn resolve_latest(
         },
         ClusterTimeline::Absent
         | ClusterTimeline::Legacy { .. }
-        | ClusterTimeline::Unreadable { .. } => infer_latest(members, voters),
+        | ClusterTimeline::Unreadable { .. } => infer_latest(members, nodes),
     }
 }
 
@@ -174,16 +174,16 @@ fn resolve_pending(record: &TimelineRecord, p: &PendingPromote, members: &[Membe
 /// No current-format record (upgrade, or a legacy number that may exceed
 /// every real timeline). Safe only when every node reported: then the
 /// highest history any node knows is the highest that exists.
-fn infer_latest(members: &[Member], voters: Option<usize>) -> Latest {
+fn infer_latest(members: &[Member], nodes: Option<usize>) -> Latest {
     let histories: Vec<(&Member, &HistoryEvidence)> = members
         .iter()
         .filter_map(|m| history_of(m).map(|h| (m, h)))
         .collect();
-    let complete = voters.is_some_and(|v| histories.len() >= v && histories.len() == members.len());
+    let complete = nodes.is_some_and(|v| histories.len() >= v && histories.len() == members.len());
     if !complete {
         return Latest::Unknown(UnknownReason::Incomplete {
             reported: histories.len(),
-            voters,
+            nodes,
         });
     }
     let generation = histories[0].0.lineage.as_ref().map_or(0, |l| l.generation);
@@ -210,7 +210,7 @@ fn infer_latest(members: &[Member], voters: Option<usize>) -> Latest {
         },
         None => Latest::Unknown(UnknownReason::Incomplete {
             reported: histories.len(),
-            voters,
+            nodes,
         }),
     }
 }
@@ -437,7 +437,7 @@ pub(crate) fn hold_action(
     me: &str,
     timeline: &ClusterTimeline,
     members: &[Member],
-    voters: Option<usize>,
+    nodes: Option<usize>,
     own: TimelineId,
     own_generation: u64,
 ) -> HoldAction {
@@ -478,7 +478,7 @@ pub(crate) fn hold_action(
     }
     if let Some(p) = &r.pending
         && p.node != me
-        && let Latest::PendingUnresolved { .. } = resolve_latest(timeline, members, voters)
+        && let Latest::PendingUnresolved { .. } = resolve_latest(timeline, members, nodes)
     {
         return HoldAction::Conflict(format!(
             "a promote by {} is not resolved; not clearing it",

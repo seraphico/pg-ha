@@ -24,17 +24,17 @@ use axum::{
     routing::{get, post},
 };
 use openraft::BasicNode;
-use tracing::error;
+use tracing::{error, warn};
 
 use crate::bootstrap::{
     IDENTIFY_FORMAT_VERSION, IdentifyResponse, fmt_cluster_id, fmt_node_id, parse_cluster_id,
     parse_node_id,
 };
-use crate::network::{CLUSTER_ID_HEADER, TARGET_ID_HEADER};
+use crate::network::{CLUSTER_ID_HEADER, REMOVED_PREFIX, SENDER_ID_HEADER, TARGET_ID_HEADER};
 use crate::store::{AdoptError, MemStore, NodeId, Raft, TypeConfig};
 
 /// Shortest time between two server-side ERROR lines about the same peer.
-const REJECT_LOG_INTERVAL: Duration = Duration::from_secs(30);
+pub(crate) const REJECT_LOG_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Limits the ERROR line for rejected RPCs to one per peer per interval: a
 /// rejected leader retries every 500 ms and would flood the log.
@@ -147,6 +147,9 @@ enum Refusal {
     Malformed(&'static str),
     /// The request is for another node or cluster (409).
     Conflict(String),
+    /// The sender was removed from the cluster (409, body starts with
+    /// [`REMOVED_PREFIX`]); logged as a WARN, not an ERROR.
+    Removed(String),
 }
 
 /// Checks the identity headers of a Raft RPC before openraft sees it.
@@ -156,8 +159,10 @@ enum Refusal {
 /// still addresses its old id. Then the cluster id: a node holding one
 /// accepts only that one; a node with neither a cluster id nor Raft state
 /// adopts the first it is offered, fsynced before the request goes on; a node
-/// with Raft state but no cluster id refuses everything. A missing header is
-/// a refusal like a wrong one.
+/// with Raft state but no cluster id refuses everything. A missing target or
+/// cluster header is a refusal like a wrong one. Last, a sender whose id is in
+/// the removed-node record is refused; a request without the sender header
+/// (from a node that predates it) skips only this check.
 async fn check_identity(State(state): State<RaftState>, req: Request, next: Next) -> Response {
     let peer = req
         .extensions()
@@ -165,7 +170,7 @@ async fn check_identity(State(state): State<RaftState>, req: Request, next: Next
         .map_or_else(|| "unknown".to_string(), |c| c.0.ip().to_string());
     // Copy the header values out: the request body is not `Sync` and must not
     // be held across the awaits in `verify`.
-    let (target, cluster, path) = {
+    let (target, cluster, sender, path) = {
         let header = |name: &str| {
             req.headers()
                 .get(name)
@@ -174,15 +179,28 @@ async fn check_identity(State(state): State<RaftState>, req: Request, next: Next
         (
             header(TARGET_ID_HEADER),
             header(CLUSTER_ID_HEADER),
+            header(SENDER_ID_HEADER),
             req.uri().path().to_owned(),
         )
     };
-    match verify(&state, target, cluster).await {
+    match verify(&state, target, cluster, sender).await {
         Ok(()) => next.run(req).await,
         Err(Refusal::Malformed(why)) => (StatusCode::BAD_REQUEST, why).into_response(),
         Err(Refusal::Conflict(why)) => {
             if state.rejects.should_log(&peer, Instant::now()) {
                 error!(
+                    %peer,
+                    "Rejected Raft RPC {} from {peer}: {why} (further rejections from this peer \
+                     are not logged for {:?})",
+                    path,
+                    state.rejects.interval
+                );
+            }
+            (StatusCode::CONFLICT, why).into_response()
+        }
+        Err(Refusal::Removed(why)) => {
+            if state.rejects.should_log(&peer, Instant::now()) {
+                warn!(
                     %peer,
                     "Rejected Raft RPC {} from {peer}: {why} (further rejections from this peer \
                      are not logged for {:?})",
@@ -202,6 +220,7 @@ async fn verify(
     state: &RaftState,
     target: HeaderValue,
     cluster: HeaderValue,
+    sender: HeaderValue,
 ) -> Result<(), Refusal> {
     let own = state.store.identity().node_id;
     let target =
@@ -224,7 +243,7 @@ async fn verify(
         .and_then(parse_cluster_id)
         .ok_or(Refusal::Malformed("invalid cluster id header"))?;
     match state.store.adopt_cluster_id(offered).await {
-        Ok(()) => Ok(()),
+        Ok(()) => check_not_removed(state, sender),
         Err(AdoptError::Mismatch { have, offered }) => Err(Refusal::Conflict(format!(
             "cluster id mismatch: this node belongs to cluster {} but the sender is in cluster {}",
             fmt_cluster_id(have),
@@ -246,6 +265,27 @@ async fn verify(
     }
 }
 
+/// Refuse a sender that the cluster removed (its id is in the removed-node
+/// record).
+fn check_not_removed(state: &RaftState, sender: HeaderValue) -> Result<(), Refusal> {
+    // A malformed sender id is refused like the other headers; an absent one
+    // skips the check.
+    let sender = match sender {
+        None => None,
+        Some(v) => Some(
+            v.as_deref()
+                .and_then(parse_node_id)
+                .ok_or(Refusal::Malformed("invalid sender id header"))?,
+        ),
+    };
+    match sender {
+        Some(id) if state.store.is_tombstoned(id) => Err(Refusal::Removed(format!(
+            "{REMOVED_PREFIX} node {} was removed from this cluster",
+            fmt_node_id(id)
+        ))),
+        _ => Ok(()),
+    }
+}
 async fn handle_identify(State(state): State<RaftState>) -> Json<IdentifyResponse> {
     let identity = state.store.identity();
     let member_ids: Vec<String> = state
@@ -260,6 +300,7 @@ async fn handle_identify(State(state): State<RaftState>) -> Json<IdentifyRespons
     Json(IdentifyResponse {
         format_version: IDENTIFY_FORMAT_VERSION,
         node_id: fmt_node_id(identity.node_id),
+        name: state.store.node_name(),
         cluster_id: identity.cluster_id.map(fmt_cluster_id),
         pristine: state.store.is_pristine().await,
         addrs: state.addrs.as_ref().clone(),
@@ -286,7 +327,13 @@ async fn handle_append(
     Json(req): Json<openraft::raft::AppendEntriesRequest<TypeConfig>>,
 ) -> impl IntoResponse {
     match state.raft.append_entries(req).await {
-        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Ok(resp) => {
+            // Any answer but a higher vote came from the current leader.
+            if !matches!(resp, openraft::raft::AppendEntriesResponse::HigherVote(_)) {
+                state.store.note_leader_contact();
+            }
+            (StatusCode::OK, Json(resp)).into_response()
+        }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("append error: {e}"),
@@ -313,7 +360,10 @@ async fn handle_snapshot(
     };
 
     match state.raft.install_full_snapshot(req.vote, snapshot).await {
-        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Ok(resp) => {
+            state.store.note_leader_contact();
+            (StatusCode::OK, Json(resp)).into_response()
+        }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("snapshot error: {e}"),

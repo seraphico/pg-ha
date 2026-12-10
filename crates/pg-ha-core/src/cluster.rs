@@ -36,10 +36,10 @@ pub struct Cluster {
     #[serde(default)]
     pub timeline: ClusterTimeline,
 
-    /// Number of Raft voters (pg-ha nodes), when the DCS knows it. Used only
-    /// to tell whether every node has published its timeline evidence.
+    /// Number of Raft nodes (voters and learners), when the DCS knows it. Used
+    /// only to tell whether every node has published its timeline evidence.
     #[serde(default)]
-    pub dcs_voters: Option<usize>,
+    pub dcs_nodes: Option<usize>,
     /// The operator's one-shot quorum recovery grant (DCS `/recovery`,
     /// TTL = lock ttl). None when absent, expired or unparsable.
     #[serde(default)]
