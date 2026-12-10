@@ -501,7 +501,7 @@ sudo chmod 644 /etc/pg-ha/tls/*.crt
 - 不要用通配符 SAN（如 `*.db.example.com`）：它匹配该域下的每个成员主机。
 - 证书的 SAN 要和 `self_addr` / `partner_addrs` 里写的主机形式一致（写 IP 就要 IP SAN，写主机名就要 DNS SAN）。
 - Raft 建议使用独立的 CA。同一个 CA 签发的 REST、pg-ha-ctl、Prometheus 证书，只要不带成员主机的 SAN 就会被 Raft 拒绝；但带有成员 SAN 且含 `clientAuth` 用途的 REST 服务端证书会被接受。若共用 CA，请给 REST/ctl/Prometheus 签发不含成员 SAN 的证书。
-- 扩容：为新节点签发证书（SAN 只写该节点的主机名），并把它的主机加入每个节点的 `partner_addrs`；主机出现在 `partner_addrs` 或实时 Raft 成员中后，它的证书即被接受。向运行中的集群添加节点的完整步骤目前还没有文档。换证书：证书启动时加载一次，没有热重载，逐个节点替换文件后重启进程。
+- 扩容：Raft mTLS 的准入名单跟随实时成员表，所以只有新节点的 `partner_addrs` 需要列出当前所有节点；已有节点不用改配置，也不用重启。新节点需要同一个 CA 签发的证书，SAN 等于它自己的主机，用途包含 `serverAuth` 和 `clientAuth`。完整步骤见[在线添加节点](operations-guide.md#在线添加节点)。目前不支持 CRL：节点被移除后，仍留在任意节点 `partner_addrs` 里的已退役主机，在其证书过期前依然会在 TLS 层被接受，请逐个节点更新 `partner_addrs` 并重启。换证书：证书启动时加载一次，没有热重载，逐个节点替换文件后重启进程。
 
 **开发模式（仅限开发/测试）。** 不配 `raft.tls`、并设置 `raft.allow_insecure_raft: true`（容器里是 `PG_HA_RAFT_ALLOW_INSECURE=true`）时，Raft RPC 为明文 HTTP 且无任何认证，启动时记一条 WARN。生产环境不要用。
 
