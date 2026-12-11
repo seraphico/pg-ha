@@ -1709,7 +1709,14 @@ test_r_fault() {
         docker stop -t 20 "$(cname "$t")" > /dev/null
         local up=() k3
         for k3 in 1 2 3 4 5 6; do member_listed "$k3" && up+=("$k3"); done
-        wait_nodes_ready 400 "${up[@]}" || { invalid "remove fault: nodes ${up[*]} are not ready after node$l returned"; return 1; }
+        if ! wait_nodes_ready 400 "${up[@]}"; then
+            for k3 in "${up[@]}"; do
+                log_info "remove fault: node$k3 running=$(docker inspect -f '{{.State.Running}}' "$(cname "$k3")") primary=$(ncode "$k3" primary) replica=$(ncode "$k3" replica) node=$(curl "${CURL_OPTS[@]}" -m 3 "$(nurl "$k3")/node" 2>/dev/null | jq -c '{role, state, raft_role, raft_removed}')"
+                nlogs "$k3" | grep -E 'WARN|ERROR' | tail -5 | sed "s/^/    node$k3: /"
+            done
+            invalid "remove fault: nodes ${up[*]} are not ready after node$l returned"
+            return 1
+        fi
         assert_eq "0" "$(mem_count "node$t:2380")" "remove fault: node$t is out of the membership"
         wait_settled 200 3 || log_info "remove fault: quorum is not settled yet"
     done
