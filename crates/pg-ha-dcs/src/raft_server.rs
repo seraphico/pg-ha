@@ -430,6 +430,12 @@ async fn handle_client_write(
 #[serde(tag = "op", rename_all = "snake_case")]
 pub(crate) enum MemberOpRequest {
     Add(AddMemberRequest),
+    /// Make the learner `node_id` (16 hex digits) a voting member.
+    Promote {
+        node_id: String,
+    },
+    /// Roll back an interrupted promote.
+    Cancel,
 }
 
 /// Run a membership operation forwarded by another member. The answer is the
@@ -446,9 +452,7 @@ async fn handle_member_op(
             serde_json::Value::Null,
         ));
     };
-    let result = match req {
-        MemberOpRequest::Add(add) => dcs.member_add_local(&add).await,
-    };
+    let result = dcs.member_op_local(&req).await;
     match result {
         Ok(ok) => (StatusCode::OK, Json(ok)).into_response(),
         Err(e) => member_op_error(e),

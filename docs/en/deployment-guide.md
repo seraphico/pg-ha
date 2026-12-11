@@ -322,8 +322,9 @@ raft:
                                    # hard_state.json, state_machine.json, membership.json, and snapshot.json
   # node_id is no longer supported: setting it fails validation. The node ID is generated at random on the first start and stored in raft_log.wal
   allow_insecure_raft: <bool>      # default false. Takes effect only when there is no tls block: Raft RPC falls back to
-                                   # unauthenticated plaintext HTTP and logs a WARN at startup. Development/testing only.
-                                   # Ignored when a tls block exists (mTLS wins)
+                                   # unauthenticated plaintext HTTP and logs a WARN at startup; any host that can reach the
+                                   # Raft port can then call membership operations, bypassing REST authentication.
+                                   # Development/testing only. Ignored when a tls block exists (mTLS wins)
   tls:                             # required (unless allow_insecure_raft: true). Raft RPC is always HTTPS + mTLS
     cert: <path>                   # this node's member certificate PEM (required)
     key: <path>                    # matching private key PEM (required)
@@ -504,7 +505,7 @@ Identity therefore follows membership: a new node's certificate is accepted as s
 - Use a separate CA for Raft. REST, pg-ha-ctl and Prometheus certificates from the same CA are rejected by Raft as long as they carry no member-host SAN, but a REST server certificate that has a member SAN and the `clientAuth` usage would be accepted. If you share a CA, issue REST/ctl/Prometheus certificates without member SANs.
 - Adding a node: the Raft mTLS allow-list follows the live membership, so only the new node's `partner_addrs` must list every current node; existing nodes need no config change and no restart. The new node needs a certificate from the same CA with a SAN equal to its own host and the `serverAuth` and `clientAuth` usages. The procedure is in [Adding a node online](operations-guide.md#adding-a-node-online). There is no CRL support: after a node is removed, retired hosts left in any node's `partner_addrs` stay accepted at the TLS layer until their certificates expire, so update `partner_addrs` and restart node by node. Rotating certificates: they are loaded once at startup with no hot reload, so replace the files node by node and restart the process.
 
-**Development mode (development/testing only).** With no `raft.tls` and `raft.allow_insecure_raft: true` (`PG_HA_RAFT_ALLOW_INSECURE=true` in the container), Raft RPC is unauthenticated plaintext HTTP and a WARN is logged at startup. Do not use it in production.
+**Development mode (development/testing only).** With no `raft.tls` and `raft.allow_insecure_raft: true` (`PG_HA_RAFT_ALLOW_INSECURE=true` in the container), Raft RPC is unauthenticated plaintext HTTP and a WARN is logged at startup. Do not use it in production. Without Raft TLS, any host that can reach the Raft port can call membership operations directly on that port (`POST /raft/member-op`: adding a node, promoting, rolling a promote back), bypassing REST authentication. Insecure mode is therefore for test environments only.
 
 ### REST API TLS / mTLS (8008)
 
@@ -772,5 +773,5 @@ ufw allow from 10.0.1.0/24 to any port 8008  # Proxy health checks
 
 - Use a firewall to allow 2380 only between cluster nodes, even with mTLS.
 - Use one certificate per node, a separate CA for Raft, and mode 600 on node private keys.
-- `allow_insecure_raft: true` is for development and testing only; seeing it in a production config is a defect.
+- `allow_insecure_raft: true` is for development and testing only; seeing it in a production config is a defect: without Raft TLS, any host that can reach the Raft port can call membership operations directly and bypass REST authentication.
 - Upgrade note: this is a breaking change. Old configs need `raft.tls` (with `ca_cert`) and member certificates, and must drop `require_client_cert`. Upgrade all nodes together (see the release note).

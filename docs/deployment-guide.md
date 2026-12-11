@@ -322,7 +322,8 @@ raft:
                                    # hard_state.json、state_machine.json、membership.json、snapshot.json
   # node_id 已不再支持：填写会校验失败。节点 ID 在首次启动时随机生成，保存在 raft_log.wal 里
   allow_insecure_raft: <bool>      # 默认 false。仅在没有 tls 块时才生效：Raft RPC 退回明文 HTTP 且无认证，
-                                   # 启动时记 WARN。仅限开发/测试，生产不要用。有 tls 块时忽略此项（mTLS 优先）
+                                   # 启动时记 WARN，且任何能连到 Raft 端口的主机都能绕过 REST 认证直接调用成员变更。
+                                   # 仅限开发/测试，生产不要用。有 tls 块时忽略此项（mTLS 优先）
   tls:                             # 必填（除非 allow_insecure_raft: true）。Raft RPC 一律是 HTTPS + mTLS
     cert: <path>                   # 本节点成员证书 PEM (必填)
     key: <path>                    # 对应私钥 PEM (必填)
@@ -503,7 +504,7 @@ sudo chmod 644 /etc/pg-ha/tls/*.crt
 - Raft 建议使用独立的 CA。同一个 CA 签发的 REST、pg-ha-ctl、Prometheus 证书，只要不带成员主机的 SAN 就会被 Raft 拒绝；但带有成员 SAN 且含 `clientAuth` 用途的 REST 服务端证书会被接受。若共用 CA，请给 REST/ctl/Prometheus 签发不含成员 SAN 的证书。
 - 扩容：Raft mTLS 的准入名单跟随实时成员表，所以只有新节点的 `partner_addrs` 需要列出当前所有节点；已有节点不用改配置，也不用重启。新节点需要同一个 CA 签发的证书，SAN 等于它自己的主机，用途包含 `serverAuth` 和 `clientAuth`。完整步骤见[在线添加节点](operations-guide.md#在线添加节点)。目前不支持 CRL：节点被移除后，仍留在任意节点 `partner_addrs` 里的已退役主机，在其证书过期前依然会在 TLS 层被接受，请逐个节点更新 `partner_addrs` 并重启。换证书：证书启动时加载一次，没有热重载，逐个节点替换文件后重启进程。
 
-**开发模式（仅限开发/测试）。** 不配 `raft.tls`、并设置 `raft.allow_insecure_raft: true`（容器里是 `PG_HA_RAFT_ALLOW_INSECURE=true`）时，Raft RPC 为明文 HTTP 且无任何认证，启动时记一条 WARN。生产环境不要用。
+**开发模式（仅限开发/测试）。** 不配 `raft.tls`、并设置 `raft.allow_insecure_raft: true`（容器里是 `PG_HA_RAFT_ALLOW_INSECURE=true`）时，Raft RPC 为明文 HTTP 且无任何认证，启动时记一条 WARN。生产环境不要用。没有 Raft TLS 时，任何能连到 Raft 端口的主机都可以直接在该端口上调用成员变更（`POST /raft/member-op`，包括添加节点、提升和回滚提升），绕过 REST 认证。所以不安全模式只能用于测试环境。
 
 ### REST API TLS / mTLS（8008）
 
@@ -771,5 +772,5 @@ ufw allow from 10.0.1.0/24 to any port 8008  # Proxy 健康检查
 
 - 用防火墙只允许集群节点之间访问 2380，即使有 mTLS 也建议如此。
 - 每个节点单独一份证书，Raft 使用独立 CA，节点私钥权限 600。
-- `allow_insecure_raft: true` 只用于开发和测试，生产配置里出现它就是缺陷。
+- `allow_insecure_raft: true` 只用于开发和测试，生产配置里出现它就是缺陷：没有 Raft TLS 时，能连到 Raft 端口的任何主机都能绕过 REST 认证直接调用成员变更。
 - 升级须知：这是破坏性变更，旧配置需补 `raft.tls`（含 `ca_cert`）和成员证书，并删除 `require_client_cert`，各节点需同时升级（见发布说明）。

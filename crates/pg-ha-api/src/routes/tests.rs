@@ -529,6 +529,10 @@ struct ConfigDcs {
         std::sync::Mutex<Option<Result<pg_ha_core::MemberOpOk, pg_ha_core::MemberOpError>>>,
     /// The requests `member_add` received.
     member_seen: std::sync::Mutex<Vec<pg_ha_core::AddMemberRequest>>,
+    /// The node ids `member_promote` received, and how often `member_cancel`
+    /// was called. Both answer with `member_reply`.
+    promote_seen: std::sync::Mutex<Vec<String>>,
+    cancel_calls: std::sync::atomic::AtomicUsize,
     /// What `membership_view` reports.
     membership: std::sync::Mutex<Option<pg_ha_core::MembershipView>>,
 }
@@ -548,6 +552,38 @@ impl pg_ha_core::dcs::DcsAdapter for ConfigDcs {
                 serde_json::Value::Null,
             )),
         }
+    }
+    async fn member_promote(
+        &self,
+        node_id: &str,
+    ) -> Result<pg_ha_core::MemberOpOk, pg_ha_core::MemberOpError> {
+        self.promote_seen.lock().unwrap().push(node_id.to_string());
+        self.member_reply
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| {
+                Err(pg_ha_core::MemberOpError::new(
+                    pg_ha_core::MemberOpCode::DcsUnavailable,
+                    "no membership operations",
+                    serde_json::Value::Null,
+                ))
+            })
+    }
+    async fn member_cancel(&self) -> Result<pg_ha_core::MemberOpOk, pg_ha_core::MemberOpError> {
+        self.cancel_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.member_reply
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| {
+                Err(pg_ha_core::MemberOpError::new(
+                    pg_ha_core::MemberOpCode::DcsUnavailable,
+                    "no membership operations",
+                    serde_json::Value::Null,
+                ))
+            })
     }
     async fn membership_view(&self) -> Option<pg_ha_core::MembershipView> {
         self.membership.lock().unwrap().clone()
@@ -645,6 +681,8 @@ fn config_state(stored: &str) -> (AppState, std::sync::Arc<ConfigDcs>) {
         raft_role: std::sync::Mutex::new(None),
         member_reply: std::sync::Mutex::new(None),
         member_seen: std::sync::Mutex::new(Vec::new()),
+        promote_seen: std::sync::Mutex::new(Vec::new()),
+        cancel_calls: std::sync::atomic::AtomicUsize::new(0),
         membership: std::sync::Mutex::new(None),
     });
     let state = AppState::with_dcs(
@@ -3865,6 +3903,139 @@ mod member {
         assert_error_shape(&body, "dcs_unavailable");
     }
 
+    async fn send(
+        app: axum::Router,
+        method: &str,
+        uri: &str,
+        authorization: Option<&str>,
+    ) -> (StatusCode, Value) {
+        let mut req = Request::builder().method(method).uri(uri);
+        if let Some(a) = authorization {
+            req = req.header("authorization", a);
+        }
+        let resp = app.oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+    fn promote_reply() -> MemberOpOk {
+        MemberOpOk {
+            code: "member_promoted".into(),
+            message: "node node4 is now a voting member".into(),
+            node_id: Some(ID.into()),
+            name: Some("node4".into()),
+            addr: Some("node4:2380".into()),
+            role: Some("voter".into()),
+            change: None,
+            notices: vec!["even_voter_count".into()],
+        }
+    }
+    #[tokio::test]
+    async fn promote_and_cancel_require_basic_auth() {
+        let (state, dcs) = config_state("{}");
+        *dcs.member_reply.lock().unwrap() = Some(Ok(promote_reply()));
+        let app = auth_router(state, true);
+        let uri = format!("/member/{ID}/promote");
+        for (method, uri) in [("POST", uri.as_str()), ("DELETE", "/membership/change")] {
+            let (status, _) = send(app.clone(), method, uri, None).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {uri}");
+            let (status, _) = send(app.clone(), method, uri, Some("Basic dTp3cm9uZw==")).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {uri}");
+        }
+        assert!(dcs.promote_seen.lock().unwrap().is_empty());
+        assert_eq!(
+            dcs.cancel_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        // base64("u:p")
+        for (method, uri) in [("POST", uri.as_str()), ("DELETE", "/membership/change")] {
+            let (status, _) = send(app.clone(), method, uri, Some("Basic dTpw")).await;
+            assert_eq!(status, StatusCode::OK, "{method} {uri}");
+        }
+    }
+    #[tokio::test]
+    async fn promote_rejects_a_bad_id_before_the_dcs() {
+        let (state, dcs) = config_state("{}");
+        *dcs.member_reply.lock().unwrap() = Some(Ok(promote_reply()));
+        let app = auth_router(state, false);
+        for bad in [
+            "xyz",
+            "a1",
+            "0000000000000000",
+            "00000000000000g1",
+            "00000000000000a10",
+        ] {
+            let (status, body) =
+                send(app.clone(), "POST", &format!("/member/{bad}/promote"), None).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+            assert_error_shape(&body, "invalid_request");
+            assert_eq!(body["details"]["field"], "node_id");
+        }
+        assert!(dcs.promote_seen.lock().unwrap().is_empty());
+        let (status, body) = send(app, "POST", &format!("/member/{ID}/promote"), None).await;
+        assert_eq!(status, StatusCode::OK, "negative control");
+        assert_eq!(body["code"], "member_promoted");
+        assert_eq!(body["role"], "voter");
+        assert_eq!(body["notices"], json!(["even_voter_count"]));
+        assert_eq!(*dcs.promote_seen.lock().unwrap(), vec![ID.to_string()]);
+    }
+    #[tokio::test]
+    async fn promote_and_cancel_errors_keep_status_and_the_three_keys() {
+        let routes = [
+            ("POST", format!("/member/{ID}/promote")),
+            ("DELETE", "/membership/change".to_string()),
+        ];
+        for code in MemberOpCode::ALL {
+            for (method, uri) in &routes {
+                let (state, dcs) = config_state("{}");
+                let details = json!({"reason": "x", "joint_voters": [["a"], ["a", "b"]]});
+                *dcs.member_reply.lock().unwrap() =
+                    Some(Err(MemberOpError::new(code, "refused", details.clone())));
+                let (status, body) = send(auth_router(state, false), method, uri, None).await;
+                assert_eq!(status.as_u16(), code.http_status(), "{code:?} {method}");
+                assert_error_shape(&body, code.as_str());
+                assert_eq!(body["details"], details);
+            }
+        }
+    }
+    #[tokio::test]
+    async fn cancel_answers_the_dcs_reply_and_no_dcs_is_503() {
+        let (state, dcs) = config_state("{}");
+        *dcs.member_reply.lock().unwrap() = Some(Ok(MemberOpOk {
+            code: "change_cancelled".into(),
+            role: Some("learner".into()),
+            notices: vec![],
+            ..promote_reply()
+        }));
+        let (status, body) = send(
+            auth_router(state, false),
+            "DELETE",
+            "/membership/change",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["code"], "change_cancelled");
+        assert_eq!(body["role"], "learner");
+        assert_eq!(
+            dcs.cancel_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        let app = build_router(test_state());
+        for (method, uri) in [
+            ("POST", format!("/member/{ID}/promote")),
+            ("DELETE", "/membership/change".to_string()),
+        ] {
+            let (status, body) = send(app.clone(), method, &uri, None).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_error_shape(&body, "dcs_unavailable");
+        }
+    }
     async fn get_cluster_json(state: AppState) -> Value {
         let resp = build_router(state)
             .oneshot(

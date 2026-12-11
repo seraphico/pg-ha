@@ -2,7 +2,7 @@
 
 use axum::{
     Router,
-    routing::{get, post},
+    routing::{delete, get, post},
 };
 
 use crate::state::AppState;
@@ -23,8 +23,9 @@ use health::{
     health_sync, liveness, node_status, vote_endpoint, wal_endpoint,
 };
 use management::{
-    delete_recovery, delete_switchover, get_recovery, post_failover, post_member, post_recovery,
-    post_reinitialize, post_restart, post_switchover,
+    delete_membership_change, delete_recovery, delete_switchover, get_recovery, post_failover,
+    post_member, post_member_promote, post_recovery, post_reinitialize, post_restart,
+    post_switchover,
 };
 use observability::{get_history, get_metrics};
 use router_state::RouterState;
@@ -82,6 +83,8 @@ pub fn build_router_with_commands(
         .route("/failover", post(post_failover))
         .route("/vote", post(vote_endpoint))
         .route("/member", post(post_member))
+        .route("/member/{node_id}/promote", post(post_member_promote))
+        .route("/membership/change", delete(delete_membership_change))
         .route("/restart", post(post_restart))
         .route("/reinitialize", post(post_reinitialize))
         .route(
