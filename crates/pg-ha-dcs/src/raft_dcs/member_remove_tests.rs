@@ -864,6 +864,9 @@ async fn remove_the_raft_leader(label: &str, extra_voter: bool, finish_by_add: b
     // leader it will never see.
     let e = lnode.dcs.member_remove(&lhex, &lname).await.unwrap_err();
     assert_eq!(e.code, MemberOpCode::NodeRemoved, "{e}");
+    // It knows: its own membership no longer lists it.
+    assert!(DcsAdapter::raft_removed(lnode.dcs.as_ref()));
+    assert_eq!(lnode.dcs.raft_role_name(), None);
     // The next leader finishes it.
     if finish_by_add {
         let j = fx.joiner("node9").await;

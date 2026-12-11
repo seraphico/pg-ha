@@ -1782,8 +1782,16 @@ impl DcsAdapter for RaftDcs {
             cluster_id: id.cluster_id.map(crate::bootstrap::fmt_cluster_id),
         })
     }
+    /// Refused as removed, or the node's own membership no longer lists it
+    /// (a Raft leader that removed itself applied that membership; it sends
+    /// no Raft RPC afterwards, so nothing would refuse it).
     fn raft_removed(&self) -> bool {
-        self.store.raft_removed()
+        if self.store.raft_removed() {
+            return true;
+        }
+        let metrics = self.raft.metrics().borrow().clone();
+        let membership = metrics.membership_config.membership();
+        membership.nodes().next().is_some() && membership.get_node(&metrics.id).is_none()
     }
     fn raft_role_name(&self) -> Option<&'static str> {
         let metrics = self.raft.metrics().borrow().clone();

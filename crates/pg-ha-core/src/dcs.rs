@@ -157,9 +157,10 @@ pub trait DcsAdapter: Send + Sync {
     fn raft_role_name(&self) -> Option<&'static str> {
         None
     }
-    /// This node's own DCS traffic was refused because the cluster removed it
-    /// (`node removed:`). Cleared when a request is accepted again. False for
-    /// adapters without a consensus group.
+    /// The cluster removed this node: its own DCS traffic was refused as
+    /// removed (`node removed:`, cleared when a request is accepted again), or
+    /// its own membership no longer lists it. False for adapters without a
+    /// consensus group.
     fn raft_removed(&self) -> bool {
         false
     }

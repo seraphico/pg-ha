@@ -1599,21 +1599,35 @@ test_r_leader() {
     case "$out" in *node_removed*) pass "remove leader: the removed leader answers node_removed" ;; *) fail "remove leader: the removed leader did not answer node_removed ($out)" ;; esac
     out=$(ctl_exec "$n" member remove "$id" --name "$name" --wait); rc=$?
     assert_eq "0" "$rc" "remove leader: pg-ha-ctl member remove --wait through node$n exits 0 ($out)"
-    case "$out" in *already*) pass "remove leader: the repeat answers already_removed" ;; *) fail "remove leader: the repeat did not answer already_removed ($out)" ;; esac
+    case "$out" in *"not a member of the cluster any more"*) pass "remove leader: the repeat reports the removal as finished" ;; *) fail "remove leader: the repeat did not report the removal as finished ($out)" ;; esac
+    mremove "$(nurl "$n")" "$id" "$name"
+    assert_eq "already_removed" "$(mj .code)" "remove leader: a repeat over REST answers already_removed"
     wait_voters 3 60 && pass "remove leader: 3 voters" || fail "remove leader: $(mem_voters) voters"
     assert_eq "0" "$(mem_count "node$l:2380")" "remove leader: node$l is out of the membership"
     madd_settled "$(nurl "$n")" "$name" "node$l:2380" "$id"
     assert_eq "node_id_removed" "$(mj .details.reason)" "remove leader: the old leader's id is in the removed-node record"
     assert_eq "null" "$(EXCLUDE="$l" mem '.membership.change')" "remove leader: the marker is gone (membership.change is null)"
     log_info "remove leader: node$l restarts with its old data directory after the removal was finished"
-    local refused_before=0 refused_after=0 k
+    local refused_before=0 refused_after=0 k newl2 locks0
     for k in 1 2 3 4; do [ "$k" != "$l" ] && refused_before=$((refused_before + $(nlog_count "$k" "node removed"))); done
+    locks0=$(nlog_count "$l" "Acquired leader lock")
+    newl2=$(raft_leader_node)
     docker restart -t 20 "$(cname "$l")" > /dev/null
     deadline=$((SECONDS + 150))
     while [ "$(curl "${CURL_OPTS[@]}" -m 3 "$(nurl "$l")/node" 2>/dev/null | jq -r '.raft_removed')" != true ] && [ $SECONDS -lt $deadline ]; do sleep 3; done
+    sleep 60
     for k in 1 2 3 4; do [ "$k" != "$l" ] && refused_after=$((refused_after + $(nlog_count "$k" "node removed"))); done
-    assert_eq "true" "$(curl "${CURL_OPTS[@]}" -m 3 "$(nurl "$l")/node" 2>/dev/null | jq -r '.raft_removed')" "remove leader: the restarted former leader reports raft_removed (its RPCs get 409)"
-    if [ "$refused_after" -gt "$refused_before" ]; then pass "remove leader: the other nodes refused the former leader's RPCs (node removed)"; else fail "remove leader: no node logged a refusal of the restarted former leader"; fi
+    # It applied the membership without itself before it stepped down, so it
+    # neither campaigns nor is replicated to: it sends no Raft RPC that could
+    # be refused. It knows it was removed from its own membership.
+    assert_eq "true" "$(curl "${CURL_OPTS[@]}" -m 3 "$(nurl "$l")/node" 2>/dev/null | jq -r '.raft_removed')" "remove leader: the restarted former leader reports raft_removed"
+    assert_eq "null" "$(curl "${CURL_OPTS[@]}" -m 3 "$(nurl "$l")/node" 2>/dev/null | jq -r '.raft_role')" "remove leader: the restarted former leader has no Raft role"
+    log_info "remove leader: refusals logged by the others while it ran: $((refused_after - refused_before)) (it sends no Raft RPC)"
+    out=$(ctl_exec "$l" member remove "$id" --name "$name")
+    case "$out" in *node_removed*) pass "remove leader: a command sent to the restarted former leader answers node_removed" ;; *) fail "remove leader: the restarted former leader did not answer node_removed ($out)" ;; esac
+    assert_eq "$newl2" "$(raft_leader_node)" "remove leader: the Raft leader is unchanged while the former leader runs"
+    assert_eq "0" "$(($(nlog_count "$l" "Acquired leader lock") - locks0))" "remove leader: the restarted former leader never got the leader lock"
+    assert_ne "f" "$(pg_exec "$l" 'select pg_is_in_recovery()')" "remove leader: its PostgreSQL is not writable"
     assert_eq "0" "$(mem_count "node$l:2380")" "remove leader: the restarted former leader is not back in the membership"
     sleep 20
     gap=$(writer_max_gap "$t0" "$(now_s)")
