@@ -117,6 +117,21 @@ pub trait DcsAdapter: Send + Sync {
             serde_json::Value::Null,
         ))
     }
+    /// Remove the node `node_id` (16 hex digits, named `name`) from the
+    /// cluster. Any node accepts the call. Repeating it after an interruption
+    /// continues the removal; once it is done the answer is `already_removed`.
+    async fn member_remove(
+        &self,
+        node_id: &str,
+        name: &str,
+    ) -> std::result::Result<MemberOpOk, MemberOpError> {
+        let _ = (node_id, name);
+        Err(MemberOpError::new(
+            MemberOpCode::DcsUnavailable,
+            "this DCS does not support membership changes",
+            serde_json::Value::Null,
+        ))
+    }
     /// Roll back an interrupted promote (a joint configuration) so that the
     /// node is a non-voting member again. Any node accepts the call.
     async fn member_cancel(&self) -> std::result::Result<MemberOpOk, MemberOpError> {

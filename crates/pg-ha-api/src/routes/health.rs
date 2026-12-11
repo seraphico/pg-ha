@@ -246,6 +246,34 @@ fn recovery_json(r: Option<&pg_ha_core::cluster::Recovery>) -> serde_json::Value
         "expires_in_ms": r.expire_at_ms.map(|at| at.saturating_sub(now)),
     })
 }
+/// The `members` array of `GET /cluster`: the cascade topology with each
+/// member's `raft_role` (`voter` or `learner`). It is `null` for a member
+/// whose record has no node id and for an id that is not in the Raft
+/// membership (a record that outlived its node), and everywhere when the DCS
+/// has no membership.
+pub(crate) fn members_json(
+    topology: &[pg_ha_core::cascading::CascadeNode],
+    membership: Option<&pg_ha_core::MembershipView>,
+) -> serde_json::Value {
+    let members = topology
+        .iter()
+        .map(|node| {
+            let mut value = serde_json::to_value(node).unwrap_or(serde_json::Value::Null);
+            let role = membership.and_then(|m| {
+                let id = node.node_id.as_deref()?;
+                m.nodes
+                    .iter()
+                    .find(|n| n.node_id.eq_ignore_ascii_case(id))
+                    .map(|n| n.role.clone())
+            });
+            if let Some(obj) = value.as_object_mut() {
+                obj.insert("raft_role".to_string(), json!(role));
+            }
+            value
+        })
+        .collect::<Vec<_>>();
+    serde_json::Value::Array(members)
+}
 /// GET /cluster — Cluster members summary with cascade topology
 pub(crate) async fn get_cluster(State(state): State<RouterState>) -> impl IntoResponse {
     let s = state.app.read().await;
@@ -260,7 +288,7 @@ pub(crate) async fn get_cluster(State(state): State<RouterState>) -> impl IntoRe
                 return Json(json!({
                     "scope": s.scope,
                     "cluster_id": cluster_id,
-                    "members": topology,
+                    "members": members_json(&topology, membership.as_ref()),
                     "sync": sync_json(cluster.sync_state.as_ref(), s.quorum_n),
                     "election": election_json(&s),
                     "recovery": recovery_json(cluster.recovery.as_ref()),

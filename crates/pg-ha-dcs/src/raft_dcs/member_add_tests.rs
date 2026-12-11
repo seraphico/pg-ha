@@ -119,7 +119,7 @@ impl Fx {
         }
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
         loop {
-            let m = self.leader().dcs.metrics_summary();
+            let m = self.leader().dcs.metrics_summary().await;
             if m.voters
                 .iter()
                 .all(|(_, lag)| lag.is_some_and(|l| l <= crate::membership::CATCH_UP_LAG))

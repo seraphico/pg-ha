@@ -70,6 +70,7 @@ fn metrics() -> MetricsSummary {
         joint: false,
         voters: vec![(A, Some(0)), (B, Some(3)), (C, Some(100))],
         node_count: 3,
+        marker: MarkerRead::Absent,
     }
 }
 
@@ -718,13 +719,18 @@ fn a_learner_more_than_100_entries_behind_is_not_caught_up() {
 }
 #[test]
 fn cancel_rolls_a_joint_promote_back_to_the_old_voters() {
-    let plan = plan_cancel(&joint(), &|_| false).unwrap();
-    assert_eq!(plan.old, set(&[A, B, C]));
-    assert_eq!(plan.target, NEW);
+    let plan = plan_cancel(&joint(), &MarkerRead::Absent, &|_| false).unwrap();
+    assert_eq!(
+        plan,
+        CancelPlan::RollBackJoint {
+            old: set(&[A, B, C]),
+            target: NEW
+        }
+    );
 }
 #[test]
 fn cancel_without_a_joint_configuration_is_not_found() {
-    let r = plan_cancel(&uniform(), &|_| false).unwrap_err();
+    let r = plan_cancel(&uniform(), &MarkerRead::Absent, &|_| false).unwrap_err();
     assert_eq!(
         (r.code, r.reason),
         (MemberOpCode::MemberNotFound, "no_change")
@@ -733,12 +739,12 @@ fn cancel_without_a_joint_configuration_is_not_found() {
 #[test]
 fn cancel_is_refused_when_a_removed_node_is_involved() {
     for removed in [A, NEW] {
-        let r = plan_cancel(&joint(), &|id| id == removed).unwrap_err();
+        let r = plan_cancel(&joint(), &MarkerRead::Absent, &|id| id == removed).unwrap_err();
         assert_eq!(r.code, MemberOpCode::ChangePastPointOfNoReturn, "{removed}");
         assert_eq!(r.details["node_id"], fmt_node_id(removed));
     }
     // Control: a removed id outside both sets does not matter.
-    assert!(plan_cancel(&joint(), &|id| id == 0x99).is_ok());
+    assert!(plan_cancel(&joint(), &MarkerRead::Absent, &|id| id == 0x99).is_ok());
     // Past the point of no return wins over the other refusals.
     let removal = MembershipState {
         configs: vec![set(&[A, B, C, NEW]), set(&[A, B, C])],
@@ -746,7 +752,9 @@ fn cancel_is_refused_when_a_removed_node_is_involved() {
         ..uniform()
     };
     assert_eq!(
-        plan_cancel(&removal, &|id| id == NEW).unwrap_err().code,
+        plan_cancel(&removal, &MarkerRead::Absent, &|id| id == NEW)
+            .unwrap_err()
+            .code,
         MemberOpCode::ChangePastPointOfNoReturn
     );
 }
@@ -756,7 +764,7 @@ fn cancel_waits_for_a_commit_and_refuses_other_joint_shapes() {
         committed: false,
         ..joint()
     };
-    let r = plan_cancel(&uncommitted, &|_| false).unwrap_err();
+    let r = plan_cancel(&uncommitted, &MarkerRead::Absent, &|_| false).unwrap_err();
     assert_eq!(
         (r.code, r.reason),
         (MemberOpCode::MemberChangeRefused, "change_in_progress")
@@ -765,9 +773,663 @@ fn cancel_waits_for_a_commit_and_refuses_other_joint_shapes() {
         configs: vec![set(&[A, B, C, NEW]), set(&[A, B, C])],
         ..uniform()
     };
-    let r = plan_cancel(&removal, &|_| false).unwrap_err();
+    // The joint step of a removal can only be completed: the removed-node
+    // record has the id before that step is written.
+    let r = plan_cancel(&removal, &MarkerRead::Absent, &|_| false).unwrap_err();
+    assert_eq!(r.code, MemberOpCode::ChangePastPointOfNoReturn);
+    assert_eq!(r.details["node_id"], fmt_node_id(NEW));
+    // Another joint shape is not a promote.
+    let other = MembershipState {
+        configs: vec![set(&[A, B]), set(&[A, C])],
+        ..uniform()
+    };
+    let r = plan_cancel(&other, &MarkerRead::Absent, &|_| false).unwrap_err();
     assert_eq!(
         (r.code, r.reason),
         (MemberOpCode::MemberChangeRefused, "change_in_progress")
     );
+}
+
+// ---------------------------------------------------------------- remove
+
+fn marker_for(id: NodeId, name: &str) -> MarkerRead {
+    let marker = Marker::remove(id, name, "h:1", 7);
+    let raw = serde_json::to_string(&marker).unwrap();
+    MarkerRead::Present { marker, raw }
+}
+/// A uniform membership of the voters A, B, C and the learner NEW.
+fn nodes_without(ids: &[NodeId]) -> MembershipState {
+    let mut state = uniform();
+    for id in ids {
+        state.nodes.remove(id);
+        for c in &mut state.configs {
+            c.remove(id);
+        }
+    }
+    state
+}
+/// The joint step of removing `id` from A, B, C, NEW.
+fn joint_removing(id: NodeId) -> MembershipState {
+    let old = set(&[A, B, C]);
+    let mut new = old.clone();
+    new.remove(&id);
+    MembershipState {
+        nodes: set(&[A, B, C, NEW]),
+        configs: vec![old, new],
+        committed: true,
+    }
+}
+fn steps(plan: &RemovePlan) -> Vec<RemoveStep> {
+    plan.steps.clone()
+}
+use RemoveStep::{
+    ChangeMembership, CreateMarker, DeleteMarker, DeleteRecord, Drain, Gates, Recheck,
+};
+const TOMB: RemoveStep = RemoveStep::Tombstone;
+
+#[test]
+fn tombstone_appends_once_and_keeps_the_newest_thousand() {
+    let mut t = Tombstone::empty();
+    assert!(t.push(A));
+    assert!(!t.push(A), "a second push of the same id changes nothing");
+    assert_eq!(t.len(), 1);
+    assert_eq!(
+        t.render(),
+        r#"{"format_version":1,"ids":["000000000000000a"]}"#
+    );
+    assert_eq!(Tombstone::parse(&t.render()).unwrap(), t);
+    let mut big = Tombstone::empty();
+    for i in 1..=(TOMBSTONE_LIMIT as u64 + 5) {
+        big.push(i);
+    }
+    assert_eq!(big.len(), TOMBSTONE_LIMIT);
+    assert!(
+        !big.contains(1) && !big.contains(5),
+        "the oldest are dropped"
+    );
+    assert!(big.contains(6) && big.contains(TOMBSTONE_LIMIT as u64 + 5));
+}
+#[test]
+fn tombstone_parse_refuses_what_it_cannot_rewrite() {
+    for bad in [
+        "",
+        "not json",
+        r#"{"ids":["000000000000000a"]}"#,
+        r#"{"format_version":2,"ids":[]}"#,
+        r#"{"format_version":1,"ids":["a"]}"#,
+        r#"{"format_version":1,"ids":["000000000000000g"]}"#,
+        r#"{"format_version":1,"ids":["000000000000000a","000000000000000a"]}"#,
+        r#"{"format_version":1,"ids":[1]}"#,
+    ] {
+        assert!(Tombstone::parse(bad).is_err(), "{bad:?}");
+    }
+    // Control: the same shape with a valid id parses.
+    assert!(Tombstone::parse(r#"{"format_version":1,"ids":["000000000000000a"]}"#).is_ok());
+    assert!(Tombstone::parse(r#"{"format_version":1,"ids":[]}"#).is_ok());
+}
+#[test]
+fn marker_reads_as_absent_present_or_unreadable() {
+    let m = Marker::remove(A, "n1", "n1:2380", 5);
+    let raw = serde_json::to_string(&m).unwrap();
+    assert!(matches!(
+        MarkerRead::parse(&raw),
+        MarkerRead::Present { .. }
+    ));
+    assert_eq!(MarkerRead::parse(&raw).target(), Some(A));
+    for bad in [
+        "x",
+        "{}",
+        r#"{"format_version":2,"op":"remove","node_id":"000000000000000a","name":"n","addr":"a","started_at_ms":1}"#,
+        r#"{"format_version":1,"op":"other","node_id":"000000000000000a","name":"n","addr":"a","started_at_ms":1}"#,
+        r#"{"format_version":1,"op":"remove","node_id":"zz","name":"n","addr":"a","started_at_ms":1}"#,
+    ] {
+        assert!(
+            matches!(MarkerRead::parse(bad), MarkerRead::Unreadable { .. }),
+            "{bad}"
+        );
+    }
+}
+#[test]
+fn a_marker_blocks_add_and_promote_but_not_its_own_remove() {
+    let mut m = metrics();
+    m.marker = marker_for(C, "n3");
+    assert_eq!(
+        reason(check_add_preconditions(&healthy(), &m)),
+        "change_in_progress"
+    );
+    assert_eq!(
+        reason(check_promote_ready(&healthy(), &m, NEW, Some(0))),
+        "change_in_progress"
+    );
+    m.marker = MarkerRead::Unreadable { raw: "x".into() };
+    assert_eq!(
+        reason(check_add_preconditions(&healthy(), &m)),
+        "change_in_progress"
+    );
+    // Control: no marker.
+    assert!(check_add_preconditions(&healthy(), &metrics()).is_ok());
+    // The remove's own gates do not look at the marker (the plan did).
+    m.marker = marker_for(C, "n3");
+    assert!(check_remove_preconditions(&healthy(), &m, &voter_target(C, "n3")).is_ok());
+}
+#[test]
+fn remove_target_reads_the_joint_step_of_a_removal() {
+    assert_eq!(joint_removing(C).remove_target(), Some(C));
+    assert_eq!(joint_removing(C).promote_target(), None);
+    assert_eq!(joint().remove_target(), None);
+    assert_eq!(uniform().remove_target(), None);
+    // Two ids at once, or a replacement, are not a remove.
+    for configs in [
+        vec![set(&[A, B, C]), set(&[A])],
+        vec![set(&[A, B, C]), set(&[A, B, NEW])],
+    ] {
+        let state = MembershipState {
+            configs,
+            ..uniform()
+        };
+        assert_eq!(state.remove_target(), None);
+    }
+}
+
+#[test]
+fn plan_of_a_fresh_remove_runs_every_step() {
+    let plan = plan_remove(C, &uniform(), false, &MarkerRead::Absent, A).unwrap();
+    assert_eq!(plan.kind, RemoveKind::Fresh);
+    assert_eq!(plan.change, ChangeKind::RemoveVoter);
+    assert_eq!(
+        steps(&plan),
+        [
+            Gates,
+            CreateMarker,
+            Drain,
+            Recheck,
+            TOMB,
+            ChangeMembership,
+            DeleteRecord,
+            DeleteMarker
+        ]
+    );
+    let plan = plan_remove(NEW, &uniform(), false, &MarkerRead::Absent, A).unwrap();
+    assert_eq!(plan.change, ChangeKind::RemoveLearner);
+    assert_eq!(plan.steps.len(), 8);
+}
+#[test]
+fn the_tombstone_comes_before_the_membership_change_unless_the_leader_goes() {
+    for target in [B, C, NEW] {
+        let plan = plan_remove(target, &uniform(), false, &MarkerRead::Absent, A).unwrap();
+        let at = |step| plan.steps.iter().position(|s| *s == step);
+        assert!(at(TOMB) < at(ChangeMembership), "{target}");
+        assert!(at(Drain) < at(TOMB), "{target}");
+        assert!(at(Recheck) < at(TOMB), "{target}");
+    }
+    // The leader steps down once the change applies; its record and marker
+    // are left to the next leader.
+    let plan = plan_remove(A, &uniform(), false, &MarkerRead::Absent, A).unwrap();
+    assert_eq!(
+        steps(&plan),
+        [Gates, CreateMarker, Drain, Recheck, ChangeMembership]
+    );
+}
+#[test]
+fn a_remove_resumes_from_the_marker_and_the_tombstone() {
+    let marker = marker_for(C, "n3");
+    let plan = plan_remove(C, &uniform(), false, &marker, A).unwrap();
+    assert_eq!(plan.kind, RemoveKind::Resume);
+    assert_eq!(
+        steps(&plan),
+        [
+            Drain,
+            Recheck,
+            TOMB,
+            ChangeMembership,
+            DeleteRecord,
+            DeleteMarker
+        ]
+    );
+    // The record has the id: no gates, no wait, only the way forward.
+    let plan = plan_remove(C, &uniform(), true, &marker, A).unwrap();
+    assert_eq!(plan.kind, RemoveKind::Resume);
+    assert_eq!(steps(&plan), [ChangeMembership, DeleteRecord, DeleteMarker]);
+    let plan = plan_remove(C, &uniform(), true, &MarkerRead::Absent, A).unwrap();
+    assert_eq!(steps(&plan), [ChangeMembership, DeleteRecord, DeleteMarker]);
+    // The leader as target, resumed after the record had it somehow.
+    let plan = plan_remove(A, &uniform(), true, &marker_for(A, "n1"), A).unwrap();
+    assert_eq!(steps(&plan), [ChangeMembership]);
+}
+#[test]
+fn the_joint_step_of_the_same_target_is_completed() {
+    let plan = plan_remove(C, &joint_removing(C), true, &marker_for(C, "n3"), A).unwrap();
+    assert_eq!(plan.kind, RemoveKind::Resume);
+    assert_eq!(plan.change, ChangeKind::CompleteJoint);
+    assert_eq!(steps(&plan), [ChangeMembership, DeleteRecord, DeleteMarker]);
+    // The id is not recorded yet: write it first.
+    let plan = plan_remove(C, &joint_removing(C), false, &marker_for(C, "n3"), A).unwrap();
+    assert_eq!(
+        steps(&plan),
+        [TOMB, ChangeMembership, DeleteRecord, DeleteMarker]
+    );
+    // The leader as target: only the change.
+    let plan = plan_remove(A, &joint_removing(A), false, &marker_for(A, "n1"), A).unwrap();
+    assert_eq!(steps(&plan), [ChangeMembership]);
+}
+#[test]
+fn another_joint_configuration_is_a_change_in_progress() {
+    for (state, why) in [
+        (joint_removing(B), "another target"),
+        (joint(), "a promote"),
+    ] {
+        let r = plan_remove(C, &state, false, &MarkerRead::Absent, A).unwrap_err();
+        assert_eq!(
+            (r.code, r.reason),
+            (MemberOpCode::MemberChangeRefused, "change_in_progress"),
+            "{why}"
+        );
+    }
+    // Control: the same target is let through.
+    assert!(plan_remove(C, &joint_removing(C), true, &MarkerRead::Absent, A).is_ok());
+}
+#[test]
+fn a_node_that_is_gone_is_already_removed_finished_or_not_found() {
+    let gone = nodes_without(&[C]);
+    let plan = plan_remove(C, &gone, true, &MarkerRead::Absent, A).unwrap();
+    assert_eq!(plan.kind, RemoveKind::AlreadyRemoved);
+    assert_eq!(plan.change, ChangeKind::None);
+    assert_eq!(steps(&plan), [DeleteRecord, DeleteMarker]);
+    // Out of the membership, not in the record, the marker has it: the leader
+    // that did it stepped down; finish.
+    let plan = plan_remove(C, &gone, false, &marker_for(C, "n3"), A).unwrap();
+    assert_eq!(plan.kind, RemoveKind::Finish);
+    assert_eq!(steps(&plan), [TOMB, DeleteRecord, DeleteMarker]);
+    // Out, not recorded, no marker: it never was a member.
+    let r = plan_remove(C, &gone, false, &MarkerRead::Absent, A).unwrap_err();
+    assert_eq!(
+        (r.code, r.reason),
+        (MemberOpCode::MemberNotFound, "not_a_member")
+    );
+    // A marker for another node does not make it a member.
+    let r = plan_remove(C, &gone, false, &marker_for(B, "n2"), A).unwrap_err();
+    assert_eq!(r.code, MemberOpCode::MemberNotFound);
+}
+#[test]
+fn a_marker_of_another_node_or_an_unreadable_one_is_a_change_in_progress() {
+    let r = plan_remove(C, &uniform(), false, &marker_for(B, "n2"), A).unwrap_err();
+    assert_eq!(r.reason, "change_in_progress");
+    assert_eq!(r.details["change_node_id"], fmt_node_id(B));
+    let r = plan_remove(
+        C,
+        &uniform(),
+        false,
+        &MarkerRead::Unreadable { raw: "x".into() },
+        A,
+    )
+    .unwrap_err();
+    assert_eq!(r.reason, "change_in_progress");
+    let uncommitted = MembershipState {
+        committed: false,
+        ..uniform()
+    };
+    let r = plan_remove(C, &uncommitted, false, &MarkerRead::Absent, A).unwrap_err();
+    assert_eq!(r.reason, "change_in_progress");
+}
+
+fn voter_target(id: NodeId, name: &str) -> RemoveTarget {
+    RemoveTarget {
+        id,
+        name: name.into(),
+        is_voter: true,
+    }
+}
+fn learner_target() -> RemoveTarget {
+    RemoveTarget {
+        id: NEW,
+        name: "n4".into(),
+        is_voter: false,
+    }
+}
+fn remove_reason(c: &Cluster, m: &MetricsSummary, t: &RemoveTarget) -> &'static str {
+    check_remove_preconditions(c, m, t).unwrap_err().reason
+}
+fn data(entries: &[(&str, Value)]) -> Option<ClusterConfig> {
+    Some(ClusterConfig {
+        version: 1,
+        data: entries
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), v.clone()))
+            .collect(),
+    })
+}
+#[test]
+fn a_healthy_cluster_lets_a_voter_and_a_learner_go() {
+    assert!(check_remove_preconditions(&healthy(), &metrics(), &voter_target(C, "n3")).is_ok());
+    assert!(check_remove_preconditions(&healthy(), &metrics(), &learner_target()).is_ok());
+}
+#[test]
+fn remove_refuses_each_unhealthy_condition_and_passes_without_it() {
+    let t = voter_target(C, "n3");
+    let cases: [(&str, fn(&mut Cluster, &mut MetricsSummary)); 8] = [
+        ("change_in_progress", |_, m| m.joint = true),
+        ("voter_offline", |c, _| c.members.retain(|m| m.name != "n2")),
+        ("voter_not_caught_up", |_, m| m.voters[1].1 = Some(500)),
+        ("no_primary", |c, _| c.leader = None),
+        ("cluster_paused", |c, _| {
+            c.config = data(&[("pause", json!(true))])
+        }),
+        ("recovery_grant_active", |c, _| c.recovery = Some(grant())),
+        ("switchover_pending", |c, _| {
+            c.failover = Some(Failover {
+                leader: Some("n1".into()),
+                candidate: None,
+                scheduled_at: None,
+            })
+        }),
+        ("sync_not_settled", |c, _| {
+            c.sync_state = Some(quorum_sync());
+        }),
+    ];
+    for (expected, break_it) in cases {
+        let (mut c, mut m) = (healthy(), metrics());
+        break_it(&mut c, &mut m);
+        assert_eq!(remove_reason(&c, &m, &t), expected);
+    }
+    // Controls: the same cluster with the condition undone passes.
+    let mut c = healthy();
+    c.sync_state = Some(quorum_sync());
+    c.members[0].quorum_settled = Some(true);
+    assert!(check_remove_preconditions(&c, &metrics(), &t).is_ok());
+}
+#[test]
+fn remove_refuses_the_lock_holder_and_the_sync_leader() {
+    let c = healthy();
+    let r = check_remove_preconditions(&c, &metrics(), &voter_target(A, "n1")).unwrap_err();
+    assert_eq!(r.reason, "target_holds_leader_lock");
+    assert_eq!(r.code, MemberOpCode::MemberChangeRefused);
+    // The holder is found by the record's id as well as by the name given.
+    let r = check_remove_preconditions(&c, &metrics(), &voter_target(A, "other")).unwrap_err();
+    assert_eq!(r.reason, "target_holds_leader_lock");
+    let mut c = healthy();
+    c.sync_state = Some(SyncState {
+        leader: "n3".into(),
+        sync_standby: Some("n2".into()),
+        quorum: 0,
+        kind: SyncKind::Priority,
+    });
+    assert_eq!(
+        remove_reason(&c, &metrics(), &voter_target(C, "n3")),
+        "target_is_sync_leader"
+    );
+    // Control: another node is not the sync leader.
+    assert!(check_remove_preconditions(&c, &metrics(), &voter_target(B, "n2")).is_ok());
+    // An empty /sync names nobody.
+    c.sync_state = Some(SyncState {
+        leader: String::new(),
+        sync_standby: None,
+        quorum: 0,
+        kind: SyncKind::Priority,
+    });
+    assert!(check_remove_preconditions(&c, &metrics(), &voter_target(C, "n3")).is_ok());
+}
+#[test]
+fn remove_refuses_the_source_of_a_cascade() {
+    let mut c = healthy();
+    c.members[1]
+        .tags
+        .insert("replicatefrom".into(), json!("N3"));
+    let r = check_remove_preconditions(&c, &metrics(), &voter_target(C, "n3")).unwrap_err();
+    assert_eq!(r.reason, "cascade_source");
+    assert_eq!(r.details["followers"], json!(["n2"]));
+    // Control: the tag names another node.
+    c.members[1]
+        .tags
+        .insert("replicatefrom".into(), json!("n1"));
+    assert!(check_remove_preconditions(&c, &metrics(), &voter_target(C, "n3")).is_ok());
+}
+#[test]
+fn remove_refuses_to_leave_fewer_synchronous_standbys_than_configured() {
+    let mut c = healthy();
+    c.config = data(&[
+        ("synchronous_mode", json!("quorum")),
+        ("synchronous_node_count", json!(2)),
+    ]);
+    c.sync_state = Some(quorum_sync());
+    c.members[0].quorum_settled = Some(true);
+    let r = check_remove_preconditions(&c, &metrics(), &voter_target(C, "n3")).unwrap_err();
+    assert_eq!(r.reason, "sync_would_degrade");
+    assert_eq!(r.details["eligible"], 1);
+    // Controls: a count of one, asynchronous mode, an unparsable mode, and a
+    // spare replica each let it through.
+    for config in [
+        data(&[
+            ("synchronous_mode", json!("quorum")),
+            ("synchronous_node_count", json!(1)),
+        ]),
+        data(&[
+            ("synchronous_mode", json!("async")),
+            ("synchronous_node_count", json!(2)),
+        ]),
+        data(&[
+            ("synchronous_mode", json!(true)),
+            ("synchronous_node_count", json!(2)),
+        ]),
+    ] {
+        c.config = config;
+        assert!(
+            check_remove_preconditions(&c, &metrics(), &voter_target(C, "n3")).is_ok(),
+            "{:?}",
+            c.config
+        );
+    }
+    c.config = data(&[
+        ("synchronous_mode", json!("sync")),
+        ("synchronous_node_count", json!(2)),
+    ]);
+    c.sync_state = Some(SyncState {
+        kind: SyncKind::Priority,
+        ..quorum_sync()
+    });
+    assert_eq!(
+        remove_reason(&c, &metrics(), &voter_target(C, "n3")),
+        "sync_would_degrade"
+    );
+    c.members.push(record("n4", NEW, MemberRole::Replica));
+    assert!(check_remove_preconditions(&c, &metrics(), &voter_target(C, "n3")).is_ok());
+    // A nosync replica does not count; neither does one that is not running.
+    c.members[3].tags.insert("nosync".into(), json!(true));
+    assert_eq!(
+        remove_reason(&c, &metrics(), &voter_target(C, "n3")),
+        "sync_would_degrade"
+    );
+    c.members[3].tags.clear();
+    c.members[3].state = MemberState::Stopped;
+    assert_eq!(
+        remove_reason(&c, &metrics(), &voter_target(C, "n3")),
+        "sync_would_degrade"
+    );
+}
+#[test]
+fn an_offline_voter_goes_when_every_other_voter_is_up_and_two_remain() {
+    let mut c = healthy();
+    c.members.retain(|m| m.name != "n3");
+    // Voters A, B stay: online and caught up. Control: the target's own lag
+    // and record do not count.
+    let mut m = metrics();
+    m.voters[2].1 = None;
+    assert!(check_remove_preconditions(&c, &m, &voter_target(C, "n3")).is_ok());
+    // Another voter offline too.
+    let mut c2 = c.clone();
+    c2.members.retain(|m| m.name != "n2");
+    assert_eq!(
+        remove_reason(&c2, &m, &voter_target(C, "n3")),
+        "voter_offline"
+    );
+    // Another voter behind.
+    let mut m2 = m.clone();
+    m2.voters[1].1 = Some(900);
+    assert_eq!(
+        remove_reason(&c, &m2, &voter_target(C, "n3")),
+        "voter_not_caught_up"
+    );
+    // One voter would remain: refused for an offline target ...
+    let mut m3 = m.clone();
+    m3.voters.remove(1);
+    let r = check_remove_preconditions(&c, &m3, &voter_target(C, "n3")).unwrap_err();
+    assert_eq!(r.reason, "would_leave_no_voters");
+    assert_eq!(r.details["remaining"], 1);
+    assert_eq!(r.details["required"], 2);
+    // ... and allowed for an online one (control).
+    let online = healthy();
+    assert!(check_remove_preconditions(&online, &m3, &voter_target(C, "n3")).is_ok());
+    // Nobody would remain.
+    let mut m4 = metrics();
+    m4.voters = vec![(C, Some(0))];
+    let r = check_remove_preconditions(&online, &m4, &voter_target(C, "n3")).unwrap_err();
+    assert_eq!(r.reason, "would_leave_no_voters");
+    assert_eq!(r.details["required"], 1);
+}
+#[test]
+fn a_learner_goes_without_asking_the_voters() {
+    let mut c = healthy();
+    c.members.retain(|m| m.name != "n2");
+    let mut m = metrics();
+    m.voters[0].1 = Some(900);
+    m.voters[1].1 = None;
+    assert!(check_remove_preconditions(&c, &m, &learner_target()).is_ok());
+    // The same conditions refuse an add and a voter's removal.
+    assert_eq!(reason(check_add_preconditions(&c, &m)), "voter_offline");
+    assert_eq!(
+        remove_reason(&c, &m, &voter_target(C, "n3")),
+        "voter_offline"
+    );
+    // The other gates still apply to a learner.
+    c.leader = None;
+    assert_eq!(remove_reason(&c, &m, &learner_target()), "no_primary");
+}
+#[test]
+fn remove_reports_the_first_failing_gate() {
+    let mut c = healthy();
+    c.members[1]
+        .tags
+        .insert("replicatefrom".into(), json!("n3"));
+    c.config = data(&[
+        ("pause", json!(true)),
+        ("synchronous_mode", json!("quorum")),
+        ("synchronous_node_count", json!(2)),
+    ]);
+    c.recovery = Some(grant());
+    c.failover = Some(Failover {
+        leader: None,
+        candidate: None,
+        scheduled_at: None,
+    });
+    c.sync_state = Some(SyncState {
+        leader: "n3".into(),
+        ..quorum_sync()
+    });
+    let mut m = metrics();
+    m.joint = true;
+    m.voters = vec![(A, Some(0)), (B, Some(500)), (C, Some(0))];
+    c.members.retain(|r| r.name != "n2");
+    c.members.push(record("n2", B, MemberRole::Replica));
+    c.members.retain(|r| r.name != "n1");
+    let t = voter_target(A, "n1");
+    let mut order = Vec::new();
+    loop {
+        match check_remove_preconditions(&c, &m, &t) {
+            Ok(()) => break,
+            Err(r) => {
+                order.push(r.reason);
+                match r.reason {
+                    "change_in_progress" => m.joint = false,
+                    "voter_not_caught_up" => m.voters[1].1 = Some(0),
+                    "no_primary" => {
+                        c.members.push(record("n1", A, MemberRole::Primary));
+                        c.leader = Some(Leader {
+                            name: "n1".into(),
+                            version: 1,
+                        });
+                    }
+                    "cluster_paused" => {
+                        c.config = data(&[
+                            ("synchronous_mode", json!("quorum")),
+                            ("synchronous_node_count", json!(2)),
+                        ])
+                    }
+                    "recovery_grant_active" => c.recovery = None,
+                    "switchover_pending" => c.failover = None,
+                    "sync_not_settled" => c.members.last_mut().unwrap().quorum_settled = Some(true),
+                    // The gates after the lock holder are checked one by one
+                    // above; the chain ends here.
+                    _ => break,
+                }
+            }
+        }
+    }
+    assert_eq!(
+        order,
+        [
+            "change_in_progress",
+            "voter_not_caught_up",
+            "no_primary",
+            "cluster_paused",
+            "recovery_grant_active",
+            "switchover_pending",
+            "sync_not_settled",
+            "target_holds_leader_lock",
+        ],
+        "{order:?}"
+    );
+}
+
+#[test]
+fn cancel_clears_a_marker_that_is_before_its_point_of_no_return() {
+    let marker = marker_for(C, "n3");
+    let raw = match &marker {
+        MarkerRead::Present { raw, .. } => raw.clone(),
+        _ => unreachable!(),
+    };
+    let plan = plan_cancel(&uniform(), &marker, &|_| false).unwrap();
+    assert!(
+        matches!(&plan, CancelPlan::ClearMarker { raw: r, marker: Some(m) } if *r == raw && m.name == "n3")
+    );
+    // An unreadable marker can be cleared as well, by its raw text.
+    let bad = MarkerRead::Unreadable { raw: "x".into() };
+    assert_eq!(
+        plan_cancel(&uniform(), &bad, &|_| false).unwrap(),
+        CancelPlan::ClearMarker {
+            raw: "x".into(),
+            marker: None
+        }
+    );
+}
+#[test]
+fn cancel_of_a_removal_is_refused_past_the_point_of_no_return() {
+    let marker = marker_for(C, "n3");
+    // The record has the id.
+    let r = plan_cancel(&uniform(), &marker, &|id| id == C).unwrap_err();
+    assert_eq!(r.code, MemberOpCode::ChangePastPointOfNoReturn);
+    // The node left the membership (the leader finished the change).
+    let r = plan_cancel(&nodes_without(&[C]), &marker, &|_| false).unwrap_err();
+    assert_eq!(r.code, MemberOpCode::ChangePastPointOfNoReturn);
+    // The joint step of the removal, with or without a readable marker.
+    for m in [
+        marker.clone(),
+        MarkerRead::Unreadable { raw: "x".into() },
+        MarkerRead::Absent,
+    ] {
+        let r = plan_cancel(&joint_removing(C), &m, &|_| false).unwrap_err();
+        assert_eq!(r.code, MemberOpCode::ChangePastPointOfNoReturn);
+    }
+}
+#[test]
+fn cancel_without_marker_or_joint_has_nothing_to_cancel() {
+    let r = plan_cancel(&uniform(), &MarkerRead::Absent, &|_| false).unwrap_err();
+    assert_eq!(
+        (r.code, r.reason),
+        (MemberOpCode::MemberNotFound, "no_change")
+    );
+    let uncommitted = MembershipState {
+        committed: false,
+        ..uniform()
+    };
+    let r = plan_cancel(&uncommitted, &marker_for(C, "n3"), &|_| false).unwrap_err();
+    assert_eq!(r.reason, "change_in_progress");
 }
