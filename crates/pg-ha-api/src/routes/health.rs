@@ -193,6 +193,7 @@ pub(crate) async fn node_status(State(state): State<RouterState>) -> impl IntoRe
         "node_id": identity.as_ref().map(|i| i.node_id.as_str()),
         "cluster_id": identity.as_ref().and_then(|i| i.cluster_id.as_deref()),
         "raft_role": state.app.dcs().and_then(|d| d.raft_role_name()),
+        "raft_removed": state.app.dcs().is_some_and(|d| d.raft_removed()),
         "role": s.role.as_str(),
         "state": s.state.as_str(),
         "timeline": s.timeline,

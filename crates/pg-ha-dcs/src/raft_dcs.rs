@@ -1749,6 +1749,9 @@ impl DcsAdapter for RaftDcs {
             cluster_id: id.cluster_id.map(crate::bootstrap::fmt_cluster_id),
         })
     }
+    fn raft_removed(&self) -> bool {
+        self.store.raft_removed()
+    }
     fn raft_role_name(&self) -> Option<&'static str> {
         let metrics = self.raft.metrics().borrow().clone();
         let membership = metrics.membership_config.membership();

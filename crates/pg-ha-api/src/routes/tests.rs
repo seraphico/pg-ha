@@ -3273,6 +3273,7 @@ async fn node_has_the_fixed_body_and_patroni_is_gone() {
             "node_id",
             "cluster_id",
             "raft_role",
+            "raft_removed",
             "role",
             "state",
             "timeline",
@@ -3687,6 +3688,7 @@ async fn node_and_cluster_show_the_identity_as_hex_strings() {
     *dcs.raft_role.lock().unwrap() = Some("learner");
     let (_, node) = json_of(&state, "/node").await;
     assert_eq!(node["raft_role"], "learner");
+    assert_eq!(node["raft_removed"], false, "a node nobody removed");
     // /cluster: top-level cluster_id, member node_id string or null.
     let mut n1 = dcs_member("n1", "primary");
     n1.node_id = Some("ffffffffffffffff".into());
