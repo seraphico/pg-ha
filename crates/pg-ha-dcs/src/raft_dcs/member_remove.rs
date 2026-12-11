@@ -38,6 +38,21 @@ use pg_ha_core::membership::{
 
 /// How long one call waits for the drain, polling once per second.
 const DRAIN_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+/// A shorter wait for tests that run the drain on purpose; 0 keeps
+/// [`DRAIN_WAIT`].
+#[cfg(test)]
+pub(super) static DRAIN_WAIT_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+fn drain_wait() -> std::time::Duration {
+    #[cfg(test)]
+    {
+        let ms = DRAIN_WAIT_MS.load(std::sync::atomic::Ordering::Relaxed);
+        if ms > 0 {
+            return std::time::Duration::from_millis(ms);
+        }
+    }
+    DRAIN_WAIT
+}
 /// Attempts to write the removed-node record against concurrent writers.
 const TOMBSTONE_ATTEMPTS: usize = 3;
 /// Longest accepted `name` of a remove. Older members may have names the
@@ -329,7 +344,7 @@ impl RaftDcs {
         &self,
         target: &RemoveTarget,
     ) -> std::result::Result<bool, MemberOpError> {
-        let deadline = tokio::time::Instant::now() + DRAIN_WAIT;
+        let deadline = tokio::time::Instant::now() + drain_wait();
         loop {
             let cluster = self
                 .get_cluster()
@@ -347,7 +362,10 @@ impl RaftDcs {
 
     /// Add the id to the removed-node record, by compare-and-set against the
     /// version read.
-    async fn write_tombstone(&self, target: NodeId) -> std::result::Result<(), MemberOpError> {
+    pub(super) async fn write_tombstone(
+        &self,
+        target: NodeId,
+    ) -> std::result::Result<(), MemberOpError> {
         for _ in 0..TOMBSTONE_ATTEMPTS {
             let entry = self.store.get(&self.removed_path()).await;
             let (mut record, prev_exist, prev_version) = match &entry {

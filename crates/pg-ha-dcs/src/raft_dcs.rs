@@ -2638,4 +2638,6 @@ mod member_promote;
 mod member_promote_tests;
 mod member_remove;
 #[cfg(test)]
+mod member_remove_tests;
+#[cfg(test)]
 mod membership_tests;

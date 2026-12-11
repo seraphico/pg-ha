@@ -1037,4 +1037,6 @@ pub fn plan_cancel(
     }
 }
 #[cfg(test)]
+mod remove_flow_tests;
+#[cfg(test)]
 mod tests;
