@@ -905,7 +905,11 @@ async fn remove_the_raft_leader(label: &str, extra_voter: bool, finish_by_add: b
         "RESULT {label}: call answered in {} ms, longest pause between acknowledged writes {gap_ms} ms",
         answered_in.as_millis()
     );
-    assert!(gap_ms < 10_000, "write gap {gap_ms} ms");
+    // The bound that matters is the lock TTL of these nodes (30 s): beyond it
+    // a primary would demote. One write can wait up to `retry_timeout` (10 s)
+    // for the new leader, so the gap may pass 10 s on a loaded machine; the
+    // container measurement is the number that is reported.
+    assert!(gap_ms < 30_000, "write gap {gap_ms} ms");
     fx.stop().await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
