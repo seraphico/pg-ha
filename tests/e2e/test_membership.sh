@@ -1,6 +1,7 @@
 #!/bin/bash
-# tests/e2e/test_membership.sh — adding a node to a running cluster (member add)
-# and promoting it to a voting member (member promote, member cancel)
+# tests/e2e/test_membership.sh — adding a node to a running cluster (member add),
+# promoting it to a voting member (member promote, member cancel) and removing
+# nodes (member remove)
 #
 # The cluster is healthy and running; new nodes (docker-compose.membership.yml:
 # join4..join6, host names node4..node6) start empty, wait to be added and join
@@ -34,6 +35,39 @@
 # sweeps the client timeout until the joint configuration shows. When it never
 # shows, the premise is reported as INVALID (a failure), never as a pass.
 #
+# Remove (a fresh 3-node cluster for each part):
+#   MEMB_PART=remove-main     node4 is added and promoted (4 voters), node5 joins
+#     as a nosync learner, quorum mode, a writer runs. node5 is removed (no wait,
+#     the removed id is refused for a new add); it restarts with its old data
+#     directory and meets 409 on every RPC (raft_removed, WARN rate limited, no
+#     lock, no promotion, the others' Raft leader and the primary unchanged);
+#     with a wiped Raft directory it is added again under the same name and
+#     address. A voter in V is removed (q relaxed first, 0 acknowledged writes
+#     lost); every node restarts and the removed ids are still refused. This is
+#     the part to run on PostgreSQL 16 as well.
+#   MEMB_PART=remove-refuse   the refusals that a cluster can show reliably
+#     (cluster_paused, sync_would_degrade, voter_offline, sync_not_settled,
+#     target_holds_leader_lock), the switchover that lets the lock holder go,
+#     and the removal of a stopped voter. The other refusals (switchover_pending,
+#     recovery_grant_active, no_primary, voter_not_caught_up, cascade_source,
+#     target_is_sync_leader, would_leave_no_voters, change_in_progress) are
+#     covered by the unit and in-process tests: they need states that a container
+#     cluster cannot hold still (a scheduled switchover is not implemented, the
+#     rest last for a moment only).
+#   MEMB_PART=remove-leader   the Raft leader removes itself: the first call's
+#     answer, the time to a new Raft leader and the longest gap between
+#     acknowledged writes are measured and printed (RESULT lines); the primary
+#     and the timeline stay, no acknowledged write is lost.
+#   MEMB_PART=remove-fault    the Raft leader is killed 1, 5 and 9 seconds after
+#     a remove was issued; repeating the remove finishes it.
+#   MEMB_PART=remove-roll     node4, node5 and node6 replace node1, node2 and
+#     node3 one by one (add, promote, switchover when the old node holds the
+#     lock, remove) under a continuous writer.
+# A removed node's id is in the removed-node record from then on, so a node
+# whose data directory is kept cannot be added again; `not_pristine` (a node
+# with Raft state and the id asked for) is therefore reached by the in-process
+# tests only: the removed-node check comes before the joiner is asked.
+#
 # Every refusal is preceded by proof that the same request is accepted by the
 # gates on the healthy cluster: a request with a wrong node id reaches the
 # joiner check on a healthy cluster (409 joiner_mismatch) and stops at the
@@ -49,6 +83,8 @@
 # Promote (a fresh 3-node cluster each time; make PG_VERSION=16 up for PG 16):
 #   MEMB_PART=promote ./tests/e2e/run_tests.sh --no-build --no-setup membership
 #   MEMB_PART=promote-main ./tests/e2e/run_tests.sh --no-build --no-setup membership
+# Remove (a fresh 3-node cluster for each part):
+#   MEMB_PART=remove-main ./tests/e2e/run_tests.sh --no-build --no-setup membership
 #
 # The script ends with `docker compose down -v` (base file and the joiners) and
 # checks that no container, volume or network of the project is left.
@@ -59,8 +95,9 @@ MEMB_NODES="${MEMB_NODES:-3}"
 MEMB_PART="${MEMB_PART:-add}"
 case "$MEMB_PART" in
     add) ;;
-    promote | promote-main) [ "$MEMB_NODES" = 3 ] || { echo "MEMB_PART=$MEMB_PART needs MEMB_NODES=3"; exit 2; } ;;
-    *) echo "MEMB_PART must be add, promote or promote-main"; exit 2 ;;
+    promote | promote-main | remove-main | remove-refuse | remove-leader | remove-fault | remove-roll)
+        [ "$MEMB_NODES" = 3 ] || { echo "MEMB_PART=$MEMB_PART needs MEMB_NODES=3"; exit 2; } ;;
+    *) echo "MEMB_PART must be add, promote, promote-main, remove-main, remove-refuse, remove-leader, remove-fault or remove-roll"; exit 2 ;;
 esac
 case "$MEMB_NODES" in
     3) CPFX=pg-ha-node; BASE_FILE=docker-compose.yml; NET=pg-ha-net ;;
@@ -278,7 +315,7 @@ writer_start() {
                 for n in 1 2 3 4 5 6; do
                     if PGCONNECT_TIMEOUT=2 PGPASSWORD="$PG_PASSWORD" psql -X -q -h localhost -p $((5431 + n)) -U "$PG_USER" -d postgres \
                         -v ON_ERROR_STOP=1 -c "insert into memb_w values ($i) on conflict do nothing" > /dev/null 2>&1; then
-                        echo "$i" >> "$WR_DIR/acked"; done_one=yes; break
+                        echo "$i $(perl -MTime::HiRes=time -e 'printf "%.3f", time')" >> "$WR_DIR/acked"; done_one=yes; break
                     fi
                 done
                 [ "$done_one" = yes ] && break
@@ -297,7 +334,7 @@ writer_verify() { # <label>
     p=$(find_primary) || { invalid "$1: no primary to read the writer's rows from"; return 1; }
     present=$(mktemp)
     pgq "$(npg "$p")" "select id from memb_w" | sort > "$present"
-    acked=$(sort "$WR_DIR/acked")
+    acked=$(cut -d' ' -f1 "$WR_DIR/acked" | sort)
     missing=$(comm -23 <(printf '%s\n' "$acked") "$present" | grep -c .)
     assert_eq "0" "$missing" "$1: no acknowledged write lost ($(writer_acked) acknowledged ids)"
     [ "$(writer_acked)" -gt 0 ] || invalid "$1: the writer acknowledged nothing"
@@ -1085,6 +1122,538 @@ test_p_joint_cancel() {
     assert_eq "true" "$(mj '.notices | index("even_voter_count") != null')" "cancel: 6 voters is even, the notice is there"
     return 0
 }
+# ---- DELETE /member/<id>?name=<name> (member remove) ----
+mremove() { mreq DELETE "$1" "/member/$2?name=$3"; }   # <url> <node_id> <name>
+# A node that answers as a cluster member (it has a Raft role and was not
+# removed), other than the ones in $EXCLUDE.
+live_member() {
+    local n
+    for n in $(seq 1 6); do
+        case " ${EXCLUDE:-} " in *" $n "*) continue ;; esac
+        running "$n" || continue
+        [ "$(ncode "$n" node)" = 200 ] || continue
+        [ "$(curl "${CURL_OPTS[@]}" -m 3 "$(nurl "$n")/node" 2>/dev/null | jq -r '(.raft_role // "") != "" and .raft_removed == false')" = true ] && { echo "$n"; return 0; }
+    done
+    return 1
+}
+# Repeat a remove until it is answered 200, for at most <timeout> seconds,
+# through a different member each time. 202 (waiting for the synchronous
+# state), no answer, 503 and the 409 refusals of a cluster that is settling
+# are repeated. Sets M_CODE and M_BODY of the last answer, SAW_202 (how many
+# 202 answers came first) and LAST_202_PHASE (the phase the last one showed).
+retry_remove() { # <timeout> <node_id> <name>
+    local deadline=$((SECONDS + $1)) n
+    SAW_202=0; LAST_202_PHASE=""
+    while true; do
+        if n=$(live_member); then
+            mremove "$(nurl "$n")" "$2" "$3"
+            [ "$M_CODE" = 200 ] && return 0
+            if [ "$M_CODE" = 202 ]; then
+                SAW_202=$((SAW_202 + 1)); LAST_202_PHASE=$(mj .change.phase)
+            fi
+            case "$M_CODE:$(mj .details.reason)" in
+                202: | 000: | 503:* | 409:change_in_progress | 409:sync_not_settled | 409:voter_not_caught_up | 409:no_primary) ;;
+                *) return 1 ;;
+            esac
+        fi
+        [ $SECONDS -ge $deadline ] && return 1
+        sleep 3
+    done
+}
+now_s() { perl -MTime::HiRes=time -e 'printf "%.3f", time'; }
+secs() { awk -v a="$1" -v b="$2" 'BEGIN { printf "%.1f", b - a }'; }
+# The longest time between two acknowledged ids that touches [<from>, <to>].
+writer_max_gap() { # <from> <to>
+    awk -v f="$1" -v t="$2" 'NR > 1 && $2 >= f && prev <= t { g = $2 - prev; if (g > m) m = g } { prev = $2 } END { printf "%.1f", m + 0 }' "$WR_DIR/acked"
+}
+# One primary and every other node of the list a replica.
+nodes_ready() { # <node numbers...>
+    local n primaries=0 replicas=0 total=0
+    for n in "$@"; do
+        running "$n" || return 1
+        total=$((total + 1))
+        [ "$(ncode "$n" primary)" = 200 ] && primaries=$((primaries + 1))
+        [ "$(ncode "$n" replica)" = 200 ] && replicas=$((replicas + 1))
+    done
+    [ "$primaries" = 1 ] && [ "$replicas" = $((total - 1)) ]
+}
+wait_nodes_ready() { # <timeout> <node numbers...>
+    local t="$1" start=$SECONDS
+    shift
+    while ! nodes_ready "$@"; do
+        [ $((SECONDS - start)) -ge "$t" ] && return 1
+        sleep 2
+    done
+}
+# Quorum mode in force with at least <n> names in V and q relaxed.
+wait_settled() { # <timeout> <n>
+    local deadline=$((SECONDS + $1)) p
+    while [ $SECONDS -lt $deadline ]; do
+        if p=$(find_primary); then
+            [ "$(curl "${CURL_OPTS[@]}" -m 5 "$(nurl "$p")/cluster" 2>/dev/null | jq -r --argjson want "$2" 'if (.sync.kind == "quorum" and .sync.settled == true and ((.sync.voters | length) >= $want)) then "yes" else "no" end' 2>/dev/null)" = yes ] && return 0
+        fi
+        sleep 2
+    done
+    return 1
+}
+wait_voters() { # <n> <timeout>
+    local deadline=$((SECONDS + $2))
+    while [ $SECONDS -lt $deadline ]; do
+        [ "$(mem_voters)" = "$1" ] && return 0
+        sleep 2
+    done
+    return 1
+}
+sync_voters() { local p; p=$(find_primary) && curl "${CURL_OPTS[@]}" -m 5 "$(nurl "$p")/cluster" 2>/dev/null | jq -c '.sync.voters // []'; }
+set_cfg() { # <json patch>: prints the HTTP status
+    local p
+    p=$(find_primary) || return 1
+    curl "${CURL_OPTS[@]}" "${REST_AUTH[@]}" -m 10 -o /dev/null -w '%{http_code}' -X PATCH -H 'Content-Type: application/json' -d "$1" "$(nurl "$p")/config" 2>/dev/null
+}
+ttl_now() { local p; p=$(find_primary) && curl "${CURL_OPTS[@]}" "${REST_AUTH[@]}" -m 5 "$(nurl "$p")/config" 2>/dev/null | jq -r '.ttl // 30'; }
+ctl_exec() { # <node> <args...>: pg-ha-ctl inside the container of <node>
+    local n="$1"
+    shift
+    docker exec "$(cname "$n")" pg-ha-ctl -e "$SCHEME://127.0.0.1:8008" --username admin --password secret "$@" 2>&1
+}
+# A node's Raft directory is wiped, its PGDATA kept; it comes back as a new
+# node that waits to be added. Sets NEW_ID.
+wipe_raft_dir() { # <n>
+    local n="$1" old_waits deadline waiting=no
+    old_waits=$(nlog_count "$n" "$WAIT_TEXT")
+    docker stop -t 20 "$(cname "$n")" > /dev/null
+    docker volume create "$BAK_PREFIX-wipe" > /dev/null
+    vol_sh "$(raft_vol "$n")" "$BAK_PREFIX-wipe" 'rm -rf /raft/* /raft/.[!.]*' || return 1
+    docker start "$(cname "$n")" > /dev/null
+    deadline=$((SECONDS + 150))
+    while [ $SECONDS -lt $deadline ]; do
+        [ "$(nlog_count "$n" "$WAIT_TEXT")" -gt "$old_waits" ] && { waiting=yes; break; }
+        sleep 2
+    done
+    [ "$waiting" = yes ] || return 1
+    NEW_ID=$(node_id_of "$n")
+}
+# A voter in V that is neither the primary nor the Raft leader.
+pick_voter_target() { # <candidates...>
+    local n p l v
+    p=$(find_primary) || return 1
+    l=$(raft_leader_node) || l=0
+    v=$(sync_voters)
+    for n in "$@"; do
+        [ "$n" != "$p" ] && [ "$n" != "$l" ] && running "$n" || continue
+        case "$v" in *"\"node$n\""*) echo "$n"; return 0 ;; esac
+    done
+    return 1
+}
+# A graceful switchover from <old> to <new>, then <old> is a replica again.
+switchover_gen() { # <new> <old>
+    local deadline=$((SECONDS + 150))
+    curl "${CURL_OPTS[@]}" "${REST_AUTH[@]}" -m 20 -o /dev/null -X POST -H 'Content-Type: application/json' \
+        -d "{\"leader\":\"node$2\",\"candidate\":\"node$1\"}" "$(nurl "$2")/switchover" 2>/dev/null
+    wait_primary_is "$1" 120 || return 1
+    while [ $SECONDS -lt $deadline ]; do
+        [ "$(ncode "$2" replica)" = 200 ] && return 0
+        sleep 3
+    done
+    return 1
+}
+# <n>: join node <n>, wait until it is caught up and promote it.
+join_and_promote() { # <n> <members listed as partners>
+    local id
+    join_node "$1" "$2" 1 plain || return 1
+    id=$(node_id_of "$1")
+    wait_caught_up "node$1:2380" 120 || { invalid "node$1 never caught up"; return 1; }
+    retry_ok 90 mpromote "$(nurl "$(live_member)")" "$id"
+    assert_eq "200" "$M_CODE" "node$1 promoted"
+}
+
+# ---- remove-main: a learner, a voter in V, a removed node that comes back ----
+test_r_setup() {
+    log_info "remove: PostgreSQL $(pgq "$(npg "$(find_primary)")" 'select version()')"
+    join_and_promote 4 3 || return 1
+    ID4=$(node_id_of 4)
+    assert_eq "4" "$(mem_voters)" "remove setup: 4 voters"
+    PG_HA_TAG_NOSYNC=true join_node 5 4 1 plain || return 1
+    ID5=$(node_id_of 5)
+    if ro_rotation_has 5 120; then pass "remove setup: control, the RO proxy rotation reaches node5 before it is removed"; else fail "remove setup: the RO proxy rotation never reached node5"; fi
+    set_sync_mode quorum || { invalid "remove setup: could not set quorum mode"; return 1; }
+    wait_settled 150 3 || { invalid "remove setup: quorum did not settle with 3 names in V"; return 1; }
+    assert_eq "false" "$(sync_voters | jq 'index("node5") != null')" "remove setup: the nosync learner node5 is not in V"
+    writer_start
+    sleep 5
+    return 0
+}
+test_r_learner() {
+    local p l n c5before warn_n deadline locks_before promos_before after peak=0
+    local before_n=()
+    log_info "remove learner: node5 (a learner outside V) is removed"
+    retry_remove 90 "$ID5" node5
+    assert_eq "200" "$M_CODE" "remove learner: HTTP 200"
+    assert_eq "member_removed" "$(mj .code)" "remove learner: code member_removed"
+    assert_eq "learner" "$(mj .role)" "remove learner: the node was a learner"
+    assert_eq "0" "$SAW_202" "remove learner: no wait for a node outside V (no 202)"
+    assert_eq "0" "$(mem_count node5:2380)" "remove learner: node5 is out of the membership"
+    assert_eq "4" "$(mem_voters)" "remove learner: still 4 voters"
+    madd "$(nurl 1)" node5 node5:2380 "$ID5"
+    assert_eq "409" "$M_CODE" "remove learner: adding the removed id again gets 409"
+    assert_eq "member_conflict" "$(mj .code)" "remove learner: code member_conflict"
+    assert_eq "node_id_removed" "$(mj .details.reason)" "remove learner: details.reason is node_id_removed (the removed-node record is in force)"
+    deadline=$((SECONDS + 60))
+    while [ "$(cluster_view | jq '[.members[] | select(.name == "node5")] | length')" != 0 ] && [ $SECONDS -lt $deadline ]; do sleep 2; done
+    assert_eq "0" "$(cluster_view | jq '[.members[] | select(.name == "node5")] | length')" "remove learner: the member record of node5 is gone"
+    sleep 30
+    if ro_rotation_has 5 6; then fail "remove learner: the RO proxy still sends reads to node5"; else pass "remove learner: the RO proxy rotation no longer reaches node5"; fi
+
+    log_info "removed node restarts: node5 comes back with its old data directory"
+    p=$(find_primary); l=$(raft_leader_node) || l=0
+    c5before=$(nlog_count 5 "node removed")
+    for n in 1 2 3 4; do before_n[$n]=$(nlog_count "$n" "node removed"); done
+    locks_before=$(nlog_count 5 "Acquired leader lock")
+    promos_before=$(nlog_count 5 "Promoting PostgreSQL from standby to primary")
+    docker restart -t 20 "$(cname 5)" > /dev/null
+    deadline=$((SECONDS + 150))
+    while [ "$(curl "${CURL_OPTS[@]}" -m 3 "$(nurl 5)/node" 2>/dev/null | jq -r '.raft_removed')" != true ] && [ $SECONDS -lt $deadline ]; do sleep 3; done
+    assert_eq "true" "$(curl "${CURL_OPTS[@]}" -m 3 "$(nurl 5)/node" 2>/dev/null | jq -r '.raft_removed')" "removed node: /node of node5 reports raft_removed"
+    sleep 90
+    assert_eq "true" "$(curl "${CURL_OPTS[@]}" -m 3 "$(nurl 5)/node" 2>/dev/null | jq -r '.raft_removed')" "removed node: raft_removed is still true after 90 s"
+    assert_eq "$p" "$(find_primary)" "removed node: the primary did not change"
+    assert_eq "$l" "$(raft_leader_node || echo 0)" "removed node: the Raft leader did not change (the campaigns of the removed node do not reach the others)"
+    assert_eq "false" "$(sync_voters | jq 'index("node5") != null')" "removed node: node5 is not in V"
+    assert_ne "200" "$(ncode 5 primary)" "removed node: node5 is not a primary"
+    assert_eq "t" "$(pg_exec 5 'select pg_is_in_recovery()')" "removed node: its PostgreSQL stays a standby"
+    assert_eq "0" "$(($(nlog_count 5 "Acquired leader lock") - locks_before))" "removed node: node5 never got the leader lock"
+    assert_eq "0" "$(($(nlog_count 5 "Promoting PostgreSQL from standby to primary") - promos_before))" "removed node: node5 never promoted"
+    warn_n=$(($(nlog_count 5 "node removed") - c5before))
+    if [ "$warn_n" -ge 1 ] && [ "$warn_n" -le 20 ]; then
+        pass "removed node: node5 logs the refusal $warn_n times in about 2.5 minutes (one per target and 30 s at most)"
+    else
+        fail "removed node: node5's refusal count is $warn_n, expected 1 to 20"
+    fi
+    for n in 1 2 3 4; do
+        after=$(($(nlog_count "$n" "node removed") - ${before_n[$n]}))
+        [ "$after" -gt "$peak" ] && peak=$after
+        [ "$after" -le 6 ] || fail "removed node: node$n logged $after refusals of node5 in about 2.5 minutes (limit: one per 30 s)"
+    done
+    if [ "$peak" -ge 1 ]; then pass "removed node: the others log the refusal, at most once per 30 s each (most: $peak)"; else fail "removed node: no node logged a refusal of node5"; fi
+    # control: a node nobody removed restarts and keeps working
+    n=$(quiet_replica) || n=""
+    if [ -n "$n" ]; then
+        docker restart -t 20 "$(cname "$n")" > /dev/null
+        if wait_ready 240; then pass "removed node: control, restarting node$n (not removed) leaves the cluster ready"; else fail "removed node: the cluster is not ready after node$n restarted"; fi
+        assert_eq "false" "$(curl "${CURL_OPTS[@]}" -m 3 "$(nurl "$n")/node" 2>/dev/null | jq -r '.raft_removed')" "removed node: control, node$n does not report raft_removed"
+    fi
+
+    log_info "wiped dir after remove: node5 gets a new id and is added under the same name and address"
+    wipe_raft_dir 5 || { invalid "wiped dir after remove: node5 never waited to be added"; return 1; }
+    assert_ne "$ID5" "$NEW_ID" "wiped dir after remove: node5 has a new node_id"
+    retry_ok 90 madd "$(nurl 1)" node5 node5:2380 "$NEW_ID"
+    assert_eq "200" "$M_CODE" "wiped dir after remove: add under the same name and address gets 200 ($(mj .code))"
+    assert_eq "member_added" "$(mj .code)" "wiped dir after remove: code member_added"
+    OLD_ID5="$ID5"; ID5="$NEW_ID"
+    assert_eq "learner" "$(mem_role node5:2380)" "wiped dir after remove: node5 is a learner again"
+    if wait_cloned 5 300; then pass "wiped dir after remove: node5 streams again"; else fail "wiped dir after remove: node5 does not stream"; fi
+    return 0
+}
+test_r_voter() {
+    local t id name before t0
+    log_info "remove voter: a voter in V (not the primary, not the Raft leader) is removed under load"
+    t=$(pick_voter_target 4 3 2 1) || { invalid "remove voter: no voter that is in V and neither primary nor Raft leader"; return 1; }
+    id=$(node_id_of "$t"); name="node$t"
+    assert_eq "true" "$(sync_voters | jq "index(\"$name\") != null")" "remove voter: control, node$t is in V before the remove"
+    before=$(writer_acked)
+    t0=$(now_s)
+    retry_remove 180 "$id" "$name"
+    assert_eq "200" "$M_CODE" "remove voter: finally HTTP 200"
+    assert_eq "member_removed" "$(mj .code)" "remove voter: code member_removed"
+    assert_eq "voter" "$(mj .role)" "remove voter: the node was a voter"
+    log_info "remove voter: $SAW_202 answers 202 before the 200 (the last showed phase '${LAST_202_PHASE:-none}')"
+    [ "$SAW_202" = 0 ] || assert_eq "draining" "$LAST_202_PHASE" "remove voter: a 202 reports the phase draining"
+    assert_eq "3" "$(mem_voters)" "remove voter: 3 voters"
+    assert_eq "0" "$(mem_count "node$t:2380")" "remove voter: node$t is out of the membership"
+    assert_eq "false" "$(sync_voters | jq "index(\"$name\") != null")" "remove voter: node$t is not in V (the executor took it out before the Raft change)"
+    if wait_settled 120 2; then pass "remove voter: quorum settled with the remaining voters (q relaxed)"; else fail "remove voter: quorum did not settle"; fi
+    madd "$(nurl "$(live_member)")" "$name" "node$t:2380" "$id"
+    assert_eq "node_id_removed" "$(mj .details.reason)" "remove voter: the removed id cannot be added again"
+    mremove "$(nurl "$(live_member)")" "$id" "$name"
+    assert_eq "200" "$M_CODE" "remove voter: a repeat gets 200"
+    assert_eq "already_removed" "$(mj .code)" "remove voter: a repeat answers already_removed"
+    if [ "$(writer_acked)" -gt "$before" ]; then pass "remove voter: the writer kept acknowledging ($(writer_acked) ids)"; else fail "remove voter: the writer stopped"; fi
+    log_info "RESULT remove-voter: $SAW_202 waits, longest gap between acknowledged writes $(writer_max_gap "$t0" "$(now_s)") s"
+    return 0
+}
+test_r_restart_all() {
+    local n
+    log_info "full restart: every node restarts with removed nodes in the cluster's history"
+    writer_stop
+    writer_verify "remove"
+    for n in 5 4 3 2 1; do running "$n" && docker stop -t 30 "$(cname "$n")" > /dev/null; done
+    for n in 1 2 3 4 5; do docker start "$(cname "$n")" > /dev/null; done
+    wait_ready 400 || { invalid "full restart: the cluster is not ready"; return 1; }
+    madd "$(nurl "$(live_member)")" node5 node5:2380 "$OLD_ID5"
+    assert_eq "node_id_removed" "$(mj .details.reason)" "full restart: the removed id is still refused (the removed-node record survived)"
+    assert_eq "3" "$(mem_voters)" "full restart: 3 voters"
+    assert_eq "learner" "$(mem_role node5:2380)" "full restart: node5 (new id) is still a learner"
+    return 0
+}
+test_r_main() { test_r_setup && test_r_learner && test_r_voter && test_r_restart_all; }
+
+# ---- remove-refuse: refusals, the lock holder, an offline voter ----
+member_listed() { [ "$(mem_count "node$1:2380")" != 0 ]; }
+test_r_refuse_setup() {
+    log_info "remove refusals: PostgreSQL $(pgq "$(npg "$(find_primary)")" 'select version()')"
+    join_and_promote 4 3 || return 1
+    assert_eq "4" "$(mem_voters)" "remove refusals: 4 voters"
+    set_sync_mode quorum || { invalid "remove refusals: could not set quorum mode"; return 1; }
+    wait_settled 150 3 || { invalid "remove refusals: quorum did not settle"; return 1; }
+    writer_start
+    sleep 3
+}
+# <label> <reason> <target node> [timeout]: the remove is refused with <reason>, nothing changed.
+expect_remove_refused() {
+    local label="$1" reason="$2" t="$3" id name deadline=$((SECONDS + ${4:-60})) via
+    id=$(node_id_of "$t"); name="node$t"
+    while true; do
+        via=$(live_member) && mremove "$(nurl "$via")" "$id" "$name"
+        [ "$M_CODE" = 409 ] && [ "$(mj .details.reason)" = "$reason" ] && break
+        [ $SECONDS -ge $deadline ] && { invalid "$label: the refusal '$reason' never showed (last: $M_CODE $(mj .code) $(mj .details.reason))"; return 1; }
+        sleep 1
+    done
+    assert_eq "member_change_refused" "$(mj .code)" "$label: code member_change_refused"
+    assert_eq "$reason" "$(mj .details.reason)" "$label: details.reason is $reason"
+    assert_eq "1" "$(mem_count "node$t:2380")" "$label: node$t is still listed"
+    assert_eq "null" "$(mem '.membership.change')" "$label: no change was started"
+}
+test_r_refuse() {
+    local p t r n id
+    p=$(find_primary)
+    t=$(quiet_replica) || t=4
+    [ "$t" != "$p" ] || t=4
+    log_info "remove refusals: target node$t, primary node$p"
+
+    assert_eq "200" "$(set_cfg '{"pause": true}')" "refusal cluster_paused: pause set"
+    expect_remove_refused "refusal cluster_paused" cluster_paused "$t"
+    set_cfg '{"pause": null}' > /dev/null
+
+    # three synchronous standbys wanted: without the target only two could be
+    set_cfg '{"synchronous_node_count": 3}' > /dev/null
+    wait_settled 120 3 || log_info "refusal sync_would_degrade: quorum did not settle with n=3 (the gate does not need it)"
+    expect_remove_refused "refusal sync_would_degrade" sync_would_degrade "$t" 90
+    set_cfg '{"synchronous_node_count": null}' > /dev/null
+    wait_settled 120 3 || { invalid "refusals: quorum did not settle again"; return 1; }
+
+    # another voter is stopped until its member record expires
+    r=""
+    for n in 2 3 4 1; do [ "$n" != "$t" ] && [ "$n" != "$p" ] && { r=$n; break; }; done
+    log_info "refusal voter_offline: stopping node$r"
+    docker stop -t 20 "$(cname "$r")" > /dev/null
+    expect_remove_refused "refusal voter_offline" voter_offline "$t" 150
+    docker start "$(cname "$r")" > /dev/null
+    wait_nodes_ready 300 1 2 3 4 || { invalid "refusals: the cluster is not ready after node$r returned"; return 1; }
+    wait_settled 120 3 || { invalid "refusals: quorum did not settle after node$r returned"; return 1; }
+
+    # the window right after quorum mode is switched on
+    set_sync_mode async
+    set_cfg '{"synchronous_mode": "quorum"}' > /dev/null
+    expect_remove_refused "refusal sync_not_settled" sync_not_settled "$t" 60
+    wait_settled 150 3 || { invalid "refusals: quorum did not settle"; return 1; }
+
+    # the lock holder is refused; after a switchover the same node goes
+    p=$(find_primary)
+    expect_remove_refused "refusal target_holds_leader_lock" target_holds_leader_lock "$p"
+    id=$(node_id_of "$p")
+    r=""
+    for n in 1 2 3 4; do [ "$n" != "$p" ] && running "$n" && { r=$n; break; }; done
+    switchover_gen "$r" "$p" || { invalid "refusal target_holds_leader_lock: the switchover to node$r failed"; return 1; }
+    assert_eq "$r" "$(find_primary)" "refusal target_holds_leader_lock: node$r holds the lock now"
+    wait_settled 150 3 || { invalid "refusals: quorum did not settle after the switchover"; return 1; }
+    retry_remove 240 "$id" "node$p"
+    assert_eq "200" "$M_CODE" "remove after the switchover: the old lock holder node$p is removed (HTTP $M_CODE, $(mj .code))"
+    wait_voters 3 90 && pass "remove after the switchover: 3 voters" || fail "remove after the switchover: $(mem_voters) voters"
+    return 0
+}
+test_r_offline() {
+    local t id p l n
+    p=$(find_primary); l=$(raft_leader_node) || l=0
+    t=""
+    for n in 4 3 2 1; do running "$n" && member_listed "$n" && [ "$n" != "$p" ] && [ "$n" != "$l" ] && { t=$n; break; }; done
+    [ -n "$t" ] || { invalid "offline voter: no voter that is neither primary nor Raft leader"; return 1; }
+    id=$(node_id_of "$t")
+    log_info "offline voter: node$t is stopped, then removed"
+    docker stop -t 20 "$(cname "$t")" > /dev/null
+    sleep 45
+    retry_remove 240 "$id" "node$t"
+    assert_eq "200" "$M_CODE" "offline voter: the removal of the stopped node$t gets 200 ($(mj .code), reason $(mj .details.reason))"
+    wait_voters 2 90 && pass "offline voter: 2 voters remain" || fail "offline voter: $(mem_voters) voters"
+    assert_eq "0" "$(mem_count "node$t:2380")" "offline voter: node$t is out of the membership"
+    if wait_settled 150 1; then pass "offline voter: quorum settled with the remaining voter"; else fail "offline voter: quorum did not settle"; fi
+    sleep 10
+    writer_stop
+    writer_verify "remove refusals"
+}
+test_r_refuse_all() { test_r_refuse_setup && test_r_refuse && test_r_offline; }
+
+# ---- remove-leader: the Raft leader removes itself ----
+test_r_leader() {
+    local p l n id name t0 t1 t2 first ttl tl0 tl1 gap deadline newl out rc
+    log_info "remove leader: PostgreSQL $(pgq "$(npg "$(find_primary)")" 'select version()')"
+    join_and_promote 4 3 || return 1
+    assert_eq "4" "$(mem_voters)" "remove leader: 4 voters"
+    set_sync_mode quorum || { invalid "remove leader: could not set quorum mode"; return 1; }
+    wait_settled 150 3 || { invalid "remove leader: quorum did not settle"; return 1; }
+    p=$(find_primary); l=$(raft_leader_node) || { invalid "remove leader: no Raft leader"; return 1; }
+    if [ "$l" = "$p" ]; then
+        n=""
+        for r in 1 2 3 4; do [ "$r" != "$p" ] && n=$r && break; done
+        switchover_gen "$n" "$p" || { invalid "remove leader: could not move the PG primary off the Raft leader"; return 1; }
+        wait_settled 150 3 || { invalid "remove leader: quorum did not settle after the switchover"; return 1; }
+        p=$(find_primary); l=$(raft_leader_node) || { invalid "remove leader: no Raft leader"; return 1; }
+    fi
+    [ "$l" != "$p" ] || { invalid "remove leader: the Raft leader is the PG primary"; return 1; }
+    writer_start
+    sleep 5
+    id=$(node_id_of "$l"); name="node$l"; ttl=$(ttl_now)
+    tl0=$(curl "${CURL_OPTS[@]}" -m 3 "$(nurl "$p")/node" | jq -r '.timeline')
+    log_info "remove leader: node$l (the Raft leader, id $id) removes itself; the PG primary is node$p, lock ttl $ttl s"
+    t0=$(now_s)
+    mremove "$(nurl "$l")" "$id" "$name"
+    t1=$(now_s)
+    first="$M_CODE $(mj .code)"
+    log_info "remove leader: the first call answered after $(secs "$t0" "$t1") s: $first"
+    deadline=$((SECONDS + 90)); newl=""
+    while [ $SECONDS -lt $deadline ]; do
+        newl=$(raft_leader_node) && [ -n "$newl" ] && [ "$newl" != "$l" ] && break
+        newl=""; sleep 1
+    done
+    [ -n "$newl" ] || { invalid "remove leader: no new Raft leader in 90 s"; return 1; }
+    t2=$(now_s)
+    log_info "remove leader: new Raft leader node$newl after $(secs "$t0" "$t2") s"
+    # the repeat, through the CLI against another node: already_removed
+    n=$(EXCLUDE="$l" live_member) || { invalid "remove leader: no node to repeat the remove on"; return 1; }
+    out=$(ctl_exec "$n" member remove "$id" --name "$name" --wait); rc=$?
+    assert_eq "0" "$rc" "remove leader: pg-ha-ctl member remove --wait through node$n exits 0 ($out)"
+    case "$out" in *already*) pass "remove leader: the repeat answers already_removed" ;; *) fail "remove leader: the repeat did not answer already_removed ($out)" ;; esac
+    wait_voters 3 60 && pass "remove leader: 3 voters" || fail "remove leader: $(mem_voters) voters"
+    assert_eq "0" "$(mem_count "node$l:2380")" "remove leader: node$l is out of the membership"
+    madd "$(nurl "$n")" "$name" "node$l:2380" "$id"
+    assert_eq "node_id_removed" "$(mj .details.reason)" "remove leader: the old leader's id is in the removed-node record"
+    sleep 20
+    gap=$(writer_max_gap "$t0" "$(now_s)")
+    tl1=$(curl "${CURL_OPTS[@]}" -m 3 "$(nurl "$(find_primary)")/node" | jq -r '.timeline')
+    assert_eq "$p" "$(find_primary)" "remove leader: the PG primary is unchanged (no demotion)"
+    assert_eq "$tl0" "$tl1" "remove leader: the timeline is unchanged"
+    log_info "RESULT remove-leader: first call '$first' after $(secs "$t0" "$t1") s; new Raft leader after $(secs "$t0" "$t2") s; longest gap between acknowledged writes $gap s (lock ttl $ttl s)"
+    if [ "$(awk -v g="$gap" -v t="$ttl" 'BEGIN { print (g < t) ? "ok" : "bad" }')" = ok ]; then
+        pass "remove leader: the longest write gap ($gap s) is below the lock ttl ($ttl s)"
+    else
+        fail "remove leader: the longest write gap ($gap s) is not below the lock ttl ($ttl s)"
+    fi
+    writer_stop
+    writer_verify "remove leader"
+}
+
+# ---- remove-fault: the Raft leader is killed while a remove is in progress ----
+# Repeat a remove through nodes other than <exclude>.
+retry_remove_ex() { # <timeout> <node_id> <name> <exclude node>
+    local deadline=$((SECONDS + $1)) n
+    while true; do
+        if n=$(EXCLUDE="$4" live_member); then
+            mremove "$(nurl "$n")" "$2" "$3"
+            [ "$M_CODE" = 200 ] && return 0
+            case "$M_CODE:$(mj .details.reason)" in
+                202: | 000: | 503:* | 409:change_in_progress | 409:sync_not_settled | 409:voter_not_caught_up | 409:voter_offline | 409:no_primary) ;;
+                *) return 1 ;;
+            esac
+        fi
+        [ $SECONDS -ge $deadline ] && return 1
+        sleep 3
+    done
+}
+test_r_fault() {
+    local k i p l id name out bg first delays=(1 5 9) targets=(4 5 6) t delay
+    log_info "remove fault: PostgreSQL $(pgq "$(npg "$(find_primary)")" 'select version()')"
+    for k in 4 5 6; do
+        join_and_promote "$k" 3 || return 1
+        assert_eq "$k" "$(mem_voters)" "remove fault: node$k is a voter ($(mem_voters) voters)"
+    done
+    set_sync_mode quorum || { invalid "remove fault: could not set quorum mode"; return 1; }
+    wait_settled 200 5 || { invalid "remove fault: quorum did not settle"; return 1; }
+    writer_start
+    sleep 5
+    for i in 0 1 2; do
+        delay=${delays[$i]}; t=${targets[$i]}
+        p=$(find_primary); l=$(raft_leader_node) || { invalid "remove fault: no Raft leader"; return 1; }
+        if [ "$l" = "$p" ] || [ "$l" = "$t" ]; then
+            invalid "remove fault: round $i, the Raft leader is node$l (primary node$p, target node$t)"
+            continue
+        fi
+        id=$(node_id_of "$t"); name="node$t"
+        out=$(mktemp)
+        ( mremove "$(nurl "$(EXCLUDE="$l" live_member)")" "$id" "$name"; echo "$M_CODE $(mj .code)" > "$out" ) &
+        bg=$!
+        sleep "$delay"
+        docker kill "$(cname "$l")" > /dev/null
+        sleep 1
+        log_info "remove fault: Raft leader node$l killed $delay s after the call; the change shows as: $(mem '.membership.change.phase // "none"')"
+        wait "$bg"
+        first=$(cat "$out"); rm -f "$out"
+        log_info "remove fault: first call answered: $first"
+        retry_remove_ex 240 "$id" "$name" "$l"
+        assert_eq "200" "$M_CODE" "remove fault: repeating the remove finishes it (node$t, killed leader node$l; $(mj .code))"
+        case "$(mj .code)" in member_removed | already_removed) pass "remove fault: the answer is $(mj .code)" ;; *) fail "remove fault: unexpected answer $(mj .code)" ;; esac
+        docker start "$(cname "$l")" > /dev/null
+        wait_nodes_ready 400 1 2 3 || { invalid "remove fault: the cluster is not ready after node$l returned"; return 1; }
+        assert_eq "0" "$(mem_count "node$t:2380")" "remove fault: node$t is out of the membership"
+        wait_settled 200 3 || log_info "remove fault: quorum is not settled yet"
+    done
+    writer_stop
+    writer_verify "remove fault"
+}
+
+# ---- remove-roll: replace the three original nodes one by one ----
+test_r_roll() {
+    local old new p alive=(1 2 3) next out rc via oid first_old
+    log_info "rolling replacement: PostgreSQL $(pgq "$(npg "$(find_primary)")" 'select version()')"
+    set_sync_mode quorum || { invalid "rolling replacement: could not set quorum mode"; return 1; }
+    wait_settled 150 2 || { invalid "rolling replacement: quorum did not settle"; return 1; }
+    writer_start
+    sleep 5
+    first_old=$(node_id_of 1)
+    for old in 1 2 3; do
+        new=$((old + 3))
+        log_info "rolling replacement: node$new joins, node$old goes (voters now: ${alive[*]})"
+        join_and_promote "$new" 3 || return 1
+        alive+=("$new")
+        assert_eq "4" "$(mem_voters)" "rolling replacement: node$new is a voter, 4 voters in transit"
+        wait_settled 150 3 || { invalid "rolling replacement: quorum did not settle with node$new"; return 1; }
+        p=$(find_primary)
+        if [ "$p" = "$old" ]; then
+            switchover_gen "$new" "$old" || { invalid "rolling replacement: the switchover from node$old to node$new failed"; return 1; }
+            wait_settled 150 3 || { invalid "rolling replacement: quorum did not settle after the switchover"; return 1; }
+        fi
+        oid=$(node_id_of "$old")
+        via=$(EXCLUDE="$old" live_member) || { invalid "rolling replacement: no node to remove node$old through"; return 1; }
+        out=$(ctl_exec "$via" member remove "node$old" --wait); rc=$?
+        assert_eq "0" "$rc" "rolling replacement: pg-ha-ctl member remove node$old exits 0 ($out)"
+        wait_voters 3 90 && pass "rolling replacement: node$old is gone, 3 voters" || fail "rolling replacement: $(mem_voters) voters after the removal of node$old"
+        assert_eq "0" "$(mem_count "node$old:2380")" "rolling replacement: node$old is out of the membership"
+        docker stop -t 20 "$(cname "$old")" > /dev/null
+        next=()
+        for p in "${alive[@]}"; do [ "$p" != "$old" ] && next+=("$p"); done
+        alive=("${next[@]}")
+        wait_nodes_ready 300 "${alive[@]}" || { invalid "rolling replacement: nodes ${alive[*]} are not ready after node$old stopped"; return 1; }
+        wait_settled 150 2 || { invalid "rolling replacement: quorum did not settle without node$old"; return 1; }
+    done
+    sleep 10
+    assert_eq "3" "$(mem_voters)" "rolling replacement: 3 voters at the end"
+    assert_eq "0" "$(mem_learners)" "rolling replacement: no learner at the end"
+    for old in 1 2 3; do assert_eq "0" "$(mem_count "node$old:2380")" "rolling replacement: node$old is not a member"; done
+    p=$(find_primary) || { invalid "rolling replacement: no primary at the end"; return 1; }
+    case "$p" in 4 | 5 | 6) pass "rolling replacement: the primary is node$p, one of the new nodes" ;; *) fail "rolling replacement: the primary is node$p, not a new node" ;; esac
+    madd "$(nurl "$p")" node1 node1:2380 "$first_old"
+    assert_eq "node_id_removed" "$(mj .details.reason)" "rolling replacement: the first node's old id is in the removed-node record"
+    writer_stop
+    writer_verify "rolling replacement"
+}
 # ---- cleanup: everything is removed and nothing is left ----
 cleanup_all() {
     log_info "docker compose down -v (cluster and joiners)"
@@ -1092,7 +1661,7 @@ cleanup_all() {
     [ -n "$WR_DIR" ] && rm -rf "$WR_DIR"
     mcompose down -v --remove-orphans > /dev/null 2>&1
     local n
-    for n in 4 5 6; do docker volume rm -f "$BAK_PREFIX-$n" > /dev/null 2>&1; done
+    for n in 4 5 6 wipe; do docker volume rm -f "$BAK_PREFIX-$n" > /dev/null 2>&1; done
     local left
     left=$(docker ps -a --filter "label=com.docker.compose.project=$PROJECT" --format '{{.Names}}' | grep -c .)
     assert_eq "0" "$left" "no container of the project is left"
@@ -1117,6 +1686,11 @@ if test_preconditions; then
             test_p_setup && test_p_main
             test_p_writer_end
             ;;
+        remove-main) test_r_main ;;
+        remove-refuse) test_r_refuse_all ;;
+        remove-leader) test_r_leader ;;
+        remove-fault) test_r_fault ;;
+        remove-roll) test_r_roll ;;
         promote)
             test_p_setup && test_learner_partition && test_learner_primary && test_p_main && test_p_joint_leader && test_p_joint_cancel
             test_p_writer_end
