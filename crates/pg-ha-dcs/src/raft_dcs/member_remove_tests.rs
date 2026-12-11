@@ -377,35 +377,34 @@ async fn a_voter_that_is_behind_blocks_a_remove_until_it_catches_up() {
     let thex = node_hex(id_of(&fx.nodes[target]));
     // Fresh records for everyone, then the victim stops.
     fx.heal(None).await;
-    let saved_record = fx
-        .leader()
-        .dcs
-        .store()
-        .get(&format!("{MEMBERS}{}", name_of(victim)))
-        .await
-        .unwrap()
-        .value;
+    let mut saved = Vec::new();
+    for i in 0..3 {
+        let key = format!("{MEMBERS}{}", name_of(i));
+        let value = fx.leader().dcs.store().get(&key).await.unwrap().value;
+        saved.push((key, value));
+    }
     let (dir, addr, configured) = fx.nodes.remove(victim).stop().await;
     for i in 0..150 {
         put(fx.leader(), &format!("while-down-{i}")).await;
     }
-    // The stopped voter's record must not have expired by now: the node is
-    // behind, not offline.
-    let key = format!("{MEMBERS}{}", name_of(victim));
-    let r = fx
-        .leader()
-        .dcs
-        .propose(Request::Set {
-            key,
-            value: saved_record,
-            ttl: Some(300),
-            prev_exist: None,
-            prev_value: None,
-            prev_version: None,
-            now: current_millis(),
-        })
-        .await;
-    assert!(matches!(r, Ok(Response::Ok { .. })), "{r:?}");
+    // No member record may have expired by now (a slow run takes longer than
+    // the records' TTL): the stopped voter is behind, not offline.
+    for (key, value) in saved {
+        let r = fx
+            .leader()
+            .dcs
+            .propose(Request::Set {
+                key,
+                value,
+                ttl: Some(300),
+                prev_exist: None,
+                prev_value: None,
+                prev_version: None,
+                now: current_millis(),
+            })
+            .await;
+        assert!(matches!(r, Ok(Response::Ok { .. })), "{r:?}");
+    }
     let before = snap(&fx).await;
     let e = fx
         .leader()
