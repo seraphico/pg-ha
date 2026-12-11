@@ -46,10 +46,10 @@
 #     lost); every node restarts and the removed ids are still refused. This is
 #     the part to run on PostgreSQL 16 as well.
 #   MEMB_PART=remove-refuse   the refusals that a cluster can show reliably
-#     (cluster_paused, sync_would_degrade, voter_offline, sync_not_settled,
+#     (cluster_paused, sync_would_degrade, voter_offline,
 #     target_holds_leader_lock), the switchover that lets the lock holder go,
 #     and the removal of a stopped voter. The other refusals (switchover_pending,
-#     recovery_grant_active, no_primary, voter_not_caught_up, cascade_source,
+#     recovery_grant_active, no_primary, voter_not_caught_up, sync_not_settled, cascade_source,
 #     target_is_sync_leader, would_leave_no_voters, change_in_progress) are
 #     covered by the unit and in-process tests: they need states that a container
 #     cluster cannot hold still (a scheduled switchover is not implemented, the
@@ -1507,11 +1507,9 @@ test_r_refuse() {
     wait_nodes_ready 300 1 2 3 4 || { invalid "refusals: the cluster is not ready after node$r returned"; return 1; }
     wait_settled 120 3 || { invalid "refusals: quorum did not settle after node$r returned"; return 1; }
 
-    # the window right after quorum mode is switched on
-    set_sync_mode async
-    set_cfg '{"synchronous_mode": "quorum"}' > /dev/null
-    expect_remove_refused "refusal sync_not_settled" sync_not_settled "$t" 60
-    wait_settled 150 3 || { invalid "refusals: quorum did not settle"; return 1; }
+    # sync_not_settled is not probed here: the window after quorum mode is
+    # switched on lasts about a second, and a probe that misses it is a real
+    # remove. The in-process tests cover it.
 
     # the lock holder is refused; after a switchover the same node goes
     p=$(find_primary)
