@@ -1287,7 +1287,7 @@ pg-ha-ctl --endpoint http://node1:8008 member remove <node_id> --name node3
 与添加不同的两点：移除 learner 不要求投票成员在线和追上（learner 不在任何多数派里）；投票成员本身已离线时也可以移除，条件是其余投票成员都在线并已追上，且移除之后至少还有 2 个投票成员（只剩 1 个时得到 `would_leave_no_voters`，`details.required` 为 2）。被移除节点自己的在线和落后情况不参与检查。
 **过程。** 每一步都可以重做，重跑同一条命令从当前状态继续：
 1. 检查前提，写入标记键 `membership_change`（`GET /cluster` 的 `membership.change` 显示 `"op":"remove"`）。从这时起 quorum 执行器把这个节点当作带了 `nosync` 和 `nofailover`：它离开同步投票集合 V，之后才降低 `q`，与运维给节点配 `nosync` 走同一条路径。成员变更代码不写 `/sync`。
-2. 等待（最多 30 秒）节点不在 `/sync` 的投票名单里，quorum 模式下还要主库报告 `sync.settled`。没等到时返回 202 `drain_in_progress`，`change.phase` 为 `draining`；直接重跑命令（不加 `--wait` 时 `pg-ha-ctl` 打印 `NOT FINISHED` 并以退出码 3 结束），或加 `--wait`（每 5 秒重跑一次，最多 10 分钟；202、`raft_unavailable`、`no_raft_leader`、`membership_joint` 和连接错误都重试）。
+2. 等待（最多 30 秒）节点不在 `/sync` 的投票名单里，quorum 模式下还要主库报告 `sync.settled`。没等到时返回 202 `drain_in_progress`，`change.phase` 为 `draining`；直接重跑命令（不加 `--wait` 时 `pg-ha-ctl` 打印 `NOT FINISHED` 并以退出码 3 结束），或加 `--wait`（每 5 秒重跑一次，最多 10 分钟；202、`raft_unavailable`、`no_raft_leader`、`membership_joint`、409 `sync_not_settled` 和连接错误都重试）。
 3. 再检查一次前提，然后把节点 ID 写进已移除节点记录（墓碑）。**从这里开始只能向前，不能撤销。**
 4. Raft 成员变更（投票成员要两条日志：先联合配置，再新配置），删除节点的成员记录和标记。成功时 200 `member_removed`，说明里给出剩下的投票成员数和多数派；剩下偶数个时有 `notice: even_voter_count`。重跑得 200 `already_removed`，不写任何东西。
 **撤销。** 墓碑写入之前（`membership.change.phase` 为 `draining`），`pg-ha-ctl member cancel`（`DELETE /membership/change`）删除标记，节点仍是成员，标签恢复原样：200 `change_cancelled`。墓碑写入之后、成员表已改为联合配置或节点已不在成员表时，得到 409 `change_past_point_of_no_return`，只能重跑 `member remove` 完成。标记键的值无法解析时（例如人为写坏），所有成员操作都得到 409 `change_in_progress`，`member cancel` 可以删除它。

@@ -159,8 +159,9 @@ enum WaitDecision {
     /// Show the answer and give up.
     Stop,
 }
-/// `--wait`: 200 is done; 202 (draining) and the 503s that a repeat cures
-/// (`raft_unavailable`, `no_raft_leader`, `membership_joint`) retry. Anything
+/// `--wait`: 200 is done; 202 (draining, finishing), the 503s that a repeat
+/// cures (`raft_unavailable`, `no_raft_leader`, `membership_joint`) and the
+/// 409 `sync_not_settled` retry. Anything
 /// else, `node_removed` included, stops: a repeat against the same node
 /// would get the same answer. No answer at all (the Raft leader that was
 /// removed went away mid-call) is retried by the caller.
@@ -174,8 +175,13 @@ fn wait_decision(status: Option<reqwest::StatusCode>, body: &Value) -> WaitDecis
     if status.is_success() {
         return WaitDecision::Done;
     }
-    match body["code"].as_str() {
-        Some("raft_unavailable" | "no_raft_leader" | "membership_joint") => WaitDecision::Retry,
+    match (body["code"].as_str(), body["details"]["reason"].as_str()) {
+        (Some("raft_unavailable" | "no_raft_leader" | "membership_joint"), _) => {
+            WaitDecision::Retry
+        }
+        // The primary publishes `quorum_settled` one HA cycle after the
+        // state settles; the refusal clears by itself.
+        (Some("member_change_refused"), Some("sync_not_settled")) => WaitDecision::Retry,
         _ => WaitDecision::Stop,
     }
 }
@@ -1406,6 +1412,17 @@ mod tests {
             );
         }
         assert_eq!(wait_decision(None, &Value::Null), WaitDecision::Retry);
+        let settling = serde_json::json!({
+            "code": "member_change_refused", "details": {"reason": "sync_not_settled"},
+        });
+        assert_eq!(
+            wait_decision(Some(S::CONFLICT), &settling),
+            WaitDecision::Retry
+        );
+        let lock = serde_json::json!({
+            "code": "member_change_refused", "details": {"reason": "target_holds_leader_lock"},
+        });
+        assert_eq!(wait_decision(Some(S::CONFLICT), &lock), WaitDecision::Stop);
         for (status, code) in [
             (S::CONFLICT, "node_removed"),
             (S::CONFLICT, "member_change_refused"),
