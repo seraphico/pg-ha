@@ -420,6 +420,7 @@ join_node() {
     log_info "$t: node$n joins a cluster of $members voters"
     assert_eq "0" "$(mem_count "$addr")" "$t: negative control, node$n is not in the membership before the add"
     start_joiner "$n" "$members" || { invalid "$t: could not start node$n"; return 1; }
+    log_info "$t: node$n runs pg-ha $(docker exec "$(cname "$n")" sha256sum /usr/local/bin/pg-ha 2>/dev/null | cut -c1-64)"
     wait_waiting "$n" 150 || { invalid "$t: node$n never logged that it waits to be added"; return 1; }
     id=$(node_id_of "$n")
     assert_eq "16" "${#id}" "$t: node_id read from node$n's startup log has 16 hex digits ($id)"
