@@ -26,7 +26,8 @@ use pg_ha_core::membership::{
 
 use crate::bootstrap::{Decision, JoinerVerdict, LocalView, check_joiner, decide, fmt_node_id};
 use crate::membership::{
-    AddTarget, CATCH_UP_LAG, MetricsSummary, check_add_preconditions, check_conflicts, is_replay,
+    AddTarget, CATCH_UP_LAG, MarkerRead, MetricsSummary, check_add_preconditions, check_conflicts,
+    is_replay,
 };
 use crate::network::NetworkFactory;
 use crate::state_machine::{Request, Response, current_millis, stamp_leader_time};
@@ -672,6 +673,15 @@ impl RaftDcs {
     fn timeline_path(&self) -> String {
         format!("{}timeline", self.base_path)
     }
+    /// The removed-node record. It is the key the store watches for
+    /// tombstones (`/{namespace}/{scope}/removed_nodes`).
+    fn removed_path(&self) -> String {
+        format!("{}removed_nodes", self.base_path)
+    }
+    /// The marker of a removal in progress; no TTL.
+    fn change_path(&self) -> String {
+        format!("{}membership_change", self.base_path)
+    }
 
     // ─────────── Internal helpers ───────────
 
@@ -802,11 +812,23 @@ impl RaftDcs {
             let text = resp.text().await.unwrap_or_default();
             let err = Error::Dcs(format!("Leader rejected write: {text}"));
             if status == reqwest::StatusCode::CONFLICT {
+                // Refused on identity before the write was looked at.
                 if text.starts_with(crate::network::REMOVED_PREFIX) {
                     self.store.set_raft_removed(true);
+                    // A removed node retries every write every 250 ms: one
+                    // line per leader and 30 s, like the Raft RPC refusals.
+                    if FORWARD_REMOVED_LOG.should_log(&leader_addr, std::time::Instant::now()) {
+                        warn!(
+                            "Forwarded write rejected by the Raft leader at {leader_addr} (409): {text} \
+                             (further rejections from this leader are not logged for {:?})",
+                            crate::raft_server::REJECT_LOG_INTERVAL
+                        );
+                    }
+                } else {
+                    warn!(
+                        "Forwarded write rejected by the Raft leader at {leader_addr} (409): {text}"
+                    );
                 }
-                // Refused on identity before the write was looked at.
-                warn!("Forwarded write rejected by the Raft leader at {leader_addr} (409): {text}");
                 Attempt::NotApplied(err.to_string())
             } else if is_not_leader_rejection(status, &text) {
                 Attempt::NotApplied(err.to_string())
@@ -816,10 +838,18 @@ impl RaftDcs {
         }
     }
 }
+/// Rate limit of the forwarded-write refusals of a removed node.
+static FORWARD_REMOVED_LOG: std::sync::LazyLock<crate::raft_server::RejectLog> =
+    std::sync::LazyLock::new(|| {
+        crate::raft_server::RejectLog::new(crate::raft_server::REJECT_LOG_INTERVAL)
+    });
 /// How long `member_add` waits for a Raft leader to take the request.
 const LEADER_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
-/// Upper bound for the forwarded request of `member_add`.
+/// Upper bound for a forwarded membership operation.
 const FORWARD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+/// Upper bound for a forwarded remove: the wait for the drain (30 s), the
+/// membership change (10 s) and the bookkeeping writes after it.
+const REMOVE_FORWARD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 fn op_error(code: MemberOpCode, message: impl Into<String>) -> MemberOpError {
     MemberOpError::new(code, message, serde_json::Value::Null)
@@ -869,6 +899,7 @@ impl RaftDcs {
             }
             Ok(Err(e)) => return Err(raft_unavailable(format!("Raft leader check failed: {e}"))),
         }
+        self.finish_pending_removal().await?;
         let (nodes, learners) = {
             let metrics = self.raft.metrics().borrow().clone();
             let membership = metrics.membership_config.membership();
@@ -890,7 +921,8 @@ impl RaftDcs {
                 !learners.contains(&target.node_id),
             ));
         }
-        check_add_preconditions(&cluster, &self.metrics_summary()).map_err(|r| r.into_error())?;
+        check_add_preconditions(&cluster, &self.metrics_summary().await)
+            .map_err(|r| r.into_error())?;
         check_conflicts(&target, &nodes, &cluster.members, &|id| {
             self.store.is_tombstoned(id)
         })
@@ -963,6 +995,22 @@ impl RaftDcs {
         &self,
         op: crate::raft_server::MemberOpRequest,
     ) -> std::result::Result<MemberOpOk, MemberOpError> {
+        // A node that the cluster refuses as removed, or whose membership no
+        // longer lists it (a former Raft leader that removed itself knows no
+        // leader to forward to), sends the operator elsewhere at once.
+        {
+            let metrics = self.raft.metrics().borrow().clone();
+            let membership = metrics.membership_config.membership();
+            let removed = self.store.raft_removed()
+                || (membership.nodes().next().is_some()
+                    && membership.get_node(&metrics.id).is_none());
+            if removed {
+                return Err(op_error(
+                    MemberOpCode::NodeRemoved,
+                    "this node was removed from the cluster; repeat the command against another node",
+                ));
+            }
+        }
         let deadline = tokio::time::Instant::now() + LEADER_WAIT;
         loop {
             let (is_leader, leader) = {
@@ -975,7 +1023,11 @@ impl RaftDcs {
             let outcome = if is_leader {
                 Some(self.member_op_local(&op).await)
             } else if let Some(leader_id) = leader {
-                Some(self.forward_member_op(leader_id, &op).await)
+                let limit = match op {
+                    crate::raft_server::MemberOpRequest::Remove { .. } => REMOVE_FORWARD_TIMEOUT,
+                    _ => FORWARD_TIMEOUT,
+                };
+                Some(self.forward_member_op(leader_id, &op, limit).await)
             } else {
                 None
             };
@@ -1003,6 +1055,9 @@ impl RaftDcs {
         match op {
             MemberOpRequest::Add(req) => self.member_add_local(req).await,
             MemberOpRequest::Promote { node_id } => self.member_promote_local(node_id).await,
+            MemberOpRequest::Remove { node_id, name } => {
+                self.member_remove_local(node_id, name).await
+            }
             MemberOpRequest::Cancel => self.member_cancel_local().await,
         }
     }
@@ -1027,8 +1082,16 @@ impl RaftDcs {
         }
     }
 
+    /// The marker key as the local state machine has it.
+    async fn read_marker(&self) -> MarkerRead {
+        match self.store.get(&self.change_path()).await {
+            Some(entry) => MarkerRead::parse(&entry.value),
+            None => MarkerRead::Absent,
+        }
+    }
     /// The facts about the Raft group that `check_add_preconditions` reads.
-    fn metrics_summary(&self) -> MetricsSummary {
+    async fn metrics_summary(&self) -> MetricsSummary {
+        let marker = self.read_marker().await;
         let metrics = self.raft.metrics().borrow().clone();
         let membership = metrics.membership_config.membership();
         let last = metrics.last_log_index.unwrap_or(0);
@@ -1052,6 +1115,7 @@ impl RaftDcs {
             joint: membership.get_joint_config().len() > 1,
             voters,
             node_count: membership.nodes().count(),
+            marker,
         }
     }
 
@@ -1083,6 +1147,7 @@ impl RaftDcs {
         &self,
         leader_id: NodeId,
         body: &crate::raft_server::MemberOpRequest,
+        limit: std::time::Duration,
     ) -> std::result::Result<MemberOpOk, MemberOpError> {
         let Some(base) = self.leader_base_url(leader_id) else {
             return Err(op_error(
@@ -1095,7 +1160,7 @@ impl RaftDcs {
             Some(&self.store),
             leader_id,
         )
-        .timeout(FORWARD_TIMEOUT)
+        .timeout(limit)
         .json(body)
         .send()
         .await
@@ -1110,6 +1175,17 @@ impl RaftDcs {
                 raft_unavailable(format!("unreadable answer from the Raft leader: {e}"))
             })
         } else {
+            if status == reqwest::StatusCode::CONFLICT
+                && text.starts_with(crate::network::REMOVED_PREFIX)
+            {
+                // The removed-node record refused this node's own request:
+                // it was removed. Another node has to take the command.
+                self.store.set_raft_removed(true);
+                return Err(op_error(
+                    MemberOpCode::NodeRemoved,
+                    "this node was removed from the cluster; repeat the command against another node",
+                ));
+            }
             match serde_json::from_str::<MemberOpError>(&text) {
                 Ok(e) => Err(e),
                 Err(_) => Err(raft_unavailable(format!(
@@ -1249,6 +1325,30 @@ impl DcsAdapter for RaftDcs {
             }
         }
 
+        // A removal in progress: the node is seen as `nosync` and
+        // `nofailover`. This is only the in-memory copy of this call; nothing
+        // is written back. The quorum executor reads the member list like any
+        // other and drops the node from the synchronous voter set the way it
+        // does for an operator's `nosync` tag, which is the one path that
+        // lowers `q` behind the mark gate. A marker that cannot be read
+        // applies to nobody (a change in progress, not a drain).
+        if let MarkerRead::Present { marker, .. } = self.read_marker().await {
+            let target = marker.target().map(fmt_node_id);
+            for m in &mut members {
+                let hit = match (m.node_id.as_deref(), target.as_deref()) {
+                    (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                    // A record without an id (older version): by name.
+                    (None, _) => m.name.eq_ignore_ascii_case(&marker.name),
+                    _ => false,
+                };
+                if hit {
+                    m.tags
+                        .insert("nosync".to_string(), serde_json::Value::Bool(true));
+                    m.tags
+                        .insert("nofailover".to_string(), serde_json::Value::Bool(true));
+                }
+            }
+        }
         // Read initialize key
         let initialize = self
             .store
@@ -1590,6 +1690,17 @@ impl DcsAdapter for RaftDcs {
         })
         .await
     }
+    async fn member_remove(
+        &self,
+        node_id: &str,
+        name: &str,
+    ) -> std::result::Result<MemberOpOk, MemberOpError> {
+        self.member_op(crate::raft_server::MemberOpRequest::Remove {
+            node_id: node_id.to_string(),
+            name: name.to_string(),
+        })
+        .await
+    }
     async fn member_cancel(&self) -> std::result::Result<MemberOpOk, MemberOpError> {
         self.member_op(crate::raft_server::MemberOpRequest::Cancel)
             .await
@@ -1653,22 +1764,7 @@ impl DcsAdapter for RaftDcs {
             notices.push("even_voter_count".to_string());
         }
         let joint = membership.get_joint_config().len() > 1;
-        let change = joint.then(|| {
-            let target = self.membership_state().promote_target();
-            let hex = target.map(fmt_node_id);
-            let name = hex.as_ref().and_then(|h| {
-                records
-                    .iter()
-                    .find(|m| m.node_id.as_deref() == Some(h.as_str()))
-                    .map(|m| m.name.clone())
-            });
-            serde_json::json!({
-                "op": target.map(|_| "promote"),
-                "node_id": hex,
-                "name": name,
-                "phase": "joint",
-            })
-        });
+        let change = self.change_view(&records, joint).await;
         Some(MembershipView {
             raft_leader: metrics.current_leader.map(fmt_node_id),
             voters,
@@ -1685,6 +1781,17 @@ impl DcsAdapter for RaftDcs {
             node_id: crate::bootstrap::fmt_node_id(id.node_id),
             cluster_id: id.cluster_id.map(crate::bootstrap::fmt_cluster_id),
         })
+    }
+    /// Refused as removed, or the node's own membership no longer lists it
+    /// (a Raft leader that removed itself applied that membership; it sends
+    /// no Raft RPC afterwards, so nothing would refuse it).
+    fn raft_removed(&self) -> bool {
+        if self.store.raft_removed() {
+            return true;
+        }
+        let metrics = self.raft.metrics().borrow().clone();
+        let membership = metrics.membership_config.membership();
+        membership.nodes().next().is_some() && membership.get_node(&metrics.id).is_none()
     }
     fn raft_role_name(&self) -> Option<&'static str> {
         let metrics = self.raft.metrics().borrow().clone();
@@ -2573,5 +2680,8 @@ mod member_add_tests;
 mod member_promote;
 #[cfg(test)]
 mod member_promote_tests;
+mod member_remove;
+#[cfg(test)]
+mod member_remove_tests;
 #[cfg(test)]
 mod membership_tests;

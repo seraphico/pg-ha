@@ -323,7 +323,57 @@ pub(crate) async fn post_member_promote(
         .map(Json)
         .map_err(member_error)
 }
-/// DELETE /membership/change — roll back an interrupted promote.
+/// Query of `DELETE /member/{node_id}`.
+#[derive(serde::Deserialize)]
+pub(crate) struct RemoveQuery {
+    name: Option<String>,
+}
+/// DELETE /member/{node_id}?name=<name> — remove a node from the cluster.
+///
+/// The id and the name are checked here; the DCS runs the checks that need
+/// the cluster state on the Raft leader. 200 when the node is removed or was
+/// already; 202 while the wait for the synchronous-replication state goes on,
+/// and when the removed node was the Raft leader and the new leader has not
+/// finished the removal yet.
+/// Repeating the call after an interruption continues the removal.
+pub(crate) async fn delete_member(
+    State(state): State<RouterState>,
+    Path(node_id): Path<String>,
+    axum::extract::Query(query): axum::extract::Query<RemoveQuery>,
+) -> Result<(StatusCode, Json<pg_ha_core::MemberOpOk>), ApiError> {
+    if pg_ha_core::membership::parse_node_id_hex(&node_id).is_none() {
+        return Err(member_error(pg_ha_core::MemberOpError::new(
+            pg_ha_core::MemberOpCode::InvalidRequest,
+            "node_id must be 16 hexadecimal digits and not zero",
+            json!({ "field": "node_id" }),
+        )));
+    }
+    let name = query.name.unwrap_or_default();
+    if name.is_empty() || name.chars().count() > 255 || name.chars().any(char::is_control) {
+        return Err(member_error(pg_ha_core::MemberOpError::new(
+            pg_ha_core::MemberOpCode::InvalidRequest,
+            "name is required: the name of the node to remove (at most 255 characters)",
+            json!({ "field": "name" }),
+        )));
+    }
+    let Some(dcs) = state.app.dcs() else {
+        return Err(ApiError::dcs_unavailable("DCS not available"));
+    };
+    let ok = dcs
+        .member_remove(&node_id, &name)
+        .await
+        .map_err(member_error)?;
+    let status = if ok.code == pg_ha_core::membership::OUTCOME_DRAINING
+        || ok.code == pg_ha_core::membership::OUTCOME_FINISHING
+    {
+        StatusCode::ACCEPTED
+    } else {
+        StatusCode::OK
+    };
+    Ok((status, Json(ok)))
+}
+/// DELETE /membership/change — roll back an interrupted promote, or cancel a
+/// removal that has not reached its point of no return.
 pub(crate) async fn delete_membership_change(
     State(state): State<RouterState>,
 ) -> Result<Json<pg_ha_core::MemberOpOk>, ApiError> {

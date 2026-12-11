@@ -140,10 +140,13 @@ pub enum MemberOpCode {
     MembershipJoint,
     /// The change cannot be undone any more.
     ChangePastPointOfNoReturn,
+    /// This node was removed from the cluster: a forwarded operation is
+    /// refused by the removed-node record. Ask another node.
+    NodeRemoved,
 }
 
 impl MemberOpCode {
-    pub const ALL: [MemberOpCode; 12] = [
+    pub const ALL: [MemberOpCode; 13] = [
         Self::InvalidRequest,
         Self::MemberChangeRefused,
         Self::MemberConflict,
@@ -156,6 +159,7 @@ impl MemberOpCode {
         Self::MemberNotFound,
         Self::MembershipJoint,
         Self::ChangePastPointOfNoReturn,
+        Self::NodeRemoved,
     ];
 
     pub fn as_str(&self) -> &'static str {
@@ -172,6 +176,7 @@ impl MemberOpCode {
             Self::MemberNotFound => "member_not_found",
             Self::MembershipJoint => "membership_joint",
             Self::ChangePastPointOfNoReturn => "change_past_point_of_no_return",
+            Self::NodeRemoved => "node_removed",
         }
     }
 
@@ -182,7 +187,8 @@ impl MemberOpCode {
             Self::MemberChangeRefused
             | Self::MemberConflict
             | Self::JoinerMismatch
-            | Self::ChangePastPointOfNoReturn => 409,
+            | Self::ChangePastPointOfNoReturn
+            | Self::NodeRemoved => 409,
             Self::MemberNotFound => 404,
             Self::JoinerUnreachable => 502,
             Self::NoRaftLeader
@@ -258,14 +264,31 @@ pub const OUTCOME_PROMOTED: &str = "member_promoted";
 pub const OUTCOME_ALREADY_VOTER: &str = "already_voter";
 /// `code` of a cancelled joint configuration.
 pub const OUTCOME_CHANGE_CANCELLED: &str = "change_cancelled";
+/// `code` of a remove that took the node out of the cluster.
+pub const OUTCOME_MEMBER_REMOVED: &str = "member_removed";
+/// `code` of a remove of a node that is gone already.
+pub const OUTCOME_ALREADY_REMOVED: &str = "already_removed";
+/// `code` (HTTP 202) of a remove that waits for the synchronous-replication
+/// state to stop counting the node; repeat the command.
+pub const OUTCOME_DRAINING: &str = "drain_in_progress";
+/// `code` (HTTP 202) of a remove of the Raft leader itself: the node is out
+/// of the membership, and the new leader still has to write the
+/// removed-node record and clean up. Repeat the command against another
+/// node until it answers `already_removed`.
+pub const OUTCOME_FINISHING: &str = "removal_finishing";
+/// Notice: the removed node was the Raft leader, so the last bookkeeping
+/// steps are finished by the new leader.
+pub const NOTICE_REMOVAL_FINISHING: &str = "removal_finishing";
 /// Notice: the voting members are an even number.
 pub const NOTICE_EVEN_VOTER_COUNT: &str = "even_voter_count";
 /// Success body of a membership operation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MemberOpOk {
     /// What happened: [`OUTCOME_ADDED`], [`OUTCOME_ALREADY_MEMBER`],
-    /// [`OUTCOME_PROMOTED`], [`OUTCOME_ALREADY_VOTER`] or
-    /// [`OUTCOME_CHANGE_CANCELLED`].
+    /// [`OUTCOME_PROMOTED`], [`OUTCOME_ALREADY_VOTER`],
+    /// [`OUTCOME_CHANGE_CANCELLED`], [`OUTCOME_MEMBER_REMOVED`],
+    /// [`OUTCOME_ALREADY_REMOVED`], [`OUTCOME_DRAINING`] or
+    /// [`OUTCOME_FINISHING`].
     pub code: String,
     pub message: String,
     pub node_id: Option<String>,

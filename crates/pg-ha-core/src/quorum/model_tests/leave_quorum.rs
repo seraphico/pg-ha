@@ -46,16 +46,19 @@ const OLD: Fixes = Fixes {
     leave_no_gate: false,
     leave_dcs_first: false,
     leave_gate: false,
+    remove_without_drain: false,
 };
 /// Production order and the hand-off gate (maintainer decision).
 const NEW: Fixes = Fixes {
     leave_new: true,
     leave_gate: true,
+    remove_without_drain: false,
     ..OLD
 };
 /// New order with the hand-off ungated (the code before the decision).
 const UNGATED: Fixes = Fixes {
     leave_gate: false,
+    remove_without_drain: false,
     ..NEW
 };
 

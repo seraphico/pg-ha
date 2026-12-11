@@ -216,7 +216,7 @@ A UI for the cluster. Not started.
 ### 13a. Add, remove, replace nodes online and change a node's address — not done
 
 **Have** (B1 node identity): node IDs are random and stored in `raft_log.wal`; the first bootstrap is a single `initialize` by the node with the smallest ID after the `GET /raft/identify` exchange, and needs every node online.
-**Not done**: a node that lost its data directory can only be fixed by rebuilding the whole cluster (Operations Guide scenario 5a). There is no online add, remove or replace of nodes, and no change of a node's Raft address (a start is refused when the membership lists another address for this node than `raft.self_addr`; the procedure to change an address comes with the address change). Tombstones of removed node IDs (to stop a removed node coming back with its old ID) have no code yet.
+**Not done**: replacing a node in place under the same name and address in one command, and changing a node's Raft address (a start is refused when the membership lists another address for this node than `raft.self_addr`; the procedure to change an address comes with the address change). Adding, promoting and removing nodes online are done; a node that lost its data directory comes back by removing the old ID and adding the new one (Operations Guide scenario 5a).
 
 ---
 
