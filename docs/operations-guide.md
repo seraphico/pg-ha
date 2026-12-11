@@ -78,7 +78,7 @@ curl -s http://localhost:8008/node | jq .
 
 所有接口返回的 `role` / `state` 都是小写（多个单词用 snake_case，如 `standby_leader`），`/node`、`/cluster`、`/health` 等的响应体和 `/metrics` 标签用同一套字符串。旧版本的 `/patroni` 返回 `Primary`、`Replica`、`Running` 这类首字母大写的写法；这是破坏性变更，依赖旧写法的外部脚本需要改成小写。
 
-健康检查（`/primary`、`/replica`、`/health`、`/liveness`、`/standby-leader`、`/sync`、`/async`、`/cluster`、`/node`、`/metrics`、`/history`）和 `/wal`（quorum 投票时节点之间读取的实时 WAL 位置，见「法定人数同步复制」）不要求认证。`/switchover`（含 `DELETE`）、`/failover`、`/restart`、`/reinitialize`、`/config`、`/recovery`（`GET` / `POST` / `DELETE`，`pg-ha-ctl recover` 使用）、`POST /member`（`pg-ha-ctl member add` 使用）、`POST /member/{node_id}/promote`（`pg-ha-ctl member promote`）、`DELETE /membership/change`（`pg-ha-ctl member cancel`）以及 `POST /vote`（quorum 投票请求，节点之间用本节点的 REST 凭据发送）在 YAML 里设置了 `restapi.username` 和 `restapi.password` 时要求 HTTP Basic Auth（REST 开启 mTLS 时还要求客户端证书）。`/` 和 `/read-write` 是 `/primary` 的别名。Docker 入口默认用户名 `admin`、密码 `secret`。
+健康检查（`/primary`、`/replica`、`/health`、`/liveness`、`/standby-leader`、`/sync`、`/async`、`/cluster`、`/node`、`/metrics`、`/history`）和 `/wal`（quorum 投票时节点之间读取的实时 WAL 位置，见「法定人数同步复制」）不要求认证。`/switchover`（含 `DELETE`）、`/failover`、`/restart`、`/reinitialize`、`/config`、`/recovery`（`GET` / `POST` / `DELETE`，`pg-ha-ctl recover` 使用）、`POST /member`（`pg-ha-ctl member add` 使用）、`POST /member/{node_id}/promote`（`pg-ha-ctl member promote`）、`DELETE /member/{node_id}`（`pg-ha-ctl member remove`）、`DELETE /membership/change`（`pg-ha-ctl member cancel`）以及 `POST /vote`（quorum 投票请求，节点之间用本节点的 REST 凭据发送）在 YAML 里设置了 `restapi.username` 和 `restapi.password` 时要求 HTTP Basic Auth（REST 开启 mTLS 时还要求客户端证书）。`/` 和 `/read-write` 是 `/primary` 的别名。Docker 入口默认用户名 `admin`、密码 `secret`。
 
 > **TLS / HTTPS**：下面的示例用 `http://`，是 REST API 的默认明文形态。配置了 `restapi.tls`（`cert` + `key`）后，REST API 改为 HTTPS，所有示例请把 `http://` 换成 `https://`，并用 `--cacert <ca.crt>` 提供信任根；开启 mTLS（`require_client_cert: true`）时还需 `--cert <client.crt> --key <client.key>`。代理探活 `/primary` 和 `/replica` 使用同一套材料：HTTPS 时信任 `ca_cert`，mTLS 时出示本节点自己的服务端证书。**Basic Auth 凭据只有在启用 TLS 后才在传输中受保护**——明文 HTTP 下凭据与管理命令都以明文传输，生产环境请为 REST API 启用 TLS（配置见部署指南的「REST API TLS / mTLS」）。
 
@@ -112,15 +112,16 @@ curl -s http://localhost:8008/node | jq .
 | `timeout` | 503 | `GET /wal` 读取或 `POST /vote` 围栏超时 |
 | `wal_unavailable` | 503 | `GET /wal` 或 `POST /vote`：探测或围栏不可用或失败，或 timeline 未知 |
 | `internal` | 500 | 意外的服务端错误，例如 `GET /recovery` 没有从 HA 循环拿到评估 |
-| `member_change_refused` | 409 | `POST /member`、`POST /member/{node_id}/promote`：当前状态不允许改变成员表；`details.reason` 是 `change_in_progress`、`voter_offline`、`voter_not_caught_up`、`no_primary`、`cluster_paused`、`recovery_grant_active`、`switchover_pending`、`sync_not_settled`、`member_limit`（只对添加）或 `learner_not_caught_up`（只对提升，带 `details.lag_entries`）之一 |
-| `member_not_found` | 404 | `POST /member/{node_id}/promote`：节点不在 Raft 成员表里（`details.reason` 为 `not_a_member`）；`DELETE /membership/change`：没有可取消的变更（`details.reason` 为 `no_change`） |
+| `member_change_refused` | 409 | `POST /member`、`POST /member/{node_id}/promote`、`DELETE /member/{node_id}`：当前状态不允许改变成员表；`details.reason` 是 `change_in_progress`、`voter_offline`、`voter_not_caught_up`、`no_primary`、`cluster_paused`、`recovery_grant_active`、`switchover_pending`、`sync_not_settled`、`member_limit`（只对添加）、`learner_not_caught_up`（只对提升，带 `details.lag_entries`）、`target_holds_leader_lock`、`target_is_sync_leader`、`cascade_source`、`sync_would_degrade` 或 `would_leave_no_voters`（后五个只对移除）之一 |
+| `member_not_found` | 404 | `POST /member/{node_id}/promote`、`DELETE /member/{node_id}`：节点不在 Raft 成员表里（移除时也不在已移除节点记录里）（`details.reason` 为 `not_a_member`）；`DELETE /membership/change`：没有可取消的变更（`details.reason` 为 `no_change`） |
 | `membership_joint` | 503 | 提升停在联合配置；`details.joint_voters` 是两组投票成员的 `node_id`。重新执行同一条 `member promote` 完成它，或用 `member cancel` 回滚 |
-| `change_past_point_of_no_return` | 409 | `DELETE /membership/change`：联合配置涉及已被移除的节点，只能向前完成，不能回滚 |
-| `member_conflict` | 409 | `POST /member`：id、地址或名字与现有成员冲突；`details.reason` 是 `node_id_removed`、`node_id_in_use`、`addr_in_use` 或 `name_in_use` |
+| `change_past_point_of_no_return` | 409 | `DELETE /membership/change`：联合配置涉及已被移除的节点，或移除已写入墓碑（或成员表已改），只能向前完成，不能回滚 |
+| `node_removed` | 409 | 成员操作发给了一个已被移除的节点：它的请求被集群按墓碑拒绝。换一个节点执行 |
+| `member_conflict` | 409 | `POST /member`：id、地址或名字与现有成员冲突；`details.reason` 是 `node_id_removed`、`node_id_in_use`、`addr_in_use` 或 `name_in_use`；`DELETE /member/{node_id}`：`name` 与节点成员记录里的名字不同（`details.reason` 为 `name`） |
 | `joiner_mismatch` | 409 | `POST /member`：地址上的节点应答了，但与请求不符；`details.reason` 是 `node_id`、`name`、`other_cluster` 或 `not_pristine` |
 | `joiner_unreachable` | 502 | `POST /member`：地址上的节点没有应答，或应答不是 pg-ha 的 identify 格式；`details.addr` 是被访问的地址 |
-| `no_raft_leader` | 503 | `POST /member`、`POST /member/{node_id}/promote`、`DELETE /membership/change`：5 秒内没有 Raft leader |
-| `raft_unavailable` | 503 | `POST /member`、`POST /member/{node_id}/promote`、`DELETE /membership/change`：连不上 Raft leader，或 leader 没有在时限内完成。重新执行同一条命令是安全的（提升如果停在了联合配置，会先报告 `membership_joint`） |
+| `no_raft_leader` | 503 | `POST /member`、`POST /member/{node_id}/promote`、`DELETE /member/{node_id}`、`DELETE /membership/change`：5 秒内没有 Raft leader |
+| `raft_unavailable` | 503 | `POST /member`、`POST /member/{node_id}/promote`、`DELETE /member/{node_id}`、`DELETE /membership/change`：连不上 Raft leader，或 leader 没有在时限内完成（转发的移除最长等 60 秒，其他 15 秒；墓碑写入一直冲突时 `details.reason` 为 `write_conflict`）。重新执行同一条命令是安全的（提升如果停在了联合配置，会先报告 `membership_joint`） |
 Basic Auth 现在用常量时间比较用户名和密码。没有文档说明的 `Authorization: Bearer <base64(user:password)>` 写法已删除，请用 `Authorization: Basic <base64(user:password)>`（`curl -u`、`pg-ha-ctl --username` 和节点之间的投票调用本来就是这种写法）。
 
 ### REST 响应形状
@@ -1219,7 +1220,7 @@ sudo systemctl start pg-ha
 
 ## 在线添加节点
 
-在一个健康的集群上加一个节点，新节点先以 Raft learner 加入：它接收日志和快照，不参与投票，不影响多数派的大小。集群里的 PostgreSQL 不动：新节点在 Raft 成员身份建立后自己从主库克隆数据并作为备库跟随。这一版提供添加和提升为投票成员（含回滚一次没做完的提升）；移除成员和替换节点还没有做。
+在一个健康的集群上加一个节点，新节点先以 Raft learner 加入：它接收日志和快照，不参与投票，不影响多数派的大小。集群里的 PostgreSQL 不动：新节点在 Raft 成员身份建立后自己从主库克隆数据并作为备库跟随。这一版提供添加、提升为投票成员（含回滚一次没做完的提升）和移除（见「在线移除节点」）；同名同地址的原地替换还没有做。
 
 **前提。** 集群是健康的：每个投票成员都在线并已追上日志（落后不超过 100 条），主库持有 leader 锁，没有暂停（`pause`）、没有未用完的 `/recovery` 授权、没有待执行的 switchover 或 failover；quorum 同步模式下 `sync.settled` 为 `true`。成员总数（投票成员加 learner）最多 15 个。任一条件不满足时 `pg-ha-ctl member add` 得到 409 `member_change_refused`，`details.reason` 指出是哪一条，条件恢复后重新执行即可。
 
@@ -1269,6 +1270,29 @@ pg-ha-ctl --endpoint http://node1:8008 member cancel
 ```
 `member cancel` 把投票成员改回旧的那一组，节点变回 learner，仍在成员表里，以后可以再提升。没有联合配置时得到 404 `member_not_found`（`details.reason` 为 `no_change`）。联合配置期间提升别的节点或添加节点得到 409 `change_in_progress`。新 leader 刚上任的几秒内也可能先得到一次 409 `change_in_progress`，稍后重试即可。
 
+## 在线移除节点
+从健康的集群里移除一个节点（learner 或投票成员），用于缩容或整体替换硬件（先加新节点、提升、必要时 switchover，再移除旧节点）。移除只改 Raft 成员表，不改 PostgreSQL：被移除节点上的 PostgreSQL 仍在运行，移除之后由运维关机。
+```bash
+pg-ha-ctl --endpoint http://node1:8008 member remove node3
+pg-ha-ctl --endpoint http://node1:8008 member remove node3 --wait
+pg-ha-ctl --endpoint http://node1:8008 member remove <node_id> --name node3
+```
+参数是名字或 `node_id`（`member list` 里能看到）。用 `node_id` 而 `member list` 里没有名字时（节点没有成员记录），要加 `--name`。命令发 `DELETE /member/{node_id}?name=<name>`，`name` 必填：节点有成员记录时必须与记录里的名字相同（不分大小写），否则 409 `member_conflict`（`details.reason` 为 `name`）。
+**前提。** 与添加相同（见上一节），再加几条，任一不满足时 409 `member_change_refused`，`details.reason` 指出是哪一条：
+- `target_holds_leader_lock`：节点持有 leader 锁（是主库）。先 switchover 到别的节点，再移除。不会自动 switchover。
+- `target_is_sync_leader`：节点是 `/sync` 里记录的同步复制 leader。也先 switchover。
+- `cascade_source`：有节点的 `replicatefrom` 标签指向它。先改那些节点的标签。
+- `sync_would_degrade`：同步模式（`sync` 或 `quorum`）下，去掉它之后能当同步备库的节点（运行中的备库，不带 `nosync`，不是主库）少于 `synchronous_node_count`。
+- `would_leave_no_voters`：移除之后没有投票成员（`details.remaining`、`details.required`）。
+与添加不同的两点：移除 learner 不要求投票成员在线和追上（learner 不在任何多数派里）；投票成员本身已离线时也可以移除，条件是其余投票成员都在线并已追上，且移除之后至少还有 2 个投票成员（只剩 1 个时得到 `would_leave_no_voters`，`details.required` 为 2）。被移除节点自己的在线和落后情况不参与检查。
+**过程。** 每一步都可以重做，重跑同一条命令从当前状态继续：
+1. 检查前提，写入标记键 `membership_change`（`GET /cluster` 的 `membership.change` 显示 `"op":"remove"`）。从这时起 quorum 执行器把这个节点当作带了 `nosync` 和 `nofailover`：它离开同步投票集合 V，之后才降低 `q`，与运维给节点配 `nosync` 走同一条路径。成员变更代码不写 `/sync`。
+2. 等待（最多 30 秒）节点不在 `/sync` 的投票名单里，quorum 模式下还要主库报告 `sync.settled`。没等到时返回 202 `drain_in_progress`，`change.phase` 为 `draining`；直接重跑命令，或加 `--wait`（每 5 秒重跑一次，最多 10 分钟；202、`raft_unavailable`、`no_raft_leader`、`membership_joint` 和连接错误都重试）。
+3. 再检查一次前提，然后把节点 ID 写进已移除节点记录（墓碑）。**从这里开始只能向前，不能撤销。**
+4. Raft 成员变更（投票成员要两条日志：先联合配置，再新配置），删除节点的成员记录和标记。成功时 200 `member_removed`，说明里给出剩下的投票成员数和多数派；剩下偶数个时有 `notice: even_voter_count`。重跑得 200 `already_removed`，不写任何东西。
+**撤销。** 墓碑写入之前（`membership.change.phase` 为 `draining`），`pg-ha-ctl member cancel`（`DELETE /membership/change`）删除标记，节点仍是成员，标签恢复原样：200 `change_cancelled`。墓碑写入之后、成员表已改为联合配置或节点已不在成员表时，得到 409 `change_past_point_of_no_return`，只能重跑 `member remove` 完成。标记键的值无法解析时（例如人为写坏），所有成员操作都得到 409 `change_in_progress`，`member cancel` 可以删除它。
+**移除 Raft leader 自己。** 可以。这种情况下顺序调换：先改成员表，leader 在新成员表提交之后下台，其余投票成员选出新 leader；调用返回 200 `member_removed`，`change.phase` 为 `finishing`，带 `notice: removal_finishing`。墓碑、删除成员记录和标记由新 leader 完成：重跑同一条命令（对任一其他节点），或下一次任何成员操作开始时自动完成，之后重跑得 `already_removed`。调用可能拿不到应答（连接错误或 503）：结果以重跑为准。选举期间 DCS 写入暂停，所以写入有一个空档，通常几秒；主库的续约在 `retry_timeout` 内重试，空档的上界是锁的 `ttl`，超过它主库才会降级。
+**被移除的节点。** 它的 PostgreSQL 还在运行（只读备库），但它已不在任何 Raft 成员表里：各节点对它的每个 Raft RPC 返回 409（`node removed: ...`），双方每个对端每 30 秒最多记一条 WARN；`GET /node` 的 `raft_removed` 为 `true`；它的 DCS 写入全部失败，所以拿不到 leader 锁，PostgreSQL 不会被提升。它的 HA 循环每次写入要等满 `retry_timeout` 才失败，循环变慢，`/health` 可能返回 503 `ha_loop_stalled`，这是预期的：被移除的节点不该再接负载均衡的流量。对它执行成员操作得到 409 `node_removed`，换一个节点执行。被移除之后请把它关机。带着原来的 Raft 数据目录它永远回不来（墓碑）；清空 Raft 数据目录后它是一个新节点（新的 `node_id`），可以用同一个名字和地址重新 `member add`。墓碑最多保留 1000 个 ID，最旧的先丢。
 ## 故障恢复 SOP
 ### 场景 1：单节点崩溃后恢复
 
@@ -1681,14 +1705,15 @@ sudo systemctl start pg-ha
 ```
 INFO pg_ha_dcs::raft_dcs: Raft first bootstrap: cluster <cluster_id> exists and node <node_id> is not a member; waiting to be added; to add it, a cluster member runs `pg-ha-ctl member add --name <name> --addr <self_addr> --node-id <node_id>`
 ```
-这个节点用的是新 ID，旧 ID 仍在成员表里、地址与这个节点相同，所以日志里的 `member add` 会被 409 `member_conflict`（`details.reason` 为 `addr_in_use`）拒绝。同地址替换需要先移除旧成员，而移除成员不属于这一版。在这种状态下：
+这个节点用的是新 ID，旧 ID 仍在成员表里、地址与这个节点相同，所以日志里的 `member add` 先会被 409 `member_conflict`（`details.reason` 为 `addr_in_use`）拒绝：要先移除旧 ID。在这种状态下：
 - 这个节点没有 Raft 成员身份：`/node` 的 `raft_role` 为 `null`，`cluster_id` 为 `null`，它不持有 leader lock，不会成为主库，也不会运行 `initdb`（没有 Raft 状态时它的所有 DCS 写都失败，没有 leader 可以转发）。
 - 其余节点不受影响，继续服务。leader 发给它的 RPC 带的是旧 ID，新节点用 409 拒绝，不会采纳集群的 `cluster_id`；新节点每个对端每 30 秒最多记一条 ERROR `Rejected Raft RPC ... target node id mismatch`，发送方每次被拒记一条 WARN。
 - 不要把别的节点的数据目录拷过来（ID 重复会被拒绝），也没有「把旧 ID 写回去」的办法。
 
 处理：
 1. 其余节点仍有多数派时，集群继续服务；让这个节点保持停止。
-2. 要把它补回集群，当前只能按场景 5 重建所有节点的 Raft 数据。移除成员、替换节点和修改地址还没有做（见 [TODO.md](TODO.md)）。用一个新地址加入全新的节点见「在线添加节点」。
+2. 移除旧 ID：`pg-ha-ctl member remove <旧 node_id> --name <name>`（旧 ID 在 `member list` 里，地址与这个节点相同）。旧 ID 已离线，所以按「在线移除节点」里离线投票成员的规则：其余投票成员都在线并已追上，且移除之后至少还剩 2 个投票成员；它若持有 leader 锁，先等 failover。
+3. 执行日志里的 `member add`（同一个名字、同一个地址、新 ID），需要时再 `member promote`。这个节点的 PGDATA 保留与否都可以：pg-ha 按备库启动它并在需要时 pg_rewind，PGDATA 也丢了时重新克隆。修改地址还没有做（见 [TODO.md](TODO.md)）。
 ### 场景 6：Raft 数据目录写失败（磁盘满 / IO 错误）
 
 Raft 数据落盘失败时，该节点的 Raft 会停止，不会继续把未落盘的状态当成已提交。进程本身不退出。
