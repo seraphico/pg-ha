@@ -533,6 +533,9 @@ struct ConfigDcs {
     /// was called. Both answer with `member_reply`.
     promote_seen: std::sync::Mutex<Vec<String>>,
     cancel_calls: std::sync::atomic::AtomicUsize,
+    /// The (node id, name) pairs `member_remove` received; it answers with
+    /// `member_reply`.
+    remove_seen: std::sync::Mutex<Vec<(String, String)>>,
     /// What `membership_view` reports.
     membership: std::sync::Mutex<Option<pg_ha_core::MembershipView>>,
 }
@@ -558,6 +561,27 @@ impl pg_ha_core::dcs::DcsAdapter for ConfigDcs {
         node_id: &str,
     ) -> Result<pg_ha_core::MemberOpOk, pg_ha_core::MemberOpError> {
         self.promote_seen.lock().unwrap().push(node_id.to_string());
+        self.member_reply
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| {
+                Err(pg_ha_core::MemberOpError::new(
+                    pg_ha_core::MemberOpCode::DcsUnavailable,
+                    "no membership operations",
+                    serde_json::Value::Null,
+                ))
+            })
+    }
+    async fn member_remove(
+        &self,
+        node_id: &str,
+        name: &str,
+    ) -> Result<pg_ha_core::MemberOpOk, pg_ha_core::MemberOpError> {
+        self.remove_seen
+            .lock()
+            .unwrap()
+            .push((node_id.to_string(), name.to_string()));
         self.member_reply
             .lock()
             .unwrap()
@@ -680,6 +704,7 @@ fn config_state(stored: &str) -> (AppState, std::sync::Arc<ConfigDcs>) {
         identity: std::sync::Mutex::new(None),
         raft_role: std::sync::Mutex::new(None),
         member_reply: std::sync::Mutex::new(None),
+        remove_seen: std::sync::Mutex::new(Vec::new()),
         member_seen: std::sync::Mutex::new(Vec::new()),
         promote_seen: std::sync::Mutex::new(Vec::new()),
         cancel_calls: std::sync::atomic::AtomicUsize::new(0),
@@ -3293,7 +3318,14 @@ const CLUSTER_KEYS: [&str; 7] = [
     "recovery",
     "membership",
 ];
-const MEMBER_KEYS: [&str; 5] = ["name", "node_id", "role", "upstream", "replicatefrom"];
+const MEMBER_KEYS: [&str; 6] = [
+    "name",
+    "node_id",
+    "role",
+    "upstream",
+    "replicatefrom",
+    "raft_role",
+];
 
 #[tokio::test]
 async fn cluster_has_the_same_keys_on_every_branch() {
@@ -4034,6 +4066,203 @@ mod member {
             let (status, body) = send(app.clone(), method, &uri, None).await;
             assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
             assert_error_shape(&body, "dcs_unavailable");
+        }
+    }
+    fn remove_reply(code: &str) -> MemberOpOk {
+        MemberOpOk {
+            code: code.into(),
+            message: "node node4 was removed from the cluster".into(),
+            node_id: Some(ID.into()),
+            name: Some("node4".into()),
+            addr: None,
+            role: Some("voter".into()),
+            change: None,
+            notices: vec![],
+        }
+    }
+    #[tokio::test]
+    async fn remove_requires_basic_auth() {
+        let (state, dcs) = config_state("{}");
+        *dcs.member_reply.lock().unwrap() = Some(Ok(remove_reply("member_removed")));
+        let app = auth_router(state, true);
+        let uri = format!("/member/{ID}?name=node4");
+        let (status, _) = send(app.clone(), "DELETE", &uri, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _) = send(app.clone(), "DELETE", &uri, Some("Basic dTp3cm9uZw==")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(dcs.remove_seen.lock().unwrap().is_empty());
+        let (status, body) = send(app, "DELETE", &uri, Some("Basic dTpw")).await;
+        assert_eq!(status, StatusCode::OK, "negative control");
+        assert_eq!(body["code"], "member_removed");
+    }
+    #[tokio::test]
+    async fn remove_checks_the_id_and_the_name_before_the_dcs() {
+        let (state, dcs) = config_state("{}");
+        *dcs.member_reply.lock().unwrap() = Some(Ok(remove_reply("member_removed")));
+        let app = auth_router(state, false);
+        for bad in ["xyz", "a1", "0000000000000000", "00000000000000g1"] {
+            let (status, body) = send(
+                app.clone(),
+                "DELETE",
+                &format!("/member/{bad}?name=n"),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+            assert_error_shape(&body, "invalid_request");
+            assert_eq!(body["details"]["field"], "node_id");
+        }
+        let long = "n".repeat(256);
+        for uri in [
+            format!("/member/{ID}"),
+            format!("/member/{ID}?name="),
+            format!("/member/{ID}?other=x"),
+            format!("/member/{ID}?name={long}"),
+            format!("/member/{ID}?name=a%0Ab"),
+        ] {
+            let (status, body) = send(app.clone(), "DELETE", &uri, None).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
+            assert_error_shape(&body, "invalid_request");
+            assert_eq!(body["details"]["field"], "name", "{uri}");
+        }
+        assert!(dcs.remove_seen.lock().unwrap().is_empty());
+        let (status, _) = send(app, "DELETE", &format!("/member/{ID}?name=node4"), None).await;
+        assert_eq!(status, StatusCode::OK, "negative control");
+        assert_eq!(
+            *dcs.remove_seen.lock().unwrap(),
+            vec![(ID.to_string(), "node4".to_string())]
+        );
+    }
+    #[tokio::test]
+    async fn remove_answers_200_for_done_and_202_for_draining() {
+        for (code, expected) in [
+            ("member_removed", StatusCode::OK),
+            ("already_removed", StatusCode::OK),
+            ("drain_in_progress", StatusCode::ACCEPTED),
+        ] {
+            let (state, dcs) = config_state("{}");
+            let mut reply = remove_reply(code);
+            if code == "drain_in_progress" {
+                reply.change = Some(json!({"op": "remove", "phase": "draining"}));
+            }
+            *dcs.member_reply.lock().unwrap() = Some(Ok(reply));
+            let (status, body) = send(
+                auth_router(state, false),
+                "DELETE",
+                &format!("/member/{ID}?name=node4"),
+                None,
+            )
+            .await;
+            assert_eq!(status, expected, "{code}");
+            assert_eq!(body["code"], code);
+            if code == "drain_in_progress" {
+                assert_eq!(body["change"]["phase"], "draining");
+            }
+        }
+    }
+    #[tokio::test]
+    async fn remove_errors_keep_status_and_the_three_keys() {
+        for code in MemberOpCode::ALL {
+            let (state, dcs) = config_state("{}");
+            let details = json!({"reason": "x", "followers": ["a"]});
+            *dcs.member_reply.lock().unwrap() =
+                Some(Err(MemberOpError::new(code, "refused", details.clone())));
+            let (status, body) = send(
+                auth_router(state, false),
+                "DELETE",
+                &format!("/member/{ID}?name=node4"),
+                None,
+            )
+            .await;
+            assert_eq!(status.as_u16(), code.http_status(), "{code:?}");
+            assert_error_shape(&body, code.as_str());
+            assert_eq!(body["details"], details);
+        }
+        // The two the removal adds on top of the other membership calls.
+        assert_eq!(MemberOpCode::NodeRemoved.http_status(), 409);
+        assert_eq!(MemberOpCode::ChangePastPointOfNoReturn.http_status(), 409);
+        let (state, _) = config_state("{}");
+        let app = build_router(state_without_dcs(state));
+        let (status, body) = send(app, "DELETE", &format!("/member/{ID}?name=node4"), None).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_error_shape(&body, "dcs_unavailable");
+    }
+    #[tokio::test]
+    async fn cancel_of_a_removal_answers_200() {
+        let (state, dcs) = config_state("{}");
+        *dcs.member_reply.lock().unwrap() = Some(Ok(MemberOpOk {
+            code: "change_cancelled".into(),
+            message: "the removal of node node4 is cancelled; it is still a member".into(),
+            role: None,
+            notices: vec![],
+            ..remove_reply("change_cancelled")
+        }));
+        let (status, body) = send(
+            auth_router(state, false),
+            "DELETE",
+            "/membership/change",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["code"], "change_cancelled");
+        assert!(body["message"].as_str().unwrap().contains("still a member"));
+    }
+    fn state_without_dcs(_with: AppState) -> AppState {
+        test_state()
+    }
+    #[test]
+    fn raft_role_is_injected_into_the_members_of_the_cluster() {
+        use pg_ha_core::cascading::CascadeNode;
+        let node = |name: &str, id: Option<&str>| CascadeNode {
+            name: name.into(),
+            node_id: id.map(str::to_string),
+            role: "replica".into(),
+            upstream: None,
+            replicatefrom: None,
+        };
+        let topology = vec![
+            node("voter", Some("00000000000000a1")),
+            node("learner", Some("00000000000000A2")),
+            node("gone", Some("00000000000000a9")),
+            node("noid", None),
+        ];
+        let view = |nodes: Vec<(&str, &str)>| MembershipView {
+            raft_leader: None,
+            voters: vec![],
+            learners: vec![],
+            joint: false,
+            nodes: nodes
+                .into_iter()
+                .map(|(id, role)| MembershipNode {
+                    node_id: id.into(),
+                    addr: "h:1".into(),
+                    name: None,
+                    role: role.into(),
+                    caught_up: None,
+                    lag_entries: None,
+                })
+                .collect(),
+            change: None,
+            notices: vec![],
+        };
+        let m = view(vec![
+            ("00000000000000a1", "voter"),
+            ("00000000000000a2", "learner"),
+        ]);
+        let out = super::health::members_json(&topology, Some(&m));
+        assert_eq!(out[0]["raft_role"], "voter");
+        assert_eq!(out[1]["raft_role"], "learner", "ids compare without case");
+        assert!(
+            out[2]["raft_role"].is_null(),
+            "an id outside the membership"
+        );
+        assert!(out[3]["raft_role"].is_null(), "a record without an id");
+        assert_eq!(out[0]["name"], "voter", "the topology keys stay");
+        // No membership: every role is null, and the key is still there.
+        let out = super::health::members_json(&topology, None);
+        for member in out.as_array().unwrap() {
+            assert!(member["raft_role"].is_null());
         }
     }
     async fn get_cluster_json(state: AppState) -> Value {

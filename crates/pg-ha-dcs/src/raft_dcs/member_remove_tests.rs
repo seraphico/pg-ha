@@ -1161,3 +1161,53 @@ async fn a_remove_continues_on_the_next_leader_after_the_leader_died() {
     ));
     fx.stop().await;
 }
+
+/// The overlay finds a record by its node id, and a record without one (an
+/// older version) by its name; it never touches the stored record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_drain_overlay_matches_by_id_and_falls_back_to_the_name() {
+    let _serial = ONE_AT_A_TIME.lock().await;
+    let fx = Fx::start("remove-overlay").await;
+    let leader = fx.leader().dcs.clone();
+    let legacy = json!({
+        "name": "legacy", "conn_url": "", "api_url": "", "state": "running",
+        "role": "replica", "tags": {},
+    })
+    .to_string();
+    let r = leader
+        .propose(Request::Set {
+            key: format!("{MEMBERS}legacy"),
+            value: legacy.clone(),
+            ttl: Some(300),
+            prev_exist: None,
+            prev_value: None,
+            prev_version: None,
+            now: current_millis(),
+        })
+        .await;
+    assert!(matches!(r, Ok(Response::Ok { .. })), "{r:?}");
+    let by_id = id_of(&fx.nodes[1]);
+    for (target, who) in [(by_id, "node1"), (0x5555, "legacy")] {
+        put_marker_for(&leader, target, who).await;
+        let cluster = leader.get_cluster().await.unwrap();
+        for m in &cluster.members {
+            let expected = m.name == who;
+            assert_eq!(m.is_nosync(), expected, "{who}: {}", m.name);
+            assert_eq!(m.is_nofailover(), expected, "{who}: {}", m.name);
+        }
+        delete_key(&leader, CHANGE_KEY).await;
+        let cluster = leader.get_cluster().await.unwrap();
+        assert!(cluster.members.iter().all(|m| !m.is_nosync()), "{who}");
+    }
+    // Neither record was written back.
+    assert_eq!(
+        leader
+            .store()
+            .get(&format!("{MEMBERS}legacy"))
+            .await
+            .unwrap()
+            .value,
+        legacy
+    );
+    fx.stop().await;
+}
