@@ -1159,8 +1159,11 @@ retry_remove() { # <timeout> <node_id> <name>
             fi
             case "$M_CODE:$(mj .details.reason)" in
                 202: | 000: | 503:* | 409:change_in_progress | 409:sync_not_settled | 409:voter_not_caught_up | 409:no_primary) ;;
+                # /sync names the old primary until the new one rewrites it
+                409:target_is_sync_leader) [ -n "${RETRY_SYNC_LEADER:-}" ] || return 1 ;;
                 *) return 1 ;;
             esac
+            [ "$M_CODE" = 409 ] && log_info "remove: refused for now ($(mj .details.reason)), repeating"
         fi
         [ $SECONDS -ge $deadline ] && return 1
         sleep 3
@@ -1520,8 +1523,8 @@ test_r_refuse() {
     switchover_gen "$r" "$p" || { invalid "refusal target_holds_leader_lock: the switchover to node$r failed"; return 1; }
     assert_eq "$r" "$(find_primary)" "refusal target_holds_leader_lock: node$r holds the lock now"
     wait_settled 150 3 || { invalid "refusals: quorum did not settle after the switchover"; return 1; }
-    retry_remove 240 "$id" "node$p"
-    assert_eq "200" "$M_CODE" "remove after the switchover: the old lock holder node$p is removed (HTTP $M_CODE, $(mj .code))"
+    RETRY_SYNC_LEADER=1 retry_remove 240 "$id" "node$p"
+    assert_eq "200" "$M_CODE" "remove after the switchover: the old lock holder node$p is removed (HTTP $M_CODE, $(mj .code), reason $(mj .details.reason))"
     wait_voters 3 90 && pass "remove after the switchover: 3 voters" || fail "remove after the switchover: $(mem_voters) voters"
     return 0
 }
