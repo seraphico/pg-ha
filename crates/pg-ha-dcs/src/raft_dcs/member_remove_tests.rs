@@ -13,7 +13,7 @@ use super::*;
 use crate::membership::{Marker, MarkerRead, RemoveStep};
 use pg_ha_core::membership::{
     NOTICE_REMOVAL_FINISHING, OUTCOME_ADDED, OUTCOME_ALREADY_REMOVED, OUTCOME_CHANGE_CANCELLED,
-    OUTCOME_DRAINING, OUTCOME_MEMBER_REMOVED,
+    OUTCOME_DRAINING, OUTCOME_FINISHING, OUTCOME_MEMBER_REMOVED,
 };
 use serde_json::json;
 use std::collections::BTreeSet;
@@ -835,7 +835,8 @@ async fn remove_the_raft_leader(label: &str, extra_voter: bool, finish_by_add: b
     let started = std::time::Instant::now();
     let ok = lnode.dcs.member_remove(&lhex, &lname).await.unwrap();
     let answered_in = started.elapsed();
-    assert_eq!(ok.code, OUTCOME_MEMBER_REMOVED);
+    // Not finished: the record is the next leader's to write.
+    assert_eq!(ok.code, OUTCOME_FINISHING);
     assert!(ok.notices.contains(&NOTICE_REMOVAL_FINISHING.to_string()));
     assert_eq!(ok.change.as_ref().unwrap()["phase"], "finishing");
     eventually("a new leader without the old one", || {
@@ -859,6 +860,10 @@ async fn remove_the_raft_leader(label: &str, extra_voter: bool, finish_by_add: b
     ));
     let view = new_leader.membership_view().await.unwrap();
     assert_eq!(view.change.unwrap()["phase"], "finishing");
+    // The removed leader itself answers node_removed, not a wait for a
+    // leader it will never see.
+    let e = lnode.dcs.member_remove(&lhex, &lname).await.unwrap_err();
+    assert_eq!(e.code, MemberOpCode::NodeRemoved, "{e}");
     // The next leader finishes it.
     if finish_by_add {
         let j = fx.joiner("node9").await;

@@ -131,8 +131,9 @@ enum MemberCommand {
         #[arg(long)]
         name: Option<String>,
         /// Repeat the command until the removal is finished (at most 10
-        /// minutes), as long as the cluster answers "still draining" or
-        /// "temporarily unavailable"
+        /// minutes), as long as the cluster answers "still draining", "the
+        /// new leader is finishing" or "temporarily unavailable". Without
+        /// it an unfinished removal exits with code 3
         #[arg(long)]
         wait: bool,
     },
@@ -528,11 +529,23 @@ async fn run() -> Result<(), i32> {
                     }
                     match render_member_add(status, &body, sent_auth) {
                         Ok(mut text) => {
-                            if body["code"].as_str() == Some("drain_in_progress") {
-                                text.push_str(
-                                    "\nrepeat the command, or pass --wait, to continue once \
-                                     synchronous replication stops counting the node",
-                                );
+                            let unfinished = match body["code"].as_str() {
+                                Some("drain_in_progress") => Some(
+                                    "\nNOT FINISHED: repeat the command, or pass --wait, to continue \
+                                     once synchronous replication stops counting the node",
+                                ),
+                                Some("removal_finishing") => Some(
+                                    "\nNOT FINISHED: the removed node was the Raft leader; repeat the \
+                                     command against another node (--endpoint), or pass --wait, until \
+                                     it answers already_removed",
+                                ),
+                                _ => None,
+                            };
+                            if let Some(hint) = unfinished {
+                                text.push_str(hint);
+                                println!("{text}");
+                                // A 202 is not a finished removal.
+                                return Err(3);
                             }
                             println!("{text}");
                             break;
@@ -1378,10 +1391,13 @@ mod tests {
             wait_decision(Some(S::OK), &body("already_removed")),
             WaitDecision::Done
         );
-        assert_eq!(
-            wait_decision(Some(S::ACCEPTED), &body("drain_in_progress")),
-            WaitDecision::Retry
-        );
+        for code in ["drain_in_progress", "removal_finishing"] {
+            assert_eq!(
+                wait_decision(Some(S::ACCEPTED), &body(code)),
+                WaitDecision::Retry,
+                "{code}"
+            );
+        }
         for code in ["raft_unavailable", "no_raft_leader", "membership_joint"] {
             assert_eq!(
                 wait_decision(Some(S::SERVICE_UNAVAILABLE), &body(code)),

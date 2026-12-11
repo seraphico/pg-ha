@@ -4141,6 +4141,7 @@ mod member {
             ("member_removed", StatusCode::OK),
             ("already_removed", StatusCode::OK),
             ("drain_in_progress", StatusCode::ACCEPTED),
+            ("removal_finishing", StatusCode::ACCEPTED),
         ] {
             let (state, dcs) = config_state("{}");
             let mut reply = remove_reply(code);

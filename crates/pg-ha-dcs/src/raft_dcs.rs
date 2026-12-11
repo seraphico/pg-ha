@@ -978,6 +978,18 @@ impl RaftDcs {
         &self,
         op: crate::raft_server::MemberOpRequest,
     ) -> std::result::Result<MemberOpOk, MemberOpError> {
+        // A node that has a membership without itself was removed (a former
+        // Raft leader that removed itself knows no leader to forward to).
+        {
+            let metrics = self.raft.metrics().borrow().clone();
+            let membership = metrics.membership_config.membership();
+            if membership.nodes().next().is_some() && membership.get_node(&metrics.id).is_none() {
+                return Err(op_error(
+                    MemberOpCode::NodeRemoved,
+                    "this node was removed from the cluster; repeat the command against another node",
+                ));
+            }
+        }
         let deadline = tokio::time::Instant::now() + LEADER_WAIT;
         loop {
             let (is_leader, leader) = {

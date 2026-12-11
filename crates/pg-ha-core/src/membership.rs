@@ -271,6 +271,11 @@ pub const OUTCOME_ALREADY_REMOVED: &str = "already_removed";
 /// `code` (HTTP 202) of a remove that waits for the synchronous-replication
 /// state to stop counting the node; repeat the command.
 pub const OUTCOME_DRAINING: &str = "drain_in_progress";
+/// `code` (HTTP 202) of a remove of the Raft leader itself: the node is out
+/// of the membership, and the new leader still has to write the
+/// removed-node record and clean up. Repeat the command against another
+/// node until it answers `already_removed`.
+pub const OUTCOME_FINISHING: &str = "removal_finishing";
 /// Notice: the removed node was the Raft leader, so the last bookkeeping
 /// steps are finished by the new leader.
 pub const NOTICE_REMOVAL_FINISHING: &str = "removal_finishing";
@@ -282,7 +287,8 @@ pub struct MemberOpOk {
     /// What happened: [`OUTCOME_ADDED`], [`OUTCOME_ALREADY_MEMBER`],
     /// [`OUTCOME_PROMOTED`], [`OUTCOME_ALREADY_VOTER`],
     /// [`OUTCOME_CHANGE_CANCELLED`], [`OUTCOME_MEMBER_REMOVED`],
-    /// [`OUTCOME_ALREADY_REMOVED`] or [`OUTCOME_DRAINING`].
+    /// [`OUTCOME_ALREADY_REMOVED`], [`OUTCOME_DRAINING`] or
+    /// [`OUTCOME_FINISHING`].
     pub code: String,
     pub message: String,
     pub node_id: Option<String>,

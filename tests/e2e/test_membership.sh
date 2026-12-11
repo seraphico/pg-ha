@@ -1519,6 +1519,12 @@ test_r_leader() {
     t1=$(now_s)
     first="$M_CODE $(mj .code)"
     log_info "remove leader: the first call answered after $(secs "$t0" "$t1") s: $first"
+    case "$M_CODE" in
+        202) assert_eq "removal_finishing" "$(mj .code)" "remove leader: the first answer is 202 removal_finishing (not finished)"
+             assert_eq "finishing" "$(mj .change.phase)" "remove leader: the answer shows the phase finishing" ;;
+        200) fail "remove leader: the first call reported the removal as finished (200 $(mj .code)) before the new leader recorded it" ;;
+        *) log_info "remove leader: the first call got no usable answer ($first); the repeat decides" ;;
+    esac
     deadline=$((SECONDS + 90)); newl=""
     while [ $SECONDS -lt $deadline ]; do
         newl=$(raft_leader_node) && [ -n "$newl" ] && [ "$newl" != "$l" ] && break
@@ -1529,6 +1535,9 @@ test_r_leader() {
     log_info "remove leader: new Raft leader node$newl after $(secs "$t0" "$t2") s"
     # the repeat, through the CLI against another node: already_removed
     n=$(EXCLUDE="$l" live_member) || { invalid "remove leader: no node to repeat the remove on"; return 1; }
+    out=$(ctl_exec "$l" member remove "$id" --name "$name"); rc=$?
+    assert_eq "1" "$rc" "remove leader: pg-ha-ctl against the removed leader itself exits 1"
+    case "$out" in *node_removed*) pass "remove leader: the removed leader answers node_removed" ;; *) fail "remove leader: the removed leader did not answer node_removed ($out)" ;; esac
     out=$(ctl_exec "$n" member remove "$id" --name "$name" --wait); rc=$?
     assert_eq "0" "$rc" "remove leader: pg-ha-ctl member remove --wait through node$n exits 0 ($out)"
     case "$out" in *already*) pass "remove leader: the repeat answers already_removed" ;; *) fail "remove leader: the repeat did not answer already_removed ($out)" ;; esac
@@ -1536,6 +1545,17 @@ test_r_leader() {
     assert_eq "0" "$(mem_count "node$l:2380")" "remove leader: node$l is out of the membership"
     madd "$(nurl "$n")" "$name" "node$l:2380" "$id"
     assert_eq "node_id_removed" "$(mj .details.reason)" "remove leader: the old leader's id is in the removed-node record"
+    assert_eq "null" "$(EXCLUDE="$l" mem '.membership.change')" "remove leader: the marker is gone (membership.change is null)"
+    log_info "remove leader: node$l restarts with its old data directory after the removal was finished"
+    local refused_before=0 refused_after=0 k
+    for k in 1 2 3 4; do [ "$k" != "$l" ] && refused_before=$((refused_before + $(nlog_count "$k" "node removed"))); done
+    docker restart -t 20 "$(cname "$l")" > /dev/null
+    deadline=$((SECONDS + 150))
+    while [ "$(curl "${CURL_OPTS[@]}" -m 3 "$(nurl "$l")/node" 2>/dev/null | jq -r '.raft_removed')" != true ] && [ $SECONDS -lt $deadline ]; do sleep 3; done
+    for k in 1 2 3 4; do [ "$k" != "$l" ] && refused_after=$((refused_after + $(nlog_count "$k" "node removed"))); done
+    assert_eq "true" "$(curl "${CURL_OPTS[@]}" -m 3 "$(nurl "$l")/node" 2>/dev/null | jq -r '.raft_removed')" "remove leader: the restarted former leader reports raft_removed (its RPCs get 409)"
+    if [ "$refused_after" -gt "$refused_before" ]; then pass "remove leader: the other nodes refused the former leader's RPCs (node removed)"; else fail "remove leader: no node logged a refusal of the restarted former leader"; fi
+    assert_eq "0" "$(mem_count "node$l:2380")" "remove leader: the restarted former leader is not back in the membership"
     sleep 20
     gap=$(writer_max_gap "$t0" "$(now_s)")
     tl1=$(curl "${CURL_OPTS[@]}" -m 3 "$(nurl "$(find_primary)")/node" | jq -r '.timeline')

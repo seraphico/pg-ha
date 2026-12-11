@@ -332,7 +332,9 @@ pub(crate) struct RemoveQuery {
 ///
 /// The id and the name are checked here; the DCS runs the checks that need
 /// the cluster state on the Raft leader. 200 when the node is removed or was
-/// already; 202 while the wait for the synchronous-replication state goes on.
+/// already; 202 while the wait for the synchronous-replication state goes on,
+/// and when the removed node was the Raft leader and the new leader has not
+/// finished the removal yet.
 /// Repeating the call after an interruption continues the removal.
 pub(crate) async fn delete_member(
     State(state): State<RouterState>,
@@ -361,7 +363,9 @@ pub(crate) async fn delete_member(
         .member_remove(&node_id, &name)
         .await
         .map_err(member_error)?;
-    let status = if ok.code == pg_ha_core::membership::OUTCOME_DRAINING {
+    let status = if ok.code == pg_ha_core::membership::OUTCOME_DRAINING
+        || ok.code == pg_ha_core::membership::OUTCOME_FINISHING
+    {
         StatusCode::ACCEPTED
     } else {
         StatusCode::OK

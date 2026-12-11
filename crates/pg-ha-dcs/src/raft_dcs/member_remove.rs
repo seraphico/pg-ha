@@ -33,7 +33,7 @@ use crate::membership::{
 };
 use pg_ha_core::membership::{
     NOTICE_EVEN_VOTER_COUNT, NOTICE_REMOVAL_FINISHING, OUTCOME_ALREADY_REMOVED, OUTCOME_DRAINING,
-    OUTCOME_MEMBER_REMOVED, parse_node_id_hex,
+    OUTCOME_FINISHING, OUTCOME_MEMBER_REMOVED, parse_node_id_hex,
 };
 
 /// How long one call waits for the drain, polling once per second.
@@ -185,11 +185,15 @@ impl RaftDcs {
                 ok.change = Some(self.change_json(&self.read_marker().await, &after).await);
             }
             Finished::LeaderStepsDown => {
+                // Not done yet: the removed-node record is written by the
+                // next leader. The answer says so (202) until a repeat
+                // reports `already_removed`.
+                ok.code = OUTCOME_FINISHING.to_string();
                 ok.notices.push(NOTICE_REMOVAL_FINISHING.to_string());
                 ok.message = format!(
-                    "node {name} was the Raft leader and is out of the membership; \
-                     a new leader is elected and finishes the removal. Repeat the command \
-                     against any node to see it finished"
+                    "node {name} was the Raft leader and is out of the membership; the removal is \
+                     not finished until the new leader records it as removed. Repeat the command \
+                     against another node until it answers already_removed"
                 );
                 ok.change = Some(json!({
                     "op": "remove", "node_id": hex, "name": name, "phase": "finishing",
