@@ -1654,7 +1654,7 @@ retry_remove_ex() { # <timeout> <node_id> <name> <exclude node>
             [ "$M_CODE" = 200 ] && return 0
             case "$M_CODE:$(mj .details.reason)" in
                 202: | 000: | 503:* | 409:change_in_progress | 409:sync_not_settled | 409:voter_not_caught_up | 409:voter_offline | 409:no_primary) ;;
-                *) return 1 ;;
+                *) log_info "remove: stopped on $M_BODY"; return 1 ;;
             esac
         fi
         [ $SECONDS -ge $deadline ] && return 1
@@ -1665,7 +1665,7 @@ test_r_fault() {
     local k i p l id name out bg first delays=(1 5 9) targets=(4 5 6) t delay
     log_info "remove fault: PostgreSQL $(pgq "$(npg "$(find_primary)")" 'select version()')"
     for k in 4 5 6; do
-        join_and_promote "$k" 3 || return 1
+        join_and_promote "$k" $((k - 1)) || return 1
         assert_eq "$k" "$(mem_voters)" "remove fault: node$k is a voter ($(mem_voters) voters)"
     done
     set_sync_mode quorum || { invalid "remove fault: could not set quorum mode"; return 1; }
@@ -1675,6 +1675,15 @@ test_r_fault() {
     for i in 0 1 2; do
         delay=${delays[$i]}; t=${targets[$i]}
         p=$(find_primary); l=$(raft_leader_node) || { invalid "remove fault: no Raft leader"; return 1; }
+        if [ "$l" = "$p" ]; then
+            # The Raft leader must not be the PG primary: its death would be a
+            # failover, not the interruption under test.
+            local other k2
+            for k2 in 1 2 3 4 5 6; do [ "$k2" != "$p" ] && [ "$k2" != "$t" ] && member_listed "$k2" && running "$k2" && { other=$k2; break; }; done
+            switchover_gen "$other" "$p" || { invalid "remove fault: switchover off the Raft leader failed"; return 1; }
+            wait_settled 200 3 || log_info "remove fault: quorum not settled after the switchover"
+            p=$(find_primary); l=$(raft_leader_node) || { invalid "remove fault: no Raft leader"; return 1; }
+        fi
         if [ "$l" = "$p" ] || [ "$l" = "$t" ]; then
             invalid "remove fault: round $i, the Raft leader is node$l (primary node$p, target node$t)"
             continue
@@ -1690,11 +1699,17 @@ test_r_fault() {
         wait "$bg"
         first=$(cat "$out"); rm -f "$out"
         log_info "remove fault: first call answered: $first"
-        retry_remove_ex 240 "$id" "$name" "$l"
+        # The killed node is a voter: while it is down the gates refuse with
+        # voter_offline (every other voter must be up). It comes back, then
+        # the remove is repeated from wherever it stopped.
+        docker start "$(cname "$l")" > /dev/null
+        retry_remove_ex 300 "$id" "$name" "$l"
         assert_eq "200" "$M_CODE" "remove fault: repeating the remove finishes it (node$t, killed leader node$l; $(mj .code))"
         case "$(mj .code)" in member_removed | already_removed) pass "remove fault: the answer is $(mj .code)" ;; *) fail "remove fault: unexpected answer $(mj .code)" ;; esac
-        docker start "$(cname "$l")" > /dev/null
-        wait_nodes_ready 400 1 2 3 || { invalid "remove fault: the cluster is not ready after node$l returned"; return 1; }
+        docker stop -t 20 "$(cname "$t")" > /dev/null
+        local up=() k3
+        for k3 in 1 2 3 4 5 6; do member_listed "$k3" && up+=("$k3"); done
+        wait_nodes_ready 400 "${up[@]}" || { invalid "remove fault: nodes ${up[*]} are not ready after node$l returned"; return 1; }
         assert_eq "0" "$(mem_count "node$t:2380")" "remove fault: node$t is out of the membership"
         wait_settled 200 3 || log_info "remove fault: quorum is not settled yet"
     done
