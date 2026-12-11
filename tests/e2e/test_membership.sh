@@ -160,7 +160,7 @@ mcompose() {
 }
 partners_upto() { local i s=""; for i in $(seq 1 "$1"); do s="$s${s:+,}node$i:2380"; done; echo "$s"; }
 start_joiner() { # <n> <number of current members listed as partners>
-    PARTNERS=$(partners_upto "$2") mcompose up -d --no-build "join$1" > /dev/null 2>&1
+    PARTNERS=${JOIN_PARTNERS:-$(partners_upto "$2")} mcompose up -d --no-build "join$1" > /dev/null 2>&1
 }
 wait_waiting() { # <n> <timeout>: the joiner logs that it waits to be added
     local deadline=$((SECONDS + $2))
@@ -430,7 +430,8 @@ join_node() {
     id=$(node_id_of "$n")
     assert_eq "16" "${#id}" "$t: node_id read from node$n's startup log has 16 hex digits ($id)"
     assert_ne "$(printf '%016x' "$n")" "$id" "$t: node_id is random, not derived from the position"
-    url=$(nurl 1)
+    # node1 by default; once it may be gone (rolling replacement), any member.
+    if [ -n "${JOIN_PARTNERS:-}" ]; then url=$(nurl "$(live_member)"); else url=$(nurl 1); fi
     PROBE_ID="$id"
     if [ "$4" = wrong-first ]; then
         wrong=$(wrong_id "$id")
@@ -1736,6 +1737,8 @@ test_r_roll() {
     for old in 1 2 3; do
         new=$((old + 3))
         log_info "rolling replacement: node$new joins, node$old goes (voters now: ${alive[*]})"
+        JOIN_PARTNERS=$(printf 'node%s:2380,' "${alive[@]}"); JOIN_PARTNERS=${JOIN_PARTNERS%,}
+        export JOIN_PARTNERS
         join_and_promote "$new" 3 || return 1
         alive+=("$new")
         assert_eq "4" "$(mem_voters)" "rolling replacement: node$new is a voter, 4 voters in transit"
@@ -1758,6 +1761,7 @@ test_r_roll() {
         wait_nodes_ready 300 "${alive[@]}" || { invalid "rolling replacement: nodes ${alive[*]} are not ready after node$old stopped"; return 1; }
         wait_settled 150 2 || { invalid "rolling replacement: quorum did not settle without node$old"; return 1; }
     done
+    unset JOIN_PARTNERS
     sleep 10
     assert_eq "3" "$(mem_voters)" "rolling replacement: 3 voters at the end"
     assert_eq "0" "$(mem_learners)" "rolling replacement: no learner at the end"
