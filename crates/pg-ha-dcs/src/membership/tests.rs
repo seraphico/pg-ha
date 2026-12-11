@@ -1106,7 +1106,8 @@ fn a_healthy_cluster_lets_a_voter_and_a_learner_go() {
 #[test]
 fn remove_refuses_each_unhealthy_condition_and_passes_without_it() {
     let t = voter_target(C, "n3");
-    let cases: [(&str, fn(&mut Cluster, &mut MetricsSummary)); 8] = [
+    type Breaker = fn(&mut Cluster, &mut MetricsSummary);
+    let cases: [(&str, Breaker); 8] = [
         ("change_in_progress", |_, m| m.joint = true),
         ("voter_offline", |c, _| c.members.retain(|m| m.name != "n2")),
         ("voter_not_caught_up", |_, m| m.voters[1].1 = Some(500)),

@@ -664,10 +664,12 @@ impl World {
             }
             Action::RemoveNow(i) => {
                 let i = self.idx(*i);
-                if self.fix.remove_without_drain && self.leader_alive() && i != self.leader {
-                    if self.st.voters.remove(&name(i)) {
-                        self.st.quorum = self.st.voters.len().saturating_sub(self.st.effective_n());
-                    }
+                if self.fix.remove_without_drain
+                    && self.leader_alive()
+                    && i != self.leader
+                    && self.st.voters.remove(&name(i))
+                {
+                    self.st.quorum = self.st.voters.len().saturating_sub(self.st.effective_n());
                 }
             }
         }
