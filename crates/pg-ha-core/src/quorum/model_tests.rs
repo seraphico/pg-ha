@@ -71,6 +71,7 @@ use std::time::Duration;
 mod enabling_and_rejoin_fixes;
 mod executor_model;
 mod leave_quorum;
+mod member_removal;
 mod recampaign;
 mod recovery_grant;
 mod timeline_prefix;
@@ -122,6 +123,9 @@ enum Action {
         lag: Option<u64>,
         excluded: u8,
     },
+    /// A member removal that edits `/sync` itself; only does something when
+    /// `Fixes::remove_without_drain` is on (`member_removal.rs`).
+    RemoveNow(usize),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -183,6 +187,11 @@ struct Fixes {
     /// asynchronous (`|V \ caught_up| == 0`). false = hand-off ungated (the
     /// code before this decision), which can lose an acknowledged commit.
     leave_gate: bool,
+    /// Mutation (member removal): the removal code edits `/sync` itself. It
+    /// takes the target out of `V` and sets `q` to `|V'| - n` at once, without
+    /// the mark gate. The real removal never writes `/sync`; the executor
+    /// drops the node like any `nosync` node (`member_removal.rs`).
+    remove_without_drain: bool,
 }
 
 /// The `synchronous_mode` the planner is driving toward.
@@ -652,6 +661,14 @@ impl World {
                 self.cfg_strict = *strict;
                 self.cfg_lag = *lag;
                 self.cfg_excluded = *excluded;
+            }
+            Action::RemoveNow(i) => {
+                let i = self.idx(*i);
+                if self.fix.remove_without_drain && self.leader_alive() && i != self.leader {
+                    if self.st.voters.remove(&name(i)) {
+                        self.st.quorum = self.st.voters.len().saturating_sub(self.st.effective_n());
+                    }
+                }
             }
         }
         self.refresh_acks();
