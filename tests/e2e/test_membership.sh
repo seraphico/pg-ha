@@ -1494,10 +1494,11 @@ test_r_refuse() {
     set_cfg '{"pause": null}' > /dev/null
 
     # three synchronous standbys wanted: without the target only two could be
-    set_cfg '{"synchronous_node_count": 3}' > /dev/null
+    assert_eq "200" "$(set_cfg '{"synchronous_node_count": 3}')" "refusal sync_would_degrade: synchronous_node_count 3"
     wait_settled 120 3 || log_info "refusal sync_would_degrade: quorum did not settle with n=3 (the gate does not need it)"
     expect_remove_refused "refusal sync_would_degrade" sync_would_degrade "$t" 90
-    set_cfg '{"synchronous_node_count": null}' > /dev/null
+    assert_eq "200" "$(set_cfg '{"synchronous_node_count": 1}')" "refusal sync_would_degrade: synchronous_node_count back to 1"
+    log_info "refusals: /config now $(curl "${CURL_OPTS[@]}" "${REST_AUTH[@]}" -m 5 "$(nurl "$(find_primary)")/config" 2>/dev/null | jq -c '{synchronous_mode, synchronous_node_count}')"
     wait_settled 120 3 || { invalid "refusals: quorum did not settle again"; return 1; }
 
     # another voter is stopped until its member record expires
@@ -1524,6 +1525,7 @@ test_r_refuse() {
     assert_eq "$r" "$(find_primary)" "refusal target_holds_leader_lock: node$r holds the lock now"
     wait_settled 150 3 || { invalid "refusals: quorum did not settle after the switchover"; return 1; }
     RETRY_SYNC_LEADER=1 retry_remove 240 "$id" "node$p"
+    [ "$M_CODE" = 200 ] || log_info "remove after the switchover: last answer $M_BODY"
     assert_eq "200" "$M_CODE" "remove after the switchover: the old lock holder node$p is removed (HTTP $M_CODE, $(mj .code), reason $(mj .details.reason))"
     wait_voters 3 90 && pass "remove after the switchover: 3 voters" || fail "remove after the switchover: $(mem_voters) voters"
     return 0
