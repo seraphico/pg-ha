@@ -121,6 +121,11 @@ ncode() { curl "${CURL_OPTS[@]}" -m 3 -o /dev/null -w '%{http_code}' "$(nurl "$1
 running() { [ "$(docker inspect -f '{{.State.Running}}' "$(cname "$1")" 2>/dev/null)" = true ]; }
 nlogs() { docker logs "$(cname "$1")" 2>&1 | sed "$STRIP_ANSI"; }
 nlog_count() { nlogs "$1" | grep -cF -- "$2"; }
+# The WARN lines of a removed node about its own refused requests (Raft RPCs
+# and forwarded writes); other lines that quote the refusal (an HA loop error
+# that carries it) are not counted.
+REFUSED_RE='rejected by the peer \(409\): node removed|Forwarded write rejected by the Raft leader at .* \(409\): node removed'
+nlog_refused() { nlogs "$1" | grep -E 'WARN' | grep -cE -- "$REFUSED_RE"; }
 node_id_of() { # last "Raft node identity" log line of node <n>: 16 hex digits
     nlogs "$1" | grep "Raft node identity" | tail -1 | sed -E 's/.*node_id[=":]+([0-9a-f]{16}).*/\1/'
 }
@@ -1371,7 +1376,7 @@ test_r_removed_voter_restart() {
     log_info "removed voter restarts: node$t comes back with its old data directory"
     p=$(find_primary); l=$(raft_leader_node) || l=0
     for n in 1 2 3 4 5; do [ "$n" != "$t" ] && running "$n" && before_n[$n]=$(nlog_count "$n" "node removed"); done
-    warn_n=$(nlog_count "$t" "node removed")
+    warn_n=$(nlog_refused "$t")
     locks_before=$(nlog_count "$t" "Acquired leader lock")
     promos_before=$(nlog_count "$t" "Promoting PostgreSQL from standby to primary")
     terms0=$(curl "${CURL_OPTS[@]}" -s -m 5 "$(nurl "$p")/metrics" 2>/dev/null | grep -E '^pg_ha_raft_term ' | awk '{print $2}')
@@ -1391,7 +1396,7 @@ test_r_removed_voter_restart() {
     log_info "removed voter: pg_is_in_recovery='$(pg_exec "$t" 'select pg_is_in_recovery()')'"
     assert_eq "0" "$(($(nlog_count "$t" "Acquired leader lock") - locks_before))" "removed voter: node$t never got the leader lock"
     assert_eq "0" "$(($(nlog_count "$t" "Promoting PostgreSQL from standby to primary") - promos_before))" "removed voter: node$t never promoted"
-    warn_n=$(($(nlog_count "$t" "node removed") - warn_n))
+    warn_n=$(($(nlog_refused "$t") - warn_n))
     if [ "$warn_n" -ge 1 ] && [ "$warn_n" -le 40 ]; then
         pass "removed voter: node$t logs the refusal $warn_n times in about 2.5 minutes (one per target and 30 s at most)"
     else

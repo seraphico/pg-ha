@@ -812,11 +812,23 @@ impl RaftDcs {
             let text = resp.text().await.unwrap_or_default();
             let err = Error::Dcs(format!("Leader rejected write: {text}"));
             if status == reqwest::StatusCode::CONFLICT {
+                // Refused on identity before the write was looked at.
                 if text.starts_with(crate::network::REMOVED_PREFIX) {
                     self.store.set_raft_removed(true);
+                    // A removed node retries every write every 250 ms: one
+                    // line per leader and 30 s, like the Raft RPC refusals.
+                    if FORWARD_REMOVED_LOG.should_log(&leader_addr, std::time::Instant::now()) {
+                        warn!(
+                            "Forwarded write rejected by the Raft leader at {leader_addr} (409): {text} \
+                             (further rejections from this leader are not logged for {:?})",
+                            crate::raft_server::REJECT_LOG_INTERVAL
+                        );
+                    }
+                } else {
+                    warn!(
+                        "Forwarded write rejected by the Raft leader at {leader_addr} (409): {text}"
+                    );
                 }
-                // Refused on identity before the write was looked at.
-                warn!("Forwarded write rejected by the Raft leader at {leader_addr} (409): {text}");
                 Attempt::NotApplied(err.to_string())
             } else if is_not_leader_rejection(status, &text) {
                 Attempt::NotApplied(err.to_string())
@@ -826,6 +838,11 @@ impl RaftDcs {
         }
     }
 }
+/// Rate limit of the forwarded-write refusals of a removed node.
+static FORWARD_REMOVED_LOG: std::sync::LazyLock<crate::raft_server::RejectLog> =
+    std::sync::LazyLock::new(|| {
+        crate::raft_server::RejectLog::new(crate::raft_server::REJECT_LOG_INTERVAL)
+    });
 /// How long `member_add` waits for a Raft leader to take the request.
 const LEADER_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// Upper bound for a forwarded membership operation.
@@ -978,12 +995,16 @@ impl RaftDcs {
         &self,
         op: crate::raft_server::MemberOpRequest,
     ) -> std::result::Result<MemberOpOk, MemberOpError> {
-        // A node that has a membership without itself was removed (a former
-        // Raft leader that removed itself knows no leader to forward to).
+        // A node that the cluster refuses as removed, or whose membership no
+        // longer lists it (a former Raft leader that removed itself knows no
+        // leader to forward to), sends the operator elsewhere at once.
         {
             let metrics = self.raft.metrics().borrow().clone();
             let membership = metrics.membership_config.membership();
-            if membership.nodes().next().is_some() && membership.get_node(&metrics.id).is_none() {
+            let removed = self.store.raft_removed()
+                || (membership.nodes().next().is_some()
+                    && membership.get_node(&metrics.id).is_none());
+            if removed {
                 return Err(op_error(
                     MemberOpCode::NodeRemoved,
                     "this node was removed from the cluster; repeat the command against another node",
