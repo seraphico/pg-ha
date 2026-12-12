@@ -740,6 +740,7 @@ async fn cancel_works_before_the_removed_node_record_and_not_after() {
         .unwrap_err();
     let e = fx.follower().dcs.member_cancel().await.unwrap_err();
     assert_eq!(e.code, MemberOpCode::ChangePastPointOfNoReturn, "{e}");
+    assert!(e.message.contains("member remove"), "{e}");
     assert!(snap(&fx).await.marker.is_some());
     assert_eq!(
         leader.member_remove(&hexb, "node4").await.unwrap().code,
@@ -787,7 +788,12 @@ async fn cancel_works_before_the_removed_node_record_and_not_after() {
 
 /// The Raft leader removes itself: the call answers, the next leader
 /// finishes the bookkeeping, and the write gap is measured.
-async fn remove_the_raft_leader(label: &str, extra_voter: bool, finish_by_add: bool) {
+async fn remove_the_raft_leader(
+    label: &str,
+    extra_voter: bool,
+    finish_by_add: bool,
+    finish_by_other_remove: bool,
+) {
     let _serial = ONE_AT_A_TIME.lock().await;
     let mut fx = Fx::start(label).await;
     if extra_voter {
@@ -868,6 +874,24 @@ async fn remove_the_raft_leader(label: &str, extra_voter: bool, finish_by_add: b
     assert!(DcsAdapter::raft_removed(lnode.dcs.as_ref()));
     assert_eq!(lnode.dcs.raft_role_name(), None);
     // The next leader finishes it.
+    if finish_by_other_remove {
+        // A remove of another node finishes the leader's removal first.
+        let other = fx.joiners[0].dcs.node_name.clone();
+        let ohex = node_hex(id_of(&fx.joiners[0]));
+        let ok = remove_until_done(&survivors, &ohex, &other).await;
+        assert!(
+            ok.code == OUTCOME_MEMBER_REMOVED || ok.code == OUTCOME_FINISHING,
+            "{}",
+            ok.code
+        );
+        assert!(new_leader.store().is_tombstoned(leader_id));
+        assert!(!record_exists(&new_leader, &lname).await);
+        assert!(!new_leader.membership_state().voters().contains(&leader_id));
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = writer.await;
+        fx.stop().await;
+        return;
+    }
     if finish_by_add {
         let j = fx.joiner("node9").await;
         let ok = survivors.member_add(&fx.request(j, "node9")).await;
@@ -914,11 +938,68 @@ async fn remove_the_raft_leader(label: &str, extra_voter: bool, finish_by_add: b
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_raft_leader_can_remove_itself_three_to_two() {
-    remove_the_raft_leader("remove-leader-3", false, false).await;
+    remove_the_raft_leader("remove-leader-3", false, false, false).await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_raft_leader_can_remove_itself_four_to_three_and_the_next_add_finishes_it() {
-    remove_the_raft_leader("remove-leader-4", true, true).await;
+    remove_the_raft_leader("remove-leader-4", true, true, false).await;
+}
+/// A remove of another node finishes the earlier leader's removal first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_remove_of_another_node_finishes_the_removal_of_the_old_leader() {
+    remove_the_raft_leader("remove-leader-other", true, false, true).await;
+}
+/// Leadership lost during the drain: the removed-node record is not written
+/// by the node that no longer leads, and the marker stays. The local call is
+/// used because `member_remove` would pass the refusal on to the new leader.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_leadership_loss_during_the_drain_writes_no_removed_node_record() {
+    let _serial = ONE_AT_A_TIME.lock().await;
+    DRAIN_WAIT_MS.store(15_000, std::sync::atomic::Ordering::Relaxed);
+    let mut fx = Fx::start("remove-drain-lost").await;
+    // A learner as the target: its gates do not ask for voter progress,
+    // which a node that no longer leads cannot see, so the recheck passes
+    // and only the leadership check stands before the record.
+    let (_, thex) = add_learner(&mut fx, "node3").await;
+    let tid = id_of(&fx.joiners[0]);
+    quorum_sync_over(&fx, "node1,node3").await;
+    let old = fx.leader().dcs.clone();
+    let old_id = old.identity().node_id;
+    let call = {
+        let (old, thex) = (old.clone(), thex.clone());
+        tokio::spawn(async move { old.member_remove_local(&thex, "node3").await })
+    };
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(
+        !call.is_finished(),
+        "INVALID: the call did not wait to drain"
+    );
+    // Another node takes over while the call waits.
+    let next = fx.follower().dcs.clone();
+    let _ = next.raft().trigger().elect().await;
+    eventually("a new leader", || {
+        leader_of(&fx.nodes[0]).is_some_and(|l| l != old_id)
+    })
+    .await;
+    // The executor drops the target from V, so the wait ends.
+    quorum_sync_over_one(&fx, "node1").await;
+    let e = call.await.unwrap().unwrap_err();
+    assert_eq!(e.code, MemberOpCode::NotRaftLeader, "{e}");
+    assert!(
+        !tombstoned(&fx, tid),
+        "INVALID: record written after the loss"
+    );
+    assert!(matches!(
+        fx.leader().dcs.read_marker().await,
+        MarkerRead::Present { .. }
+    ));
+    assert!(fx.leader().dcs.membership_state().nodes.contains(&tid));
+    // The repeat continues on the new leader.
+    let ok = remove_until_done(&fx.leader().dcs, &thex, "node3").await;
+    assert_eq!(ok.code, OUTCOME_MEMBER_REMOVED);
+    assert!(tombstoned(&fx, tid));
+    DRAIN_WAIT_MS.store(0, std::sync::atomic::Ordering::Relaxed);
+    fx.stop().await;
 }
 
 /// A removed node that tries to forward a membership operation gets

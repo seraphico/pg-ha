@@ -129,6 +129,9 @@ impl RaftDcs {
             ));
         };
         self.ensure_leader().await?;
+        // A removal of the previous Raft leader that is still to be finished
+        // must not block this one.
+        self.finish_pending_removal().await?;
         let state = self.membership_state();
         let marker = self.read_marker().await;
         let plan = plan_remove(
@@ -281,7 +284,14 @@ impl RaftDcs {
                         return Ok(Finished::Draining);
                     }
                 }
-                RemoveStep::Tombstone => self.write_tombstone(target).await?,
+                RemoveStep::Tombstone => {
+                    // The drain can take a while and leadership may have moved
+                    // on; `propose` would forward the write for a node that
+                    // is no longer the leader. The marker stays and a repeat
+                    // continues on the new leader.
+                    self.ensure_leader().await?;
+                    self.write_tombstone(target).await?;
+                }
                 RemoveStep::ChangeMembership => {
                     self.change_membership_for(target, plan.change).await?;
                 }
@@ -481,8 +491,8 @@ impl RaftDcs {
 
     /// A removal whose Raft change is done and whose bookkeeping is not (the
     /// removed node was the Raft leader): write the record, delete the member
-    /// record and the marker. Called before an add or a promote, so that the
-    /// next membership operation never meets half a removal.
+    /// record and the marker. Called before an add, a promote or a remove, so
+    /// that the next membership operation never meets half a removal.
     pub(super) async fn finish_pending_removal(&self) -> std::result::Result<(), MemberOpError> {
         let MarkerRead::Present { marker, .. } = self.read_marker().await else {
             return Ok(());

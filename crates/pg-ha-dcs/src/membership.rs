@@ -971,7 +971,8 @@ pub fn plan_cancel(
         code: MemberOpCode::ChangePastPointOfNoReturn,
         reason: "removed_node_involved",
         message: format!(
-            "node {} is being removed from this cluster; the removal can only be completed",
+            "node {} is being removed from this cluster; the removal can only be completed: \
+             run `member remove` for it again",
             fmt_node_id(id)
         ),
         details: json!({ "node_id": fmt_node_id(id) }),
