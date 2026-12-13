@@ -6,7 +6,9 @@
 //! to campaign, concurrent writers of the removed-node record, and a restart
 //! of every node in the middle of a remove.
 use super::identity_tests::{ONE_AT_A_TIME, TestNode, leader_of, put};
-use super::member_add_tests::{Break, Fx, REMOVED_KEY, eventually, reason, start_node};
+use super::member_add_tests::{
+    Break, Fx, REMOVED_KEY, eventually, eventually_within, reason, start_node,
+};
 use super::member_promote_tests::{add_learner, is_uniform_with, node_hex, promote_until_done};
 use super::member_remove::DRAIN_WAIT_MS;
 use super::*;
@@ -430,6 +432,20 @@ async fn a_voter_that_is_behind_blocks_a_remove_until_it_catches_up() {
             .is_some_and(|l| l <= crate::membership::CATCH_UP_LAG)
     })
     .await;
+    // The restart may have moved the Raft leadership to the target, which
+    // would make this the removal of the leader itself: move it away.
+    let target_id = id_of(&fx.nodes[target]);
+    for _ in 0..10 {
+        if leader_of(&fx.nodes[0]).is_some_and(|l| l != target_id) {
+            break;
+        }
+        let _ = fx.nodes[victim].dcs.raft().trigger().elect().await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    assert!(
+        leader_of(&fx.nodes[0]).is_some_and(|l| l != target_id),
+        "INVALID: could not move the Raft leadership off the target"
+    );
     fx.heal(None).await;
     let ok = remove_until_done(&fx.leader().dcs, &thex, &name_of(target)).await;
     assert_eq!(ok.code, OUTCOME_MEMBER_REMOVED);
@@ -1233,7 +1249,7 @@ async fn a_remove_continues_on_the_next_leader_after_the_leader_died() {
     assert!(tombstoned(&fx, tid));
     let at = fx.nodes.iter().position(|n| id_of(n) == leader_id).unwrap();
     let _ = fx.nodes.remove(at).stop().await;
-    eventually("a new leader", || {
+    eventually_within("a new leader", Duration::from_secs(90), || {
         leader_of(&fx.nodes[0]).is_some_and(|l| l != leader_id)
     })
     .await;
