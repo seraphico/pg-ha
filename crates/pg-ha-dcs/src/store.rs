@@ -228,6 +228,8 @@ struct LocalState {
     leader_contact: Mutex<Option<Instant>>,
     /// The last RPC to a peer was refused because this node was removed.
     removed: AtomicBool,
+    /// When a peer last refused this node as removed.
+    removed_refused_at: Mutex<Option<Instant>>,
 }
 
 /// The ids in the `removed_nodes` key, parsed once per key version so that
@@ -456,6 +458,22 @@ impl MemStore {
     /// Set or clear the "this node was removed" flag (see `raft_removed`).
     pub(crate) fn set_raft_removed(&self, removed: bool) {
         self.local.removed.store(removed, Ordering::Relaxed);
+        if removed {
+            *self
+                .local
+                .removed_refused_at
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        }
+    }
+
+    /// When a peer last refused this node as removed (`node removed:`).
+    pub(crate) fn last_removed_refusal(&self) -> Option<Instant> {
+        *self
+            .local
+            .removed_refused_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
     }
 
     /// True while peers answer this node's Raft RPCs with `node removed:`.

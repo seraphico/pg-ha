@@ -119,7 +119,7 @@ impl Fx {
         }
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
         loop {
-            let m = self.leader().dcs.metrics_summary();
+            let m = self.leader().dcs.metrics_summary().await;
             if m.voters
                 .iter()
                 .all(|(_, lag)| lag.is_some_and(|l| l <= crate::membership::CATCH_UP_LAG))
@@ -169,8 +169,13 @@ impl Fx {
     }
 }
 
-pub(super) async fn eventually(what: &str, mut ok: impl FnMut() -> bool) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+pub(super) async fn eventually(what: &str, ok: impl FnMut() -> bool) {
+    eventually_within(what, Duration::from_secs(20), ok).await;
+}
+/// [`eventually`] with its own deadline, for waits such as an election that
+/// a loaded machine can stretch.
+pub(super) async fn eventually_within(what: &str, limit: Duration, mut ok: impl FnMut() -> bool) {
+    let deadline = tokio::time::Instant::now() + limit;
     while !ok() {
         assert!(tokio::time::Instant::now() < deadline, "timed out: {what}");
         tokio::time::sleep(Duration::from_millis(50)).await;

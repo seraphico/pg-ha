@@ -148,6 +148,7 @@ fn code_strings_and_statuses_are_fixed() {
             "change_past_point_of_no_return",
             409,
         ),
+        (MemberOpCode::NodeRemoved, "node_removed", 409),
     ];
     assert_eq!(table.len(), MemberOpCode::ALL.len());
     for (code, text, status) in table {

@@ -60,7 +60,7 @@ while [[ $# -gt 0 ]]; do
             echo "  smoke            Quick smoke test (quick_test.sh)"
             echo "  bootstrap        Cluster bootstrap tests"
             echo "  identity         Node identity: random ids, one bootstrap, ids kept across restarts (IDENT_NODES=3|5)"
-            echo "  membership       member add / promote: a new node joins as a Raft learner and is promoted (MEMB_NODES=3|5, MEMB_PART=add|promote|promote-main)"
+            echo "  membership       member add / promote / remove: a new node joins as a Raft learner, is promoted and removed (MEMB_NODES=3|5, MEMB_PART=add|promote|promote-main|remove-main|remove-refuse|remove-leader|remove-fault|remove-roll)"
             echo "  failover         Auto failover tests"
             echo "  failover_ttl     /failover key TTL tests"
             echo "  switchover       Manual switchover tests"

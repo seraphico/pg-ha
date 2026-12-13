@@ -121,13 +121,70 @@ enum MemberCommand {
         /// The learner's name (as `member list` shows it) or node id (16 hex digits)
         target: String,
     },
+    /// Remove a node from the cluster. Repeating it continues a removal that
+    /// stopped half way; a finished one answers `already_removed`.
+    Remove {
+        /// The node's name (as `member list` shows it) or node id (16 hex digits)
+        target: String,
+        /// The node's name, for a target given as a node id that `member list`
+        /// shows without one
+        #[arg(long)]
+        name: Option<String>,
+        /// Repeat the command until the removal is finished (at most 10
+        /// minutes), as long as the cluster answers "still draining", "the
+        /// new leader is finishing" or "temporarily unavailable". Without
+        /// it an unfinished removal exits with code 3
+        #[arg(long)]
+        wait: bool,
+    },
     /// Roll an unfinished promote (a joint configuration) back: the node is a
-    /// learner again.
+    /// learner again. Also cancels a removal that is still waiting to drain
+    /// (before the node is recorded as removed); after that it is refused.
     Cancel,
 }
 /// How long `recover --lost` waits for the candidate to become primary.
 const RECOVER_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// How long `member remove --wait` keeps repeating the command.
+const REMOVE_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
+/// Pause between the repeats of `member remove --wait`.
+const REMOVE_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
+/// What `member remove --wait` does with an answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WaitDecision {
+    /// The removal is finished.
+    Done,
+    /// Repeat the command.
+    Retry,
+    /// Show the answer and give up.
+    Stop,
+}
+/// `--wait`: 200 is done; 202 (draining, finishing), the 503s that a repeat
+/// cures (`raft_unavailable`, `no_raft_leader`, `membership_joint`) and the
+/// 409 `sync_not_settled` retry. Anything
+/// else, `node_removed` included, stops: a repeat against the same node
+/// would get the same answer. No answer at all (the Raft leader that was
+/// removed went away mid-call) is retried by the caller.
+fn wait_decision(status: Option<reqwest::StatusCode>, body: &Value) -> WaitDecision {
+    let Some(status) = status else {
+        return WaitDecision::Retry;
+    };
+    if status == reqwest::StatusCode::ACCEPTED {
+        return WaitDecision::Retry;
+    }
+    if status.is_success() {
+        return WaitDecision::Done;
+    }
+    match (body["code"].as_str(), body["details"]["reason"].as_str()) {
+        (Some("raft_unavailable" | "no_raft_leader" | "membership_joint"), _) => {
+            WaitDecision::Retry
+        }
+        // The primary publishes `quorum_settled` one HA cycle after the
+        // state settles; the refusal clears by itself.
+        (Some("member_change_refused"), Some("sync_not_settled")) => WaitDecision::Retry,
+        _ => WaitDecision::Stop,
+    }
+}
 /// The first line of the explain, from the `GET /recovery` assessment.
 fn explain_headline(a: &Value) -> String {
     let reason = a["reason"].as_str().unwrap_or("");
@@ -383,7 +440,7 @@ async fn run() -> Result<(), i32> {
                     )
                     .await?;
                     match resolve_member(&cluster, &target) {
-                        Ok(id) => id,
+                        Ok((id, _)) => id,
                         Err(text) => {
                             eprintln!("{text}");
                             return Err(2);
@@ -400,6 +457,114 @@ async fn run() -> Result<(), i32> {
                     Err(text) => {
                         eprintln!("{text}");
                         return Err(1);
+                    }
+                }
+            }
+            MemberCommand::Remove { target, name, wait } => {
+                let (node_id, name) = if is_node_id(&target) && name.is_some() {
+                    (target.to_ascii_lowercase(), name.unwrap_or_default())
+                } else {
+                    let cluster = send_json(
+                        apply_basic_auth(
+                            client.get(format!("{}/cluster", cli.endpoint)),
+                            creds.as_ref(),
+                        ),
+                        sent_auth,
+                    )
+                    .await?;
+                    let resolved = if is_node_id(&target) {
+                        resolve_node_id(&cluster, &target)
+                    } else {
+                        resolve_member(&cluster, &target)
+                    };
+                    match resolved {
+                        Ok((id, Some(found))) => (id, name.unwrap_or(found)),
+                        Ok((_, None)) => {
+                            eprintln!(
+                                "node {target} has no name in `member list`; pass it with --name"
+                            );
+                            return Err(2);
+                        }
+                        Err(text) => {
+                            eprintln!("{text}");
+                            return Err(2);
+                        }
+                    }
+                };
+                let started = std::time::Instant::now();
+                loop {
+                    let request = apply_basic_auth(
+                        client
+                            .delete(format!("{}/member/{node_id}", cli.endpoint))
+                            .query(&[("name", name.as_str())]),
+                        creds.as_ref(),
+                    );
+                    let reply = match request.send().await {
+                        Ok(response) => {
+                            let status = response.status();
+                            let text = response.text().await.unwrap_or_default();
+                            Some((status, serde_json::from_str(&text).unwrap_or(Value::Null)))
+                        }
+                        Err(err) => {
+                            eprintln!("{err}");
+                            None
+                        }
+                    };
+                    let decision = match &reply {
+                        Some((status, body)) => wait_decision(Some(*status), body),
+                        None => wait_decision(None, &Value::Null),
+                    };
+                    let retry =
+                        wait && decision == WaitDecision::Retry && started.elapsed() < REMOVE_WAIT;
+                    let Some((status, body)) = reply else {
+                        if retry {
+                            tokio::time::sleep(REMOVE_RETRY).await;
+                            continue;
+                        }
+                        return Err(1);
+                    };
+                    if retry {
+                        eprintln!(
+                            "{}",
+                            body["message"]
+                                .as_str()
+                                .unwrap_or("waiting for the cluster")
+                        );
+                        tokio::time::sleep(REMOVE_RETRY).await;
+                        continue;
+                    }
+                    match render_member_add(status, &body, sent_auth) {
+                        Ok(mut text) => {
+                            let unfinished = match body["code"].as_str() {
+                                Some("drain_in_progress") => Some(
+                                    "\nNOT FINISHED: repeat the command, or pass --wait, to continue \
+                                     once synchronous replication stops counting the node",
+                                ),
+                                Some("removal_finishing") => Some(
+                                    "\nNOT FINISHED: the removed node was the Raft leader; repeat the \
+                                     command against another node (--endpoint), or pass --wait, until \
+                                     it answers already_removed",
+                                ),
+                                _ => None,
+                            };
+                            if let Some(hint) = unfinished {
+                                text.push_str(hint);
+                                println!("{text}");
+                                // A 202 is not a finished removal.
+                                return Err(3);
+                            }
+                            println!("{text}");
+                            break;
+                        }
+                        Err(mut text) => {
+                            if body["code"].as_str() == Some("node_removed") {
+                                text.push_str(
+                                    "\nrepeat the command against another node (--endpoint)",
+                                );
+                            }
+                            eprintln!("{text}");
+                            return Err(1);
+                        }
                     }
                 }
             }
@@ -685,9 +850,9 @@ fn render_member_list(cluster: &Value) -> Option<String> {
 fn is_node_id(s: &str) -> bool {
     s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
-/// The node id of the member called `name` in a `GET /cluster` body; an
-/// unknown or ambiguous name is an error text.
-fn resolve_member(cluster: &Value, name: &str) -> Result<String, String> {
+/// The node id and name of the member called `name` in a `GET /cluster`
+/// body; an unknown or ambiguous name is an error text.
+fn resolve_member(cluster: &Value, name: &str) -> Result<(String, Option<String>), String> {
     let ids: Vec<&str> = cluster["membership"]["nodes"]
         .as_array()
         .into_iter()
@@ -696,7 +861,7 @@ fn resolve_member(cluster: &Value, name: &str) -> Result<String, String> {
         .filter_map(|n| n["node_id"].as_str())
         .collect();
     match ids.as_slice() {
-        [id] => Ok((*id).to_string()),
+        [id] => Ok(((*id).to_string(), Some(name.to_string()))),
         [] => Err(format!(
             "no member named {name}; pass its node id (see `member list`)"
         )),
@@ -704,6 +869,20 @@ fn resolve_member(cluster: &Value, name: &str) -> Result<String, String> {
             "several members are named {name}; pass the node id (see `member list`)"
         )),
     }
+}
+/// The node id (as given) and the name `member list` shows for it, when the
+/// membership has the node.
+fn resolve_node_id(cluster: &Value, id: &str) -> Result<(String, Option<String>), String> {
+    let id = id.to_ascii_lowercase();
+    cluster["membership"]["nodes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|n| n["node_id"].as_str() == Some(id.as_str()))
+        .map(|n| (id.clone(), n["name"].as_str().map(str::to_string)))
+        .ok_or_else(|| {
+            format!("node {id} is not in the membership; if it is gone, repeat with --name")
+        })
 }
 /// The `member add` answer: the message and every notice on success; the
 /// status line, then the error code and reason, on failure.
@@ -891,7 +1070,10 @@ mod tests {
             {"name": "dup", "node_id": "00000000000000b1"},
             {"name": "dup", "node_id": "00000000000000b2"},
         ]}});
-        assert_eq!(resolve_member(&c, "node4").unwrap(), "00000000000000a4");
+        assert_eq!(
+            resolve_member(&c, "node4").unwrap(),
+            ("00000000000000a4".to_string(), Some("node4".to_string()))
+        );
         assert!(
             resolve_member(&c, "node9")
                 .unwrap_err()
@@ -1162,5 +1344,120 @@ mod tests {
         assert_eq!(cli.cacert.as_deref(), Some("ca.crt"));
         assert_eq!(cli.cert.as_deref(), Some("client.crt"));
         assert_eq!(cli.key.as_deref(), Some("client.key"));
+    }
+    #[test]
+    fn member_remove_parses_target_name_and_wait() {
+        match member(&["remove", "node4"]).unwrap() {
+            Commands::Member {
+                command: MemberCommand::Remove { target, name, wait },
+            } => {
+                assert_eq!(target, "node4");
+                assert_eq!(name, None);
+                assert!(!wait);
+            }
+            _ => panic!("not member remove"),
+        }
+        match member(&["remove", "00000000000000a4", "--name", "node4", "--wait"]).unwrap() {
+            Commands::Member {
+                command: MemberCommand::Remove { target, name, wait },
+            } => {
+                assert_eq!(target, "00000000000000a4");
+                assert_eq!(name.as_deref(), Some("node4"));
+                assert!(wait);
+            }
+            _ => panic!("not member remove"),
+        }
+        assert_eq!(member(&["remove"]).err().unwrap().exit_code(), 2);
+    }
+    #[test]
+    fn resolve_node_id_finds_the_name_or_none() {
+        let c = serde_json::json!({"membership": {"nodes": [
+            {"node_id": "00000000000000a4", "name": "node4"},
+            {"node_id": "00000000000000a5", "name": null},
+        ]}});
+        assert_eq!(
+            resolve_node_id(&c, "00000000000000A4").unwrap(),
+            ("00000000000000a4".to_string(), Some("node4".to_string()))
+        );
+        assert_eq!(
+            resolve_node_id(&c, "00000000000000a5").unwrap(),
+            ("00000000000000a5".to_string(), None)
+        );
+        assert!(resolve_node_id(&c, "00000000000000a9").is_err());
+    }
+    #[test]
+    fn wait_decision_retries_only_what_a_repeat_cures() {
+        use reqwest::StatusCode as S;
+        let body = |code: &str| serde_json::json!({ "code": code });
+        assert_eq!(
+            wait_decision(Some(S::OK), &body("member_removed")),
+            WaitDecision::Done
+        );
+        assert_eq!(
+            wait_decision(Some(S::OK), &body("already_removed")),
+            WaitDecision::Done
+        );
+        for code in ["drain_in_progress", "removal_finishing"] {
+            assert_eq!(
+                wait_decision(Some(S::ACCEPTED), &body(code)),
+                WaitDecision::Retry,
+                "{code}"
+            );
+        }
+        for code in ["raft_unavailable", "no_raft_leader", "membership_joint"] {
+            assert_eq!(
+                wait_decision(Some(S::SERVICE_UNAVAILABLE), &body(code)),
+                WaitDecision::Retry,
+                "{code}"
+            );
+        }
+        assert_eq!(wait_decision(None, &Value::Null), WaitDecision::Retry);
+        let settling = serde_json::json!({
+            "code": "member_change_refused", "details": {"reason": "sync_not_settled"},
+        });
+        assert_eq!(
+            wait_decision(Some(S::CONFLICT), &settling),
+            WaitDecision::Retry
+        );
+        let lock = serde_json::json!({
+            "code": "member_change_refused", "details": {"reason": "target_holds_leader_lock"},
+        });
+        assert_eq!(wait_decision(Some(S::CONFLICT), &lock), WaitDecision::Stop);
+        for (status, code) in [
+            (S::CONFLICT, "node_removed"),
+            (S::CONFLICT, "member_change_refused"),
+            (S::CONFLICT, "change_past_point_of_no_return"),
+            (S::NOT_FOUND, "member_not_found"),
+            (S::BAD_REQUEST, "invalid_request"),
+        ] {
+            assert_eq!(
+                wait_decision(Some(status), &body(code)),
+                WaitDecision::Stop,
+                "{code}"
+            );
+        }
+    }
+    #[test]
+    fn member_remove_answers_render_with_notices_and_codes() {
+        let ok = serde_json::json!({
+            "code": "member_removed", "message": "node node4 was removed",
+            "notices": ["removal_finishing"],
+        });
+        let text = render_member_add(reqwest::StatusCode::OK, &ok, false).unwrap();
+        assert!(text.contains("node node4 was removed"), "{text}");
+        assert!(text.contains("notice: removal_finishing"), "{text}");
+        let again =
+            serde_json::json!({"code": "already_removed", "message": "gone", "notices": []});
+        assert!(render_member_add(reqwest::StatusCode::OK, &again, false).is_ok());
+        let drain =
+            serde_json::json!({"code": "drain_in_progress", "message": "waiting", "notices": []});
+        assert!(render_member_add(reqwest::StatusCode::ACCEPTED, &drain, false).is_ok());
+        let past = serde_json::json!({
+            "code": "change_past_point_of_no_return", "message": "too late",
+            "details": {"reason": "removed_node_involved"},
+        });
+        let err = render_member_add(reqwest::StatusCode::CONFLICT, &past, false).unwrap_err();
+        assert!(err.contains("change_past_point_of_no_return"), "{err}");
+        assert!(err.contains("removed_node_involved"), "{err}");
     }
 }

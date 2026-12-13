@@ -25,7 +25,7 @@ use pg_ha_core::membership::{
 
 type WriteError = RaftError<NodeId, ClientWriteError<NodeId, BasicNode>>;
 
-fn in_progress(message: &str) -> MemberOpError {
+pub(super) fn in_progress(message: &str) -> MemberOpError {
     MemberOpError::with_reason(
         MemberOpCode::MemberChangeRefused,
         "change_in_progress",
@@ -69,7 +69,7 @@ impl RaftDcs {
 
     /// Linearizable read of the leadership: `not_raft_leader` when another
     /// node leads.
-    async fn ensure_leader(&self) -> std::result::Result<(), MemberOpError> {
+    pub(super) async fn ensure_leader(&self) -> std::result::Result<(), MemberOpError> {
         match tokio::time::timeout(self.write_timeout(), self.raft.ensure_linearizable()).await {
             Err(_) => Err(raft_unavailable("the Raft leader check timed out")),
             Ok(Ok(_)) => Ok(()),
@@ -109,6 +109,7 @@ impl RaftDcs {
             ));
         };
         self.ensure_leader().await?;
+        self.finish_pending_removal().await?;
         let state = self.membership_state();
         match plan_promote(target, &state).map_err(|r| r.into_error())? {
             PromotePlan::AlreadyVoter => {
@@ -129,7 +130,7 @@ impl RaftDcs {
                     .map_err(|e| raft_unavailable(format!("cannot read the cluster state: {e}")))?;
                 check_promote_ready(
                     &cluster,
-                    &self.metrics_summary(),
+                    &self.metrics_summary().await,
                     target,
                     self.matched_lag(target),
                 )
@@ -172,9 +173,17 @@ impl RaftDcs {
             ));
         };
         self.ensure_leader().await?;
-        let CancelPlan { old, target } =
-            plan_cancel(&self.membership_state(), &|id| self.store.is_tombstoned(id))
-                .map_err(|r| r.into_error())?;
+        let marker = self.read_marker().await;
+        let (old, target) = match plan_cancel(&self.membership_state(), &marker, &|id| {
+            self.store.is_tombstoned(id)
+        })
+        .map_err(|r| r.into_error())?
+        {
+            CancelPlan::RollBackJoint { old, target } => (old, target),
+            CancelPlan::ClearMarker { raw, marker } => {
+                return self.clear_marker(raw, marker).await;
+            }
+        };
         let change = ChangeMembers::ReplaceAllVoters(old.clone());
         let failure = match tokio::time::timeout(
             self.write_timeout(),
@@ -211,12 +220,52 @@ impl RaftDcs {
         Ok(ok)
     }
 
+    /// Delete a marker that is still before its point of no return. A marker
+    /// somebody else deleted meanwhile counts as done.
+    async fn clear_marker(
+        &self,
+        raw: String,
+        marker: Option<crate::membership::Marker>,
+    ) -> std::result::Result<MemberOpOk, MemberOpError> {
+        let request = Request::Delete {
+            key: self.change_path(),
+            prev_value: Some(raw),
+            recursive: false,
+        };
+        self.propose(request)
+            .await
+            .map_err(|e| raft_unavailable(format!("cannot delete the marker: {e}")))?;
+        let who = marker.as_ref().map_or_else(
+            || "the unreadable marker".to_string(),
+            |m| format!("the removal of node {}", m.name),
+        );
+        info!("Cancelled {who}");
+        Ok(MemberOpOk {
+            code: OUTCOME_CHANGE_CANCELLED.to_string(),
+            message: marker.as_ref().map_or_else(
+                || "the unreadable membership-change marker is deleted".to_string(),
+                |m| {
+                    format!(
+                        "the removal of node {} is cancelled; it is still a member",
+                        m.name
+                    )
+                },
+            ),
+            node_id: marker.as_ref().map(|m| m.node_id.clone()),
+            name: marker.as_ref().map(|m| m.name.clone()),
+            addr: marker.as_ref().map(|m| m.addr.clone()),
+            role: None,
+            change: None,
+            notices: Vec::new(),
+        })
+    }
+
     /// The error of a membership change that did not return `Ok`; `None` is a
     /// timeout. `change_in_progress` and `member_not_found` are refusals
     /// without a side effect. Anything else could have written the first
     /// entry, so the membership is read again: a joint configuration is
     /// `membership_joint`, which names both voter sets.
-    fn failed_change(&self, err: Option<&WriteError>) -> MemberOpError {
+    pub(super) fn failed_change(&self, err: Option<&WriteError>) -> MemberOpError {
         match err {
             Some(RaftError::APIError(ClientWriteError::ChangeMembershipError(
                 ChangeMembershipError::InProgress(_),
@@ -242,7 +291,7 @@ impl RaftDcs {
                 .collect();
             return MemberOpError::new(
                 MemberOpCode::MembershipJoint,
-                "the membership is in a joint configuration; repeat the promote to finish it, or cancel it",
+                "the membership is in a joint configuration; repeat the command that started it to finish it, or cancel it",
                 json!({ "joint_voters": voters }),
             );
         }

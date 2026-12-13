@@ -209,6 +209,11 @@ struct XStats {
     promote_fail_after_write: usize,
     /// Commits made by the new leader while `/sync` still names the old one.
     window_commits: usize,
+    /// A voter that the configuration excludes (`nosync`, which is how a node
+    /// being removed looks to the executor) was taken out of `V` by a cycle.
+    excluded_voter_left_v: usize,
+    /// Such a node was killed after it had left `V`.
+    killed_after_leaving_v: usize,
 }
 
 impl XStats {
@@ -242,6 +247,8 @@ impl XStats {
         self.wrote_not_promoted += o.wrote_not_promoted;
         self.promote_fail_after_write += o.promote_fail_after_write;
         self.window_commits += o.window_commits;
+        self.excluded_voter_left_v += o.excluded_voter_left_v;
+        self.killed_after_leaving_v += o.killed_after_leaving_v;
     }
 }
 
@@ -284,6 +291,9 @@ struct Core {
     /// Each node's own value while it is not the one in `pg`.
     standby_pg: Vec<PgVals>,
     since_restart: bool,
+    /// Bit i: node i is excluded and a cycle took it out of `V`; cleared when
+    /// it is killed or revived.
+    left_v: u8,
     /// A switch away from quorum started and PostgreSQL has not reached
     /// quorum again (also after the mode went back to quorum mid-leave). Only
     /// then may the file read async while the effective value still has quorum.
@@ -787,6 +797,7 @@ impl XWorld {
                 standbys + 1
             ],
             since_restart: false,
+            left_v: 0,
             leave_open: false,
             violation: None,
             x: XStats::default(),
@@ -840,6 +851,7 @@ impl XWorld {
         }
         c.begin_cycle(fault);
         c.x.exec_cycles += 1;
+        let voters_before = c.dcs.voters.clone();
         let input = c.exec_input();
         let crash = std::sync::Arc::new(Notify::new());
         let exec = &mut self.exec;
@@ -861,6 +873,16 @@ impl XWorld {
                 SynchronousMode::Quorum => {}
             },
             Some(_) => {}
+        }
+        // An excluded voter that this cycle took out of `V`.
+        let c = &mut self.core;
+        for i in 1..c.w.nodes.len() {
+            let excluded = c.w.cfg_excluded & (1 << (i % 8)) != 0;
+            let n = name(i);
+            if excluded && voters_before.contains(&n) && !c.dcs.voters.contains(&n) {
+                c.x.excluded_voter_left_v += 1;
+                c.left_v |= 1 << (i % 8);
+            }
         }
         self.finish("after the cycle")
     }
@@ -1035,6 +1057,13 @@ impl XWorld {
                         && self.core.dcs.leader != self.core.w.leader
                     {
                         self.core.x.window_commits += 1;
+                    }
+                    if let Action::Kill(i) | Action::Revive(i) = b {
+                        let bit = 1u8 << (self.core.w.idx(*i) % 8);
+                        if matches!(b, Action::Kill(_)) && self.core.left_v & bit != 0 {
+                            self.core.x.killed_after_leaving_v += 1;
+                        }
+                        self.core.left_v &= !bit;
                     }
                     self.core.sync_w();
                     // The checks are the model's own (`check_x`): ignore the
@@ -1258,6 +1287,84 @@ fn model_executor_actually_exercises_the_paths() {
         t.window_commits > 50,
         "the new leader never committed in the promotion window: {t:?}"
     );
+    // A node being removed looks like an excluded voter to the executor: the
+    // histories must take such voters out of V and then kill them.
+    assert!(
+        t.excluded_voter_left_v > EXCLUDED_LEFT_V_FLOOR,
+        "no excluded voter ever left V: {t:?}"
+    );
+    assert!(
+        t.killed_after_leaving_v > KILLED_AFTER_LEAVING_FLOOR,
+        "no excluded voter was killed after it left V: {t:?}"
+    );
+}
+// The fixed seed gives 427 and 156; the floors are about half.
+const EXCLUDED_LEFT_V_FLOOR: usize = 200;
+const KILLED_AFTER_LEAVING_FLOOR: usize = 70;
+
+/// A voter is excluded the way a removal excludes it, the executor drains it
+/// out of `V`, then it dies and the primary dies: no election may lose an
+/// acknowledged commit, and SI-1 holds after every I/O call (the model's own
+/// checks run in `step`).
+fn drain_then_kill_history() -> impl Strategy<Value = (usize, usize, Vec<XAction>)> {
+    (3usize..6, 1usize..3).prop_flat_map(|(standbys, n0)| {
+        (
+            Just(standbys),
+            Just(n0),
+            1..=standbys,
+            prop::collection::vec(
+                prop_oneof![
+                    3 => (1usize..4).prop_map(|k| XAction::Base(Action::Commit(k))),
+                    4 => (any::<usize>(), 1usize..5).prop_map(|(i, k)| XAction::Base(Action::Advance(i, k))),
+                    2 => Just(XAction::Exec(Fault::default())),
+                ],
+                0..12,
+            ),
+            prop::collection::vec(Just(XAction::Exec(Fault::default())), 3..10),
+            prop::collection::vec(
+                prop_oneof![
+                    3 => (1usize..4).prop_map(|k| XAction::Base(Action::Commit(k))),
+                    4 => (any::<usize>(), 1usize..5).prop_map(|(i, k)| XAction::Base(Action::Advance(i, k))),
+                ],
+                0..6,
+            ),
+            any::<usize>(),
+            any::<u8>(),
+        )
+            .prop_map(move |(standbys, n0, victim, before, drain, after, c, reach)| {
+                let mut acts = before;
+                acts.push(XAction::Base(Action::Reconfig {
+                    n: n0,
+                    strict: false,
+                    lag: None,
+                    excluded: 1u8 << (victim % 8),
+                }));
+                acts.extend(drain);
+                acts.extend(after);
+                acts.push(XAction::Base(Action::Kill(victim)));
+                acts.push(XAction::Base(Action::KillLeader));
+                acts.push(XAction::Elect {
+                    c,
+                    reach: reach | 1,
+                    late: 0,
+                    fail: 0,
+                    blind: false,
+                    leftover: 0,
+                    fault: Fault::default(),
+                    after: 0,
+                });
+                (standbys, n0, acts)
+            })
+    })
+}
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(1500))]
+    #[test]
+    fn drained_member_then_killed_never_loses_an_acknowledged_commit(
+        (standbys, n0, acts) in drain_then_kill_history(),
+    ) {
+        run_xworld(standbys, n0, true, &acts).map_err(TestCaseError::fail)?;
+    }
 }
 /// The election's pre-promote write must not trust SHOW alone. Five standbys, steady
 /// `ANY 4 (n1..n5)`, q = 1. n5 once left `postgresql.auto.conf` at `ANY 1 (n1)`
@@ -1302,4 +1409,31 @@ fn election_rewrites_a_value_that_show_already_shows_when_the_file_differs() {
         x.step(a).unwrap_or_else(|e| panic!("step {k}: {e}"));
     }
     assert_eq!(x.core.pg.file, x.core.pg.effective);
+}
+
+/// The directed generator reaches what it is for: the excluded voter leaves
+/// `V` before it is killed in a good share of the histories.
+#[test]
+fn the_drain_histories_kill_a_voter_that_already_left_v() {
+    use proptest::test_runner::{Config, TestRng, TestRunner};
+    let config = Config {
+        cases: 300,
+        ..Config::default()
+    };
+    let mut runner = TestRunner::new_with_rng(
+        config.clone(),
+        TestRng::deterministic_rng(config.rng_algorithm),
+    );
+    let total = Mutex::new(XStats::default());
+    runner
+        .run(&drain_then_kill_history(), |(s, n0, acts)| {
+            let st = run_xworld(s, n0, true, &acts).map_err(TestCaseError::fail)?;
+            total.lock().unwrap().add(&st);
+            Ok(())
+        })
+        .unwrap();
+    let t = total.lock().unwrap().clone();
+    // The fixed seed gives 300 and 300 of 300 histories; the floor is half.
+    assert!(t.excluded_voter_left_v >= 150, "{t:?}");
+    assert!(t.killed_after_leaving_v >= 150, "{t:?}");
 }

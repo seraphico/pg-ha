@@ -14,18 +14,18 @@ use serde_json::json;
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-fn node_hex(id: NodeId) -> String {
+pub(super) fn node_hex(id: NodeId) -> String {
     fmt_node_id(id)
 }
 
 /// The voter sets of the effective membership on `dcs`.
-fn configs(dcs: &RaftDcs) -> Vec<BTreeSet<NodeId>> {
+pub(super) fn configs(dcs: &RaftDcs) -> Vec<BTreeSet<NodeId>> {
     dcs.membership_state().configs
 }
 
 /// Add the next joiner as a learner and wait until the leader has it within
 /// the catch-up limit.
-async fn add_learner(fx: &mut Fx, name: &str) -> (usize, String) {
+pub(super) async fn add_learner(fx: &mut Fx, name: &str) -> (usize, String) {
     let j = fx.joiner(name).await;
     let req = fx.request(j, name);
     fx.leader().dcs.member_add(&req).await.unwrap();
@@ -53,7 +53,7 @@ async fn add_learner(fx: &mut Fx, name: &str) -> (usize, String) {
 
 /// Repeat a promote until it stops being refused for a reason that passes:
 /// a leader change window or a change that is still being committed.
-async fn promote_until_done(dcs: &RaftDcs, id: &str) -> MemberOpOk {
+pub(super) async fn promote_until_done(dcs: &RaftDcs, id: &str) -> MemberOpOk {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
     loop {
         match dcs.member_promote(id).await {
@@ -75,7 +75,7 @@ async fn promote_until_done(dcs: &RaftDcs, id: &str) -> MemberOpOk {
 /// log, before the call writes the second entry, then wait until the joint
 /// configuration is committed. False when the call won the race and finished
 /// (the caller must not use the state then).
-async fn make_joint(leader: &Arc<RaftDcs>, target: NodeId) -> bool {
+pub(super) async fn make_joint(leader: &Arc<RaftDcs>, target: NodeId) -> bool {
     let raft = leader.raft().clone();
     let call = tokio::spawn(async move {
         raft.change_membership(
@@ -127,7 +127,7 @@ async fn joint_for(fx: &Fx, learners: &[String]) -> String {
     panic!("INVALID: no promote could be stopped between its two steps");
 }
 
-fn is_uniform_with(dcs: &RaftDcs, voters: &BTreeSet<NodeId>) -> bool {
+pub(super) fn is_uniform_with(dcs: &RaftDcs, voters: &BTreeSet<NodeId>) -> bool {
     let state = dcs.membership_state();
     !state.is_joint() && state.committed && &state.voters() == voters
 }

@@ -434,7 +434,13 @@ pub(crate) enum MemberOpRequest {
     Promote {
         node_id: String,
     },
-    /// Roll back an interrupted promote.
+    /// Remove the node `node_id`, named `name`.
+    Remove {
+        node_id: String,
+        name: String,
+    },
+    /// Roll back an interrupted promote, or cancel a removal that has not
+    /// reached its point of no return.
     Cancel,
 }
 
