@@ -971,7 +971,7 @@ async fn a_remove_of_another_node_finishes_the_removal_of_the_old_leader() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_leadership_loss_during_the_drain_writes_no_removed_node_record() {
     let _serial = ONE_AT_A_TIME.lock().await;
-    DRAIN_WAIT_MS.store(15_000, std::sync::atomic::Ordering::Relaxed);
+    DRAIN_WAIT_MS.store(45_000, std::sync::atomic::Ordering::Relaxed);
     let mut fx = Fx::start("remove-drain-lost").await;
     // A learner as the target: its gates do not ask for voter progress,
     // which a node that no longer leads cannot see, so the recheck passes
@@ -990,13 +990,21 @@ async fn a_leadership_loss_during_the_drain_writes_no_removed_node_record() {
         !call.is_finished(),
         "INVALID: the call did not wait to drain"
     );
-    // Another node takes over while the call waits.
+    // Another node takes over while the call waits. One triggered election
+    // can lose (the other voter still sees the old leader's lease and refuses
+    // the vote), and the old leader keeps its heartbeats going, so repeat it.
     let next = fx.follower().dcs.clone();
-    let _ = next.raft().trigger().elect().await;
-    eventually("a new leader", || {
-        leader_of(&fx.nodes[0]).is_some_and(|l| l != old_id)
-    })
-    .await;
+    for _ in 0..15 {
+        if leader_of(&fx.nodes[0]).is_some_and(|l| l != old_id) {
+            break;
+        }
+        let _ = next.raft().trigger().elect().await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    assert!(
+        leader_of(&fx.nodes[0]).is_some_and(|l| l != old_id),
+        "INVALID: could not move the Raft leadership off the old leader"
+    );
     // The executor drops the target from V, so the wait ends.
     quorum_sync_over_one(&fx, "node1").await;
     let e = call.await.unwrap().unwrap_err();
