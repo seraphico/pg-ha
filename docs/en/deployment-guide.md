@@ -545,7 +545,7 @@ Proxy probes of `/primary` and `/replica` use the same `restapi.tls`. When it is
 
 ### Choosing the PostgreSQL Version
 
-The image is the official `postgres:${PG_VERSION}`. `make up` passes `PG_VERSION` to compose; the default is **18** (the main line). The compose files and the `ARG` in `docker/Dockerfile` also default to 18. PostgreSQL 16 and later stay supported.
+The image is the official `postgres:${PG_VERSION}`. `make up` passes `PG_VERSION` to compose; the default is **18** (the main line). The compose files and the `ARG` in `docker/Dockerfile` also default to 18. PostgreSQL 16 stays compatible.
 
 ```bash
 # Default PostgreSQL 18

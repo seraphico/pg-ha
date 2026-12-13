@@ -1867,8 +1867,10 @@ test_replace_roll() {
         # step 7: the old node holds the PG leader lock
         p=$(find_primary) || { invalid "replace: no primary"; return 1; }
         if [ "$p" = "$old" ]; then
-            ctl_exec "$old" switchover --leader "node$old" --candidate "node$new" > /dev/null
+            ctl_retry 120 switchover --leader "node$old" --candidate "node$new" \
+                || { invalid "replace: the switchover to node$new was refused: $CTL_OUT"; return 1; }
             wait_primary_is "$new" 120 || { invalid "replace: node$new did not become the primary"; return 1; }
+            [ "$(find_primary)" = "$new" ] || { invalid "replace: the primary is not node$new after the switchover"; return 1; }
             wait_nodes_ready 240 "${alive[@]}" || { invalid "replace: nodes ${alive[*]} are not ready after the switchover"; return 1; }
             wait_settled 150 3 || { invalid "replace: quorum did not settle after the switchover"; return 1; }
         fi
@@ -1927,8 +1929,10 @@ test_replace_finish() { # <primary>
         wait_settled 150 2 || { invalid "replace: quorum did not settle after node$n restarted"; return 1; }
     done
     r=${restarted[0]}
-    ctl_exec "$p" switchover --leader "node$p" --candidate "node$r" > /dev/null
+    ctl_retry 120 switchover --leader "node$p" --candidate "node$r" \
+        || { invalid "replace: the switchover to node$r was refused: $CTL_OUT"; return 1; }
     wait_primary_is "$r" 120 || { invalid "replace: node$r did not become the primary"; return 1; }
+    [ "$(find_primary)" = "$r" ] || { invalid "replace: the primary is not node$r after the switchover"; return 1; }
     wait_nodes_ready 240 4 5 6 || { invalid "replace: nodes are not ready after the switchover"; return 1; }
     wait_new_nodes_caught_up || return 1
     log_info "replace: node$p (the former primary) restarts with partner_addrs $new_partners"
