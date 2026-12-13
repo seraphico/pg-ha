@@ -1849,8 +1849,7 @@ test_replace_roll() {
     writer_start
     sleep 5
     for new in 4 5 6; do
-        old=$(pick_old "${olds[@]}")
-        log_info "replace: node$new joins, node$old goes (nodes now: ${alive[*]})"
+        log_info "replace: node$new joins (nodes now: ${alive[*]})"
         # steps 2 to 5: the joiner lists every current node
         JOIN_PARTNERS=$(printf 'node%s:2380,' "${alive[@]}"); JOIN_PARTNERS=${JOIN_PARTNERS%,}
         export JOIN_PARTNERS
@@ -1861,6 +1860,10 @@ test_replace_roll() {
         alive+=("$new")
         assert_eq "4" "$(mem_voters)" "replace: 4 voters in transit"
         wait_settled 150 3 || { invalid "replace: quorum did not settle with node$new"; return 1; }
+        # step 8 starts here: the Raft leader is looked at now, after the
+        # membership has settled with the new voter, and the Raft leader goes last
+        old=$(pick_old "${olds[@]}")
+        log_info "replace: node$old goes"
         # step 7: the old node holds the PG leader lock
         p=$(find_primary) || { invalid "replace: no primary"; return 1; }
         if [ "$p" = "$old" ]; then
@@ -1901,6 +1904,14 @@ test_replace_roll() {
     out=$(pgq "$(nro "$(find_primary)")" 'select count(*) from memb_seed')
     assert_eq "20000" "$out" "replace: the RO proxy of the new cluster serves the seed rows"
 }
+# Step 10 asks for Caught up yes in member list (and a healthy PostgreSQL
+# layer) for every new node before a node is restarted.
+wait_new_nodes_caught_up() {
+    local n
+    for n in 4 5 6; do
+        wait_replacement_ready "$n" 200 || { invalid "replace: node$n has not caught up before the restart"; return 1; }
+    done
+}
 restart_with_partners() { # <n> <partners>
     PARTNERS="$2" mcompose up -d --no-build --force-recreate "join$1" > /dev/null 2>&1
 }
@@ -1908,6 +1919,7 @@ test_replace_finish() { # <primary>
     local p="$1" n r restarted=() new_partners="node4:2380,node5:2380,node6:2380" got
     for n in 4 5 6; do
         [ "$n" = "$p" ] && continue
+        wait_new_nodes_caught_up || return 1
         log_info "replace: node$n restarts with partner_addrs $new_partners"
         restart_with_partners "$n" "$new_partners" || { invalid "replace: could not restart node$n"; return 1; }
         restarted+=("$n")
@@ -1918,6 +1930,7 @@ test_replace_finish() { # <primary>
     ctl_exec "$p" switchover --leader "node$p" --candidate "node$r" > /dev/null
     wait_primary_is "$r" 120 || { invalid "replace: node$r did not become the primary"; return 1; }
     wait_nodes_ready 240 4 5 6 || { invalid "replace: nodes are not ready after the switchover"; return 1; }
+    wait_new_nodes_caught_up || return 1
     log_info "replace: node$p (the former primary) restarts with partner_addrs $new_partners"
     restart_with_partners "$p" "$new_partners" || { invalid "replace: could not restart node$p"; return 1; }
     wait_nodes_ready 300 4 5 6 || { invalid "replace: the cluster is not ready after node$p restarted"; return 1; }
