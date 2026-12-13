@@ -1772,7 +1772,11 @@ ctl_retry() { # <timeout> <pg-ha-ctl args...>
 wait_replacement_ready() { # <n> <timeout>
     local n="$1" deadline=$((SECONDS + $2)) via cu=""
     while [ $SECONDS -lt $deadline ]; do
-        via=$(live_member) && cu=$(ctl_exec "$via" member list | awk -v name="node$n" '$1 == name { print $5 }')
+        via=$(raft_leader_node) && cu=$(ctl_exec "$via" member list | awk -v name="node$n" '$1 == name { print $5 }')
+        # the primary has no replication lag and answers 503 on /replica
+        if [ "$cu" = yes ] && [ "$(ncode "$n" primary)" = 200 ]; then
+            return 0
+        fi
         if [ "$cu" = yes ] \
             && [ "$(curl "${CURL_OPTS[@]}" -m 3 "$(nurl "$n")/node" 2>/dev/null | jq -r '.state == "running" and .replication_lag_bytes != null and .replication_lag_bytes < 1048576')" = true ] \
             && [ "$(ncode "$n" replica)" = 200 ]; then
@@ -1781,6 +1785,21 @@ wait_replacement_ready() { # <n> <timeout>
         sleep 3
     done
     return 1
+}
+# Step 7: the switchover command goes to the primary itself (a standby answers
+# 409 "This node is not the leader"). Sets CTL_OUT and CTL_RC.
+switchover_on_primary() { # <old primary n> <candidate n>
+    local deadline=$((SECONDS + 120))
+    while true; do
+        CTL_OUT=$(ctl_exec "$1" switchover --leader "node$1" --candidate "node$2"); CTL_RC=$?
+        [ "$CTL_RC" = 0 ] && return 0
+        case "$CTL_OUT" in
+            *sync_not_settled* | *change_in_progress* | *no_primary* | *not\ eligible* | *sync*) ;;
+            *) return 1 ;;
+        esac
+        [ $SECONDS -ge "$deadline" ] && return 1
+        sleep 3
+    done
 }
 # Steps 2 to 5 for node <n>: the joiner lists the nodes in $JOIN_PARTNERS
 # (every current node), is started, its node_id is read from the log, it is
@@ -1799,6 +1818,8 @@ replace_add() { # <n>
         pass "replace: node$n has caught up in Raft (Caught up yes) and in PostgreSQL (running, lag under 1 MiB, /replica 200)"
     else
         fail "replace: node$n did not catch up"
+        log_info "member list: $(ctl_exec "$(raft_leader_node)" member list | tr '\n' '|')"
+        log_info "node$n /node: $(curl "${CURL_OPTS[@]}" -m 3 "$(nurl "$n")/node" 2>&1 | tr -d '\n' | cut -c1-400); /replica: $(ncode "$n" replica)"
         return 1
     fi
 }
@@ -1867,7 +1888,7 @@ test_replace_roll() {
         # step 7: the old node holds the PG leader lock
         p=$(find_primary) || { invalid "replace: no primary"; return 1; }
         if [ "$p" = "$old" ]; then
-            ctl_retry 120 switchover --leader "node$old" --candidate "node$new" \
+            switchover_on_primary "$old" "$new" \
                 || { invalid "replace: the switchover to node$new was refused: $CTL_OUT"; return 1; }
             wait_primary_is "$new" 120 || { invalid "replace: node$new did not become the primary"; return 1; }
             [ "$(find_primary)" = "$new" ] || { invalid "replace: the primary is not node$new after the switchover"; return 1; }
@@ -1886,7 +1907,7 @@ test_replace_roll() {
         alive=("${keep[@]}")
         keep=()
         for n in "${olds[@]}"; do [ "$n" != "$old" ] && keep+=("$n"); done
-        olds=("${keep[@]}")
+        olds=(${keep[@]+"${keep[@]}"})
         wait_nodes_ready 300 "${alive[@]}" || { invalid "replace: nodes ${alive[*]} are not ready after node$old stopped"; return 1; }
         wait_settled 150 2 || { invalid "replace: quorum did not settle without node$old"; return 1; }
     done
@@ -1914,34 +1935,47 @@ wait_new_nodes_caught_up() {
         wait_replacement_ready "$n" 200 || { invalid "replace: node$n has not caught up before the restart"; return 1; }
     done
 }
-restart_with_partners() { # <n> <partners>
-    PARTNERS="$2" mcompose up -d --no-build --force-recreate "join$1" > /dev/null 2>&1
+# The other new nodes: a node never lists itself in partner_addrs (pg-ha refuses to start).
+others_of() { # <n>: the partner_addrs of new node <n> after the replacement
+    local m out=""
+    for m in 4 5 6; do [ "$m" = "$1" ] || out="$out${out:+,}node$m:2380"; done
+    echo "$out"
+}
+restart_with_partners() { # <n>
+    PARTNERS="$(others_of "$1")" mcompose up -d --no-build --force-recreate "join$1" > /dev/null 2>&1
+}
+# A failed readiness wait: the answers of every node and the end of the log of node <n>.
+diag_nodes() { # <n> <node numbers...>
+    local n="$1" m
+    shift
+    for m in "$@"; do log_info "diag node$m: running=$(running "$m" && echo yes || echo no) primary=$(ncode "$m" primary) replica=$(ncode "$m" replica) node=$(curl "${CURL_OPTS[@]}" -m 3 "$(nurl "$m")/node" 2>/dev/null | jq -c '{state,role,raft_role,replication_lag_bytes}' 2>/dev/null)"; done
+    nlogs "$n" | tail -15 | cut -c1-260 | while IFS= read -r l; do log_info "diag log node$n: $l"; done
 }
 test_replace_finish() { # <primary>
-    local p="$1" n r restarted=() new_partners="node4:2380,node5:2380,node6:2380" got
+    local p="$1" n r restarted=() got
     for n in 4 5 6; do
         [ "$n" = "$p" ] && continue
         wait_new_nodes_caught_up || return 1
-        log_info "replace: node$n restarts with partner_addrs $new_partners"
-        restart_with_partners "$n" "$new_partners" || { invalid "replace: could not restart node$n"; return 1; }
+        log_info "replace: node$n restarts with partner_addrs $(others_of "$n")"
+        restart_with_partners "$n" || { invalid "replace: could not restart node$n"; return 1; }
         restarted+=("$n")
-        wait_nodes_ready 300 4 5 6 || { invalid "replace: the cluster is not ready after node$n restarted"; return 1; }
+        wait_nodes_ready 300 4 5 6 || { diag_nodes "$n" 4 5 6; invalid "replace: the cluster is not ready after node$n restarted"; return 1; }
         wait_settled 150 2 || { invalid "replace: quorum did not settle after node$n restarted"; return 1; }
     done
     r=${restarted[0]}
-    ctl_retry 120 switchover --leader "node$p" --candidate "node$r" \
+    switchover_on_primary "$p" "$r" \
         || { invalid "replace: the switchover to node$r was refused: $CTL_OUT"; return 1; }
     wait_primary_is "$r" 120 || { invalid "replace: node$r did not become the primary"; return 1; }
     [ "$(find_primary)" = "$r" ] || { invalid "replace: the primary is not node$r after the switchover"; return 1; }
     wait_nodes_ready 240 4 5 6 || { invalid "replace: nodes are not ready after the switchover"; return 1; }
     wait_new_nodes_caught_up || return 1
-    log_info "replace: node$p (the former primary) restarts with partner_addrs $new_partners"
-    restart_with_partners "$p" "$new_partners" || { invalid "replace: could not restart node$p"; return 1; }
+    log_info "replace: node$p (the former primary) restarts with partner_addrs $(others_of "$p")"
+    restart_with_partners "$p" || { invalid "replace: could not restart node$p"; return 1; }
     wait_nodes_ready 300 4 5 6 || { invalid "replace: the cluster is not ready after node$p restarted"; return 1; }
     wait_settled 150 2 || { invalid "replace: quorum did not settle after node$p restarted"; return 1; }
     for n in 4 5 6; do
         got=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$(cname "$n")" | sed -n 's/^PG_HA_RAFT_PARTNERS=//p')
-        assert_eq "$new_partners" "$got" "replace: node$n's partner_addrs lists the current nodes only"
+        assert_eq "$(others_of "$n")" "$got" "replace: node$n's partner_addrs lists the other current nodes only"
     done
     wait_voters 3 60 && pass "replace: 3 voters after the restarts" || fail "replace: $(mem_voters) voters after the restarts"
     assert_eq "0" "$(mem_learners)" "replace: no learner after the restarts"

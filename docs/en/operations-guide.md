@@ -1333,7 +1333,7 @@ pg-ha-ctl --endpoint http://10.0.1.2:8008 member list
 curl -s http://10.0.1.4:8008/node | jq '{state, role, replication_lag_bytes}'
 curl -s -o /dev/null -w '%{http_code}\n' http://10.0.1.4:8008/replica
 ```
-The clone takes a few minutes; until then `state` in `GET /node` is not `running`. Wait.
+The clone takes a few minutes; until then `state` in `GET /node` is not `running`. Wait. `Caught up` and `Lag` are filled in only by the Raft leader and show `-` on every other member, so send the `member list` of this step (and every other check of `Caught up` in this section) to the Raft leader: its `node_id` is `membership.raft_leader` in `GET /cluster`, and the `Node ID` column of `member list` gives its address. The example assumes that `10.0.1.2` is the Raft leader.
 **6. Promote it to a voter.**
 ```bash
 pg-ha-ctl --endpoint http://10.0.1.2:8008 member promote node4
@@ -1341,10 +1341,10 @@ pg-ha-ctl --endpoint http://10.0.1.2:8008 member promote node4
 The command prints `notice: even_voter_count` (4 voters); that is expected. In quorum mode wait until `sync.settled` is `true` again before you continue.
 **7. When the old node holds the PG leader lock, switch over first.** `member remove` refuses the primary (`target_holds_leader_lock`) and the synchronous leader recorded in `/sync` (`target_is_sync_leader`), and never switches over by itself. Hand the primary to the promoted new node, and wait until it is the primary and the old node is a standby again:
 ```bash
-pg-ha-ctl --endpoint http://10.0.1.2:8008 switchover --leader node1 --candidate node4
+pg-ha-ctl --endpoint http://10.0.1.1:8008 switchover --leader node1 --candidate node4   # the endpoint is the old primary itself
 pg-ha-ctl --endpoint http://10.0.1.2:8008 list
 ```
-The candidate must be promoted, caught up and without `nofailover`. Continue when `sync.settled` is `true` again.
+Send the `switchover` command to the primary itself (the node named by `--leader`); any other node answers 409 `This node is not the leader`. The candidate must be promoted, caught up and without `nofailover`. Continue when `sync.settled` is `true` again.
 **8. Remove the old node, the Raft leader last.** In each round first find the Raft leader: `curl -s http://10.0.1.2:8008/cluster | jq -r .membership.raft_leader`, and compare it with the `Node ID` column of `member list`. While other old nodes are left, do not remove the Raft leader; pick an old node that is not the leader. The Raft leader can change at any time, so look again in every round. The last old node is removed as it is, even when it is the Raft leader: DCS writes pause for one election, the primary keeps retrying its renewal within the leader lease, and at low write load nothing is noticed (see "Removing a node online"). Send the command to another member and use `--wait`:
 ```bash
 pg-ha-ctl --endpoint http://10.0.1.2:8008 member remove node1 --wait
@@ -1352,10 +1352,10 @@ pg-ha-ctl --endpoint http://10.0.1.2:8008 member list
 ```
 When the old node is gone from `member list`, the last line is `Change: none` and there are 3 voters again, stop the old node (pg-ha and PostgreSQL). It cannot come back with its old Raft directory. Wait until `sync.settled` is `true` and `GET /replica` answers 200 on all other standbys, then start the next round.
 **9. Repeat.** Repeat steps 1 to 8 for each remaining old node; write the new node's `partner_addrs` from the membership of that moment each time.
-**10. Finish: update `partner_addrs` on every node and restart node by node.** After the last old node is removed, the new nodes' configurations still list the retired hosts (node4's `partner_addrs` has node1 to node3). The admission list of Raft mTLS is "the hosts in the configuration ∪ the hosts in the live membership", and pg-ha has no CRL support, so the certificates of these retired hosts are still accepted at the TLS layer until they expire. Change `partner_addrs` on every node to the current nodes, then restart node by node:
+**10. Finish: update `partner_addrs` on every node and restart node by node.** After the last old node is removed, the new nodes' configurations still list the retired hosts (node4's `partner_addrs` has node1 to node3). The admission list of Raft mTLS is "the hosts in the configuration ∪ the hosts in the live membership", and pg-ha has no CRL support, so the certificates of these retired hosts are still accepted at the TLS layer until they expire. Change `partner_addrs` on every node to the other current nodes (a node never lists itself: pg-ha refuses to start when `partner_addrs` contains its own `self_addr`), then restart node by node:
 ```yaml
 raft:
-  partner_addrs: ["10.0.1.4:2380", "10.0.1.5:2380", "10.0.1.6:2380"]   # current nodes only
+  partner_addrs: ["10.0.1.5:2380", "10.0.1.6:2380"]   # on node4: the other current nodes, not itself
 ```
 Restart one node at a time, standbys first: wait until its `GET /replica` answers 200, every voter in `member list` shows `Caught up` `yes` and `sync.settled` is `true` before the next. Restart the primary last: switch over to a node that has already been restarted, then restart the former primary. Two voters restarted together lose the majority. Also destroy the private keys and data of the old nodes, block the old hosts from the Raft port with the firewall, and update the old addresses in load balancers, DNS and client connection strings.
 **Verify.** `member list` shows only the 3 new nodes, all `voter`, `Caught up` `yes`, `Change: none`; there is exactly one primary and `GET /replica` answers 200 on the others; no write was lost.

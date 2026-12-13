@@ -1328,7 +1328,7 @@ pg-ha-ctl --endpoint http://10.0.1.2:8008 member list
 curl -s http://10.0.1.4:8008/node | jq '{state, role, replication_lag_bytes}'
 curl -s -o /dev/null -w '%{http_code}\n' http://10.0.1.4:8008/replica
 ```
-克隆需要几分钟，期间 `GET /node` 的 `state` 不是 `running`，等就是了。
+克隆需要几分钟，期间 `GET /node` 的 `state` 不是 `running`，等就是了。`Caught up` 和 `Lag` 只有 Raft leader 会填，其他成员上显示 `-`，所以这一步的 `member list`（以及本节其他看 `Caught up` 的地方）要发给 Raft leader：它的 `node_id` 是 `GET /cluster` 里的 `membership.raft_leader`，在 `member list` 的 `Node ID` 列能查到它的地址。示例假设 `10.0.1.2` 是 Raft leader。
 **6. 提升为投票成员。**
 ```bash
 pg-ha-ctl --endpoint http://10.0.1.2:8008 member promote node4
@@ -1336,10 +1336,10 @@ pg-ha-ctl --endpoint http://10.0.1.2:8008 member promote node4
 命令打印 `notice: even_voter_count`（4 个投票成员），预期之内。quorum 模式下等 `sync.settled` 回到 `true`，再继续。
 **7. 旧节点持有 PG leader 锁时，先 switchover。** `member remove` 拒绝移除主库（`target_holds_leader_lock`），也拒绝移除 `/sync` 记录的同步 leader（`target_is_sync_leader`），都不会自动 switchover。把主库交给已经提升的新节点，等它成为主库、旧节点变回备库：
 ```bash
-pg-ha-ctl --endpoint http://10.0.1.2:8008 switchover --leader node1 --candidate node4
+pg-ha-ctl --endpoint http://10.0.1.1:8008 switchover --leader node1 --candidate node4   # endpoint 就是旧主库自己
 pg-ha-ctl --endpoint http://10.0.1.2:8008 list
 ```
-候选必须是已经提升、追上、没有 `nofailover` 的节点。`sync.settled` 回到 `true` 再继续。
+`switchover` 要发给主库本身（`--leader` 指的那个节点），发给其他节点会得到 409 `This node is not the leader`。候选必须是已经提升、追上、没有 `nofailover` 的节点。`sync.settled` 回到 `true` 再继续。
 **8. 移除旧节点，Raft leader 留到最后。** 每一轮先查谁是 Raft leader：`curl -s http://10.0.1.2:8008/cluster | jq -r .membership.raft_leader`，对照 `member list` 里的 `Node ID`。还有别的旧节点时，不要移除 Raft leader，选一个不是它的旧节点；Raft leader 随时可能换，每一轮都重新查。最后剩下的旧节点即使是 Raft leader，也照常移除：DCS 写入暂停一次选举的时间，主库的续约在 leader 租约内重试，写入负载低时不影响（见「在线移除节点」）。命令发给另一个成员，加 `--wait`：
 ```bash
 pg-ha-ctl --endpoint http://10.0.1.2:8008 member remove node1 --wait
@@ -1347,10 +1347,10 @@ pg-ha-ctl --endpoint http://10.0.1.2:8008 member list
 ```
 `member list` 里旧节点消失、`Change: none`、投票成员回到 3 个，再停掉旧节点（pg-ha 和 PostgreSQL）。它带着原来的 Raft 目录回不来。等 `sync.settled` 为 `true`、其余节点的 `GET /replica` 都是 200，再开始下一轮。
 **9. 重复。** 对剩下的旧节点重复第 1 到 8 步，每次都用此刻的成员表写新节点的 `partner_addrs`。
-**10. 收尾：更新每个节点的 `partner_addrs`，逐个重启。** 最后一个旧节点移除之后，新节点的配置里仍列着已退役的主机（node4 的 `partner_addrs` 里有 node1 到 node3）。Raft mTLS 的准入名单是「配置里的主机 ∪ 实时成员表里的主机」，pg-ha 不支持 CRL，所以这些退役主机的证书在过期之前仍能通过 TLS 层。把每个节点的 `partner_addrs` 改成当前节点（不含自己也可以，其他节点都要列出），然后逐个重启：
+**10. 收尾：更新每个节点的 `partner_addrs`，逐个重启。** 最后一个旧节点移除之后，新节点的配置里仍列着已退役的主机（node4 的 `partner_addrs` 里有 node1 到 node3）。Raft mTLS 的准入名单是「配置里的主机 ∪ 实时成员表里的主机」，pg-ha 不支持 CRL，所以这些退役主机的证书在过期之前仍能通过 TLS 层。把每个节点的 `partner_addrs` 改成其他当前节点（不能列自己：`partner_addrs` 含自己的 `self_addr` 时 pg-ha 拒绝启动），然后逐个重启：
 ```yaml
 raft:
-  partner_addrs: ["10.0.1.4:2380", "10.0.1.5:2380", "10.0.1.6:2380"]   # 只剩当前节点
+  partner_addrs: ["10.0.1.5:2380", "10.0.1.6:2380"]   # 这是 node4 的：只列其他当前节点，不含自己
 ```
 一次只重启一个节点，先重启备库，等它的 `GET /replica` 返回 200、`member list` 里所有投票成员 `Caught up` 为 `yes`、`sync.settled` 为 `true` 再重启下一个。主库放在最后：先 switchover 到一个已经重启过的节点，再重启原主库。同时重启两个投票成员会丢掉多数派。收尾还要做：销毁旧节点的私钥和数据，用防火墙挡住旧主机访问 Raft 端口，更新负载均衡、DNS 和客户端连接串里的旧地址。
 **验证。** `member list` 只有 3 个新节点，都是 `voter`、`Caught up` 为 `yes`，`Change: none`；有且只有一个主库，其他节点 `GET /replica` 返回 200；写入没有丢失。
