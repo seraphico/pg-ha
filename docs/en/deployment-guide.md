@@ -6,7 +6,7 @@
 
 | Component | Minimum version | Notes |
 |-----------|-----------------|-------|
-| PostgreSQL | 14+ | Requires `pg_ctl`, `pg_basebackup`, `pg_rewind`, `pg_controldata`, and `psql`. Docker uses official `postgres` image tags; `make up` defaults to 18 |
+| PostgreSQL | 16 and 18 (the tested versions; 18 is the main line) | Requires `pg_ctl`, `pg_basebackup`, `pg_rewind`, `pg_controldata`, and `psql`. Docker uses official `postgres` image tags; `make up` defaults to 18 |
 | Rust | 1.99.1 | Pinned by `rust-toolchain.toml`. `edition = "2024"`, and uses if-let chains that are already stable. Nightly is not required. The Docker build image and CI use the same version |
 | Docker | 24.0+ | Containerized deployment |
 | Docker Compose | v2.20+ | Multi-node orchestration |
@@ -80,7 +80,7 @@ make down
 Install the following on each server:
 
 ```bash
-# Install PostgreSQL 18 (main line; 16 and later are supported)
+# Install PostgreSQL 18 (main line; 16 is supported)
 sudo apt-get install postgresql-18 postgresql-client-18
 
 # Confirm the bin path
@@ -397,8 +397,15 @@ On its first start every node generates a random non-zero 64-bit `node_id` and w
 - **Do not copy data directories.** A data directory from v0.2.0 or earlier cannot be used with this version: a `raft_log.wal` in the old format is refused, nothing is migrated, and the cluster has to be rebuilt (Operations Guide scenario 5).
 - **Every Raft RPC is checked for identity**: RPCs carry `x-pg-ha-cluster-id` and `x-pg-ha-target-id` (except `/raft/identify`); a missing header, a target ID that is not the receiver, or a different `cluster_id` is always a 409, and the receiver logs at most one ERROR per peer per 30 seconds. A data directory from another cluster, an address taken by another node and a copied data directory are all stopped.
 - **Checks at startup**: a node that has a `cluster_id` compares it with the reachable peers and exits when it differs (`this data directory belongs to cluster <local> but <peer> reports cluster <remote>; refusing to start. Point raft.data_dir at the right directory or rebuild this node`); peers that are down do not block a restart. It also exits when the membership lists its own ID under an address other than `raft.self_addr` (`membership lists node <id> at <addr> but raft.self_addr is <addr2>; changing a node's address is not supported yet`).
-- A node that lost its data directory cannot simply rejoin; see Operations Guide scenario 5a.
-- **Joining a new node online**: the new node uses the same `scope` and `namespace` as the cluster, a new `name` and a new `raft.self_addr`, lists every current Raft node in `raft.partner_addrs`, and starts with an empty Raft directory and PGDATA. After it starts, read its `node_id` from the `Raft node identity` log line and run `pg-ha-ctl member add` on any current member. The steps and limits are in the Operations Guide, "Adding a node online".
+- A node that lost its data directory does not rejoin by itself: it gets a new `node_id` and waits to be added with `member add`; see Operations Guide scenario 5a.
+- **Joining a new node online**: the new node uses the same `scope` and `namespace` as the cluster, a new `name` and a new `raft.self_addr`, lists every current Raft node in `raft.partner_addrs`, and starts with an empty Raft directory and PGDATA. After it starts, read its `node_id` from the `Raft node identity` log line and run `pg-ha-ctl member add` on any current member. What the joiner's configuration needs:
+  - `scope`, `namespace`, the REST credentials and `raft.tls.ca_cert` are the cluster's; `name` and `raft.self_addr` are new, and no current member may have the same name or address.
+  - `raft.partner_addrs` lists every node in the membership right now: with mTLS the joiner accepts the leader's certificate because of this list. Nodes that were already removed are not listed.
+  - `raft.data_dir` and PGDATA are empty; a directory that holds Raft state is refused (`not_pristine`).
+  - The certificate is signed by the same CA, has only this node's own host as SAN, and has `serverAuth` and `clientAuth`.
+  - For a read replica or a remote node set `nosync: true` and `nofailover: true` in `tags`; it joins as a learner and is promoted only if needed.
+  - It runs the same pg-ha version as the cluster.
+  After the start the node logs "waiting to be added" and keeps running; for the steps and limits see the Operations Guide, "Adding a node online", and for replacing all hardware "Replacing nodes online".
 
 ### Environment Variables
 
@@ -503,7 +510,7 @@ Identity therefore follows membership: a new node's certificate is accepted as s
 - Do not use wildcard SANs (such as `*.db.example.com`): they match every member host under that domain.
 - The SAN must have the same form as the host written in `self_addr` / `partner_addrs` (an IP needs an IP SAN, a host name needs a DNS SAN).
 - Use a separate CA for Raft. REST, pg-ha-ctl and Prometheus certificates from the same CA are rejected by Raft as long as they carry no member-host SAN, but a REST server certificate that has a member SAN and the `clientAuth` usage would be accepted. If you share a CA, issue REST/ctl/Prometheus certificates without member SANs.
-- Adding a node: the Raft mTLS allow-list follows the live membership, so only the new node's `partner_addrs` must list every current node; existing nodes need no config change and no restart. The new node needs a certificate from the same CA with a SAN equal to its own host and the `serverAuth` and `clientAuth` usages. The procedure is in [Adding a node online](operations-guide.md#adding-a-node-online). There is no CRL support: after a node is removed, retired hosts left in any node's `partner_addrs` stay accepted at the TLS layer until their certificates expire, so update `partner_addrs` and restart node by node. Rotating certificates: they are loaded once at startup with no hot reload, so replace the files node by node and restart the process.
+- Adding a node: the Raft mTLS allow-list follows the live membership, so only the new node's `partner_addrs` must list every current node; existing nodes need no config change and no restart. The new node needs a certificate from the same CA with a SAN equal to its own host and the `serverAuth` and `clientAuth` usages. The procedure is in [Adding a node online](operations-guide.md#adding-a-node-online), and replacing all nodes in [Replacing nodes online](operations-guide.md#replacing-nodes-online). There is no CRL support: after a node is removed, retired hosts left in any node's `partner_addrs` stay accepted at the TLS layer until their certificates expire, so update `partner_addrs` and restart node by node. Rotating certificates: they are loaded once at startup with no hot reload, so replace the files node by node and restart the process.
 
 **Development mode (development/testing only).** With no `raft.tls` and `raft.allow_insecure_raft: true` (`PG_HA_RAFT_ALLOW_INSECURE=true` in the container), Raft RPC is unauthenticated plaintext HTTP and a WARN is logged at startup. Do not use it in production. Without Raft TLS, any host that can reach the Raft port can call membership operations directly on that port (`POST /raft/member-op`: adding a node, promoting, rolling a promote back), bypassing REST authentication. Insecure mode is therefore for test environments only.
 

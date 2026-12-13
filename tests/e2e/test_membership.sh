@@ -60,9 +60,19 @@
 #     and the timeline stay, no acknowledged write is lost.
 #   MEMB_PART=remove-fault    the Raft leader is killed 1, 5 and 9 seconds after
 #     a remove was issued; repeating the remove finishes it.
-#   MEMB_PART=remove-roll     node4, node5 and node6 replace node1, node2 and
-#     node3 one by one (add, promote, switchover when the old node holds the
-#     lock, remove) under a continuous writer.
+#   MEMB_PART=replace         the procedure of the operations guide ("Replacing
+#     nodes online"), step by step through pg-ha-ctl, in quorum mode under a
+#     continuous writer. First the read replica recipe: node6 joins as a
+#     learner with nosync and nofailover, serves the RO proxy, is never a
+#     voter, and is removed again (its volumes are deleted). Then node4, node5
+#     and node6 replace node1, node2 and node3: the new node's partner_addrs
+#     list every current node, it is added, waited for (Raft and PostgreSQL),
+#     promoted, the primary is switched over when the old node holds the lock,
+#     and the old node is removed (the Raft leader last). At the end
+#     partner_addrs is changed to the current nodes and every node is
+#     restarted, one at a time, the primary last. 3 voters, one primary, no
+#     acknowledged write lost. MEMB_EXPECT_PG=18 (or 16) checks the major
+#     version of the cluster that was started with `make PG_VERSION=...`.
 # A removed node's id is in the removed-node record from then on, so a node
 # whose data directory is kept cannot be added again; `not_pristine` (a node
 # with Raft state and the id asked for) is therefore reached by the in-process
@@ -85,6 +95,8 @@
 #   MEMB_PART=promote-main ./tests/e2e/run_tests.sh --no-build --no-setup membership
 # Remove (a fresh 3-node cluster for each part):
 #   MEMB_PART=remove-main ./tests/e2e/run_tests.sh --no-build --no-setup membership
+# Replace all three nodes (make PG_VERSION=16 up and MEMB_EXPECT_PG=16 for PG 16):
+#   MEMB_EXPECT_PG=18 MEMB_PART=replace ./tests/e2e/run_tests.sh --no-build --no-setup membership
 #
 # The script ends with `docker compose down -v` (base file and the joiners) and
 # checks that no container, volume or network of the project is left.
@@ -95,9 +107,9 @@ MEMB_NODES="${MEMB_NODES:-3}"
 MEMB_PART="${MEMB_PART:-add}"
 case "$MEMB_PART" in
     add) ;;
-    promote | promote-main | remove-main | remove-refuse | remove-leader | remove-fault | remove-roll)
+    promote | promote-main | remove-main | remove-refuse | remove-leader | remove-fault | replace)
         [ "$MEMB_NODES" = 3 ] || { echo "MEMB_PART=$MEMB_PART needs MEMB_NODES=3"; exit 2; } ;;
-    *) echo "MEMB_PART must be add, promote, promote-main, remove-main, remove-refuse, remove-leader, remove-fault or remove-roll"; exit 2 ;;
+    *) echo "MEMB_PART must be add, promote, promote-main, remove-main, remove-refuse, remove-leader, remove-fault or replace"; exit 2 ;;
 esac
 case "$MEMB_NODES" in
     3) CPFX=pg-ha-node; BASE_FILE=docker-compose.yml; NET=pg-ha-net ;;
@@ -1170,6 +1182,14 @@ retry_remove() { # <timeout> <node_id> <name>
         sleep 3
     done
 }
+# How long to watch for something that must NOT happen: two lock ttls (a
+# longer window adds nothing: every timer in play is shorter than the ttl).
+obs_window() {
+    local t
+    t=$(ttl_now 2>/dev/null)
+    case "$t" in '' | *[!0-9]*) t=15 ;; esac
+    echo $((2 * t))
+}
 now_s() { perl -MTime::HiRes=time -e 'printf "%.3f", time'; }
 secs() { awk -v a="$1" -v b="$2" 'BEGIN { printf "%.1f", b - a }'; }
 # The longest time between two acknowledged ids that touches [<from>, <to>].
@@ -1311,7 +1331,7 @@ test_r_learner() {
     deadline=$((SECONDS + 60))
     while [ "$(cluster_view | jq '[.members[] | select(.name == "node5")] | length')" != 0 ] && [ $SECONDS -lt $deadline ]; do sleep 2; done
     assert_eq "0" "$(cluster_view | jq '[.members[] | select(.name == "node5")] | length')" "remove learner: the member record of node5 is gone"
-    sleep 30
+    sleep "$(obs_window)"
     if ro_rotation_has 5 6; then fail "remove learner: the RO proxy still sends reads to node5"; else pass "remove learner: the RO proxy rotation no longer reaches node5"; fi
 
     log_info "removed learner restarts: node5 comes back with its old data directory"
@@ -1320,7 +1340,7 @@ test_r_learner() {
     locks_before=$(nlog_count 5 "Acquired leader lock")
     promos_before=$(nlog_count 5 "Promoting PostgreSQL from standby to primary")
     docker restart -t 20 "$(cname 5)" > /dev/null
-    sleep 90
+    sleep "$(obs_window)"
     # A removed learner sends no Raft RPC (learners do not campaign, and the
     # leader no longer replicates to it), so nothing refuses it: it sees no
     # Raft leader, like a learner cut off from the cluster.
@@ -1388,8 +1408,9 @@ test_r_removed_voter_restart() {
     deadline=$((SECONDS + 150))
     while [ "$(curl "${CURL_OPTS[@]}" -m 3 "$(nurl "$t")/node" 2>/dev/null | jq -r '.raft_removed')" != true ] && [ $SECONDS -lt $deadline ]; do sleep 3; done
     assert_eq "true" "$(curl "${CURL_OPTS[@]}" -m 3 "$(nurl "$t")/node" 2>/dev/null | jq -r '.raft_removed')" "removed voter: /node of node$t reports raft_removed (its RPCs get 409)"
-    sleep 90
-    assert_eq "true" "$(curl "${CURL_OPTS[@]}" -m 3 "$(nurl "$t")/node" 2>/dev/null | jq -r '.raft_removed')" "removed voter: raft_removed is still true after 90 s"
+    OBS=$(obs_window)
+    sleep "$OBS"
+    assert_eq "true" "$(curl "${CURL_OPTS[@]}" -m 3 "$(nurl "$t")/node" 2>/dev/null | jq -r '.raft_removed')" "removed voter: raft_removed is still true after $OBS s (two lock ttls)"
     assert_eq "$p" "$(find_primary)" "removed voter: the primary did not change"
     assert_eq "$l" "$(raft_leader_node || echo 0)" "removed voter: the Raft leader did not change (its campaigns are refused before they count)"
     terms1=$(curl "${CURL_OPTS[@]}" -s -m 5 "$(nurl "$p")/metrics" 2>/dev/null | grep -E '^pg_ha_raft_term ' | awk '{print $2}')
@@ -1616,7 +1637,7 @@ test_r_leader() {
     docker restart -t 20 "$(cname "$l")" > /dev/null
     deadline=$((SECONDS + 150))
     while [ "$(curl "${CURL_OPTS[@]}" -m 3 "$(nurl "$l")/node" 2>/dev/null | jq -r '.raft_removed')" != true ] && [ $SECONDS -lt $deadline ]; do sleep 3; done
-    sleep 60
+    sleep "$(obs_window)"
     for k in 1 2 3 4; do [ "$k" != "$l" ] && refused_after=$((refused_after + $(nlog_count "$k" "node removed"))); done
     # It applied the membership without itself before it stepped down, so it
     # neither campaigns nor is replicated to: it sends no Raft RPC that could
@@ -1725,54 +1746,190 @@ test_r_fault() {
     writer_verify "remove fault"
 }
 
-# ---- remove-roll: replace the three original nodes one by one ----
-test_r_roll() {
-    local old new p alive=(1 2 3) next out rc via oid first_old
-    log_info "rolling replacement: PostgreSQL $(pgq "$(npg "$(find_primary)")" 'select version()')"
-    set_sync_mode quorum || { invalid "rolling replacement: could not set quorum mode"; return 1; }
-    wait_settled 150 2 || { invalid "rolling replacement: quorum did not settle"; return 1; }
+# ---- replace: the procedure of the operations guide, "Replacing nodes online" ----
+# pg-ha-ctl on a current member (never the nodes in $CTL_EXCLUDE), repeated
+# while the cluster settles. Sets CTL_OUT and CTL_RC of the last run.
+ctl_retry() { # <timeout> <pg-ha-ctl args...>
+    local deadline=$((SECONDS + $1)) via
+    shift
+    while true; do
+        via=$(EXCLUDE="${CTL_EXCLUDE:-}" live_member) || via=""
+        if [ -n "$via" ]; then
+            CTL_OUT=$(ctl_exec "$via" "$@"); CTL_RC=$?
+            [ "$CTL_RC" = 0 ] && return 0
+            case "$CTL_OUT" in
+                *sync_not_settled* | *change_in_progress* | *no_primary* | *voter_not_caught_up* | *voter_offline* | *raft_unavailable* | *no_raft_leader* | *membership_joint* | *target_is_sync_leader*)
+                    log_info "pg-ha-ctl $1 $2: refused for now, repeating" ;;
+                *) return 1 ;;
+            esac
+        fi
+        [ $SECONDS -ge "$deadline" ] && return 1
+        sleep 3
+    done
+}
+# Step 5: the Raft layer (Caught up in `member list`) and the PostgreSQL layer
+# (state running, a small replication lag, /replica 200) of node <n>.
+wait_replacement_ready() { # <n> <timeout>
+    local n="$1" deadline=$((SECONDS + $2)) via cu=""
+    while [ $SECONDS -lt $deadline ]; do
+        via=$(live_member) && cu=$(ctl_exec "$via" member list | awk -v name="node$n" '$1 == name { print $5 }')
+        if [ "$cu" = yes ] \
+            && [ "$(curl "${CURL_OPTS[@]}" -m 3 "$(nurl "$n")/node" 2>/dev/null | jq -r '.state == "running" and .replication_lag_bytes != null and .replication_lag_bytes < 1048576')" = true ] \
+            && [ "$(ncode "$n" replica)" = 200 ]; then
+            return 0
+        fi
+        sleep 3
+    done
+    return 1
+}
+# Steps 2 to 5 for node <n>: the joiner lists the nodes in $JOIN_PARTNERS
+# (every current node), is started, its node_id is read from the log, it is
+# added through pg-ha-ctl and waited for. Sets NEW_ID.
+replace_add() { # <n>
+    local n="$1" addr="node$1:2380"
+    start_joiner "$n" 3 || { invalid "replace: could not start node$n"; return 1; }
+    wait_waiting "$n" 150 || { invalid "replace: node$n never logged that it waits to be added"; return 1; }
+    NEW_ID=$(node_id_of "$n")
+    assert_eq "16" "${#NEW_ID}" "replace: node_id read from the log of node$n ($NEW_ID)"
+    ctl_retry 120 member add --name "node$n" --addr "$addr" --node-id "$NEW_ID"
+    assert_eq "0" "$CTL_RC" "replace: pg-ha-ctl member add node$n exits 0 ($CTL_OUT)"
+    [ "$CTL_RC" = 0 ] || return 1
+    assert_eq "learner" "$(mem_role "$addr")" "replace: node$n is a learner after the add"
+    if wait_replacement_ready "$n" 400; then
+        pass "replace: node$n has caught up in Raft (Caught up yes) and in PostgreSQL (running, lag under 1 MiB, /replica 200)"
+    else
+        fail "replace: node$n did not catch up"
+        return 1
+    fi
+}
+# The read replica recipe: a learner with nosync and nofailover that serves
+# the RO proxy and is never a voter. It is removed again afterwards, its
+# volumes are deleted, and node6 starts empty for the replacement.
+test_replace_replica() {
+    local p
+    log_info "replace: PostgreSQL $(pgq "$(npg "$(find_primary)")" 'select version()')"
+    if [ -n "${MEMB_EXPECT_PG:-}" ]; then
+        assert_eq "$MEMB_EXPECT_PG" "$(pgq "$(npg "$(find_primary)")" 'show server_version_num' | cut -c1-2)" "replace: the cluster runs PostgreSQL $MEMB_EXPECT_PG"
+    fi
+    set_sync_mode quorum || { invalid "replace: could not set quorum mode"; return 1; }
+    wait_settled 150 2 || { invalid "replace: quorum did not settle"; return 1; }
+    log_info "read replica: node6 joins as a learner with nosync and nofailover"
+    PG_HA_TAG_NOSYNC=true PG_HA_TAG_NOFAILOVER=true replace_add 6 || return 1
+    assert_eq "3" "$(mem_voters)" "read replica: still 3 voters, the replica is not promoted"
+    assert_eq "learner" "$(mem_role node6:2380)" "read replica: node6 is a learner"
+    assert_eq "true" "$(curl "${CURL_OPTS[@]}" -m 3 "$(nurl 6)/node" 2>/dev/null | jq -r '.tags.nosync == true and .tags.nofailover == true')" "read replica: its tags are nosync and nofailover"
+    assert_eq "false" "$(sync_voters | jq 'index("node6") != null')" "read replica: node6 is not in the synchronous voter set"
+    if ro_rotation_has 6 120; then pass "read replica: the RO proxy rotation reaches node6"; else fail "read replica: the RO proxy rotation never reached node6"; fi
+    assert_eq "t" "$(pgq "$(npg 6)" 'select pg_is_in_recovery()')" "read replica: node6 is a standby (read only)"
+    assert_eq "20000" "$(pgq "$(npg 6)" 'select count(*) from memb_seed')" "read replica: node6 serves the seed rows"
+    p=$(find_primary) || { invalid "read replica: no primary"; return 1; }
+    log_info "read replica: removing node6 again (the primary is node$p)"
+    CTL_EXCLUDE=6 ctl_retry 300 member remove node6 --wait
+    assert_eq "0" "$CTL_RC" "read replica: pg-ha-ctl member remove node6 --wait exits 0 ($CTL_OUT)"
+    assert_eq "0" "$(mem_count node6:2380)" "read replica: node6 is out of the membership"
+    docker rm -f "$(cname 6)" > /dev/null 2>&1
+    docker volume rm "$(cname 6)-raft" "$(cname 6)-pgdata" > /dev/null 2>&1
+    [ -z "$(docker volume ls -q --filter "name=^$(cname 6)-")" ] || { invalid "read replica: the volumes of node6 are still there"; return 1; }
+    wait_settled 150 2 || { invalid "read replica: quorum did not settle after the removal of node6"; return 1; }
+    return 0
+}
+# The old node to remove next: not the Raft leader while another old node is
+# left (the Raft leader goes last); the one left otherwise.
+pick_old() { # <old nodes...>
+    local l o
+    if [ "$#" -gt 1 ]; then
+        l=$(raft_leader_node) || l=0
+        for o in "$@"; do [ "$o" != "$l" ] && { echo "$o"; return 0; }; done
+    fi
+    echo "$1"
+}
+test_replace_roll() {
+    local new old p alive=(1 2 3) olds=(1 2 3) keep n first_old out
+    first_old=$(node_id_of 1)
     writer_start
     sleep 5
-    first_old=$(node_id_of 1)
-    for old in 1 2 3; do
-        new=$((old + 3))
-        log_info "rolling replacement: node$new joins, node$old goes (voters now: ${alive[*]})"
+    for new in 4 5 6; do
+        old=$(pick_old "${olds[@]}")
+        log_info "replace: node$new joins, node$old goes (nodes now: ${alive[*]})"
+        # steps 2 to 5: the joiner lists every current node
         JOIN_PARTNERS=$(printf 'node%s:2380,' "${alive[@]}"); JOIN_PARTNERS=${JOIN_PARTNERS%,}
         export JOIN_PARTNERS
-        join_and_promote "$new" 3 || return 1
+        replace_add "$new" || { unset JOIN_PARTNERS; return 1; }
+        # step 6
+        CTL_EXCLUDE="" ctl_retry 120 member promote "node$new"
+        assert_eq "0" "$CTL_RC" "replace: pg-ha-ctl member promote node$new exits 0 ($CTL_OUT)"
         alive+=("$new")
-        assert_eq "4" "$(mem_voters)" "rolling replacement: node$new is a voter, 4 voters in transit"
-        wait_settled 150 3 || { invalid "rolling replacement: quorum did not settle with node$new"; return 1; }
-        p=$(find_primary)
+        assert_eq "4" "$(mem_voters)" "replace: 4 voters in transit"
+        wait_settled 150 3 || { invalid "replace: quorum did not settle with node$new"; return 1; }
+        # step 7: the old node holds the PG leader lock
+        p=$(find_primary) || { invalid "replace: no primary"; return 1; }
         if [ "$p" = "$old" ]; then
-            switchover_gen "$new" "$old" || { invalid "rolling replacement: the switchover from node$old to node$new failed"; return 1; }
-            wait_settled 150 3 || { invalid "rolling replacement: quorum did not settle after the switchover"; return 1; }
+            ctl_exec "$old" switchover --leader "node$old" --candidate "node$new" > /dev/null
+            wait_primary_is "$new" 120 || { invalid "replace: node$new did not become the primary"; return 1; }
+            wait_nodes_ready 240 "${alive[@]}" || { invalid "replace: nodes ${alive[*]} are not ready after the switchover"; return 1; }
+            wait_settled 150 3 || { invalid "replace: quorum did not settle after the switchover"; return 1; }
         fi
-        oid=$(node_id_of "$old")
-        via=$(EXCLUDE="$old" live_member) || { invalid "rolling replacement: no node to remove node$old through"; return 1; }
-        out=$(ctl_exec "$via" member remove "node$old" --wait); rc=$?
-        assert_eq "0" "$rc" "rolling replacement: pg-ha-ctl member remove node$old exits 0 ($out)"
-        wait_voters 3 90 && pass "rolling replacement: node$old is gone, 3 voters" || fail "rolling replacement: $(mem_voters) voters after the removal of node$old"
-        assert_eq "0" "$(mem_count "node$old:2380")" "rolling replacement: node$old is out of the membership"
+        # step 8
+        CTL_EXCLUDE="$old" ctl_retry 400 member remove "node$old" --wait
+        assert_eq "0" "$CTL_RC" "replace: pg-ha-ctl member remove node$old --wait exits 0 ($CTL_OUT)"
+        wait_voters 3 90 && pass "replace: node$old is gone, 3 voters" || fail "replace: $(mem_voters) voters after the removal of node$old"
+        assert_eq "0" "$(mem_count "node$old:2380")" "replace: node$old is out of the membership"
+        assert_eq "null" "$(mem '.membership.change')" "replace: Change is none"
         docker stop -t 20 "$(cname "$old")" > /dev/null
-        next=()
-        for p in "${alive[@]}"; do [ "$p" != "$old" ] && next+=("$p"); done
-        alive=("${next[@]}")
-        wait_nodes_ready 300 "${alive[@]}" || { invalid "rolling replacement: nodes ${alive[*]} are not ready after node$old stopped"; return 1; }
-        wait_settled 150 2 || { invalid "rolling replacement: quorum did not settle without node$old"; return 1; }
+        keep=()
+        for n in "${alive[@]}"; do [ "$n" != "$old" ] && keep+=("$n"); done
+        alive=("${keep[@]}")
+        keep=()
+        for n in "${olds[@]}"; do [ "$n" != "$old" ] && keep+=("$n"); done
+        olds=("${keep[@]}")
+        wait_nodes_ready 300 "${alive[@]}" || { invalid "replace: nodes ${alive[*]} are not ready after node$old stopped"; return 1; }
+        wait_settled 150 2 || { invalid "replace: quorum did not settle without node$old"; return 1; }
     done
     unset JOIN_PARTNERS
-    sleep 10
-    assert_eq "3" "$(mem_voters)" "rolling replacement: 3 voters at the end"
-    assert_eq "0" "$(mem_learners)" "rolling replacement: no learner at the end"
-    for old in 1 2 3; do assert_eq "0" "$(mem_count "node$old:2380")" "rolling replacement: node$old is not a member"; done
-    p=$(find_primary) || { invalid "rolling replacement: no primary at the end"; return 1; }
-    case "$p" in 4 | 5 | 6) pass "rolling replacement: the primary is node$p, one of the new nodes" ;; *) fail "rolling replacement: the primary is node$p, not a new node" ;; esac
+    assert_eq "3" "$(mem_voters)" "replace: 3 voters at the end"
+    assert_eq "0" "$(mem_learners)" "replace: no learner at the end"
+    for old in 1 2 3; do assert_eq "0" "$(mem_count "node$old:2380")" "replace: node$old is not a member"; done
+    p=$(find_primary) || { invalid "replace: no primary at the end"; return 1; }
+    case "$p" in 4 | 5 | 6) pass "replace: the primary is node$p, one of the new nodes" ;; *) fail "replace: the primary is node$p, not a new node" ;; esac
     madd_settled "$(nurl "$p")" node1 node1:2380 "$first_old"
-    assert_eq "node_id_removed" "$(mj .details.reason)" "rolling replacement: the first node's old id is in the removed-node record"
+    assert_eq "node_id_removed" "$(mj .details.reason)" "replace: the first node's old id is in the removed-node record"
+    # step 10: partner_addrs lists the current nodes only; restart node by node,
+    # the primary last (after a switchover to a node that was restarted already)
+    test_replace_finish "$p" || return 1
     writer_stop
-    writer_verify "rolling replacement"
+    writer_verify "replace"
+    out=$(pgq "$(nro "$(find_primary)")" 'select count(*) from memb_seed')
+    assert_eq "20000" "$out" "replace: the RO proxy of the new cluster serves the seed rows"
 }
+restart_with_partners() { # <n> <partners>
+    PARTNERS="$2" mcompose up -d --no-build --force-recreate "join$1" > /dev/null 2>&1
+}
+test_replace_finish() { # <primary>
+    local p="$1" n r restarted=() new_partners="node4:2380,node5:2380,node6:2380" got
+    for n in 4 5 6; do
+        [ "$n" = "$p" ] && continue
+        log_info "replace: node$n restarts with partner_addrs $new_partners"
+        restart_with_partners "$n" "$new_partners" || { invalid "replace: could not restart node$n"; return 1; }
+        restarted+=("$n")
+        wait_nodes_ready 300 4 5 6 || { invalid "replace: the cluster is not ready after node$n restarted"; return 1; }
+        wait_settled 150 2 || { invalid "replace: quorum did not settle after node$n restarted"; return 1; }
+    done
+    r=${restarted[0]}
+    ctl_exec "$p" switchover --leader "node$p" --candidate "node$r" > /dev/null
+    wait_primary_is "$r" 120 || { invalid "replace: node$r did not become the primary"; return 1; }
+    wait_nodes_ready 240 4 5 6 || { invalid "replace: nodes are not ready after the switchover"; return 1; }
+    log_info "replace: node$p (the former primary) restarts with partner_addrs $new_partners"
+    restart_with_partners "$p" "$new_partners" || { invalid "replace: could not restart node$p"; return 1; }
+    wait_nodes_ready 300 4 5 6 || { invalid "replace: the cluster is not ready after node$p restarted"; return 1; }
+    wait_settled 150 2 || { invalid "replace: quorum did not settle after node$p restarted"; return 1; }
+    for n in 4 5 6; do
+        got=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$(cname "$n")" | sed -n 's/^PG_HA_RAFT_PARTNERS=//p')
+        assert_eq "$new_partners" "$got" "replace: node$n's partner_addrs lists the current nodes only"
+    done
+    wait_voters 3 60 && pass "replace: 3 voters after the restarts" || fail "replace: $(mem_voters) voters after the restarts"
+    assert_eq "0" "$(mem_learners)" "replace: no learner after the restarts"
+}
+test_replace() { test_replace_replica && test_replace_roll; }
 # ---- cleanup: everything is removed and nothing is left ----
 cleanup_all() {
     log_info "docker compose down -v (cluster and joiners)"
@@ -1809,7 +1966,7 @@ if test_preconditions; then
         remove-refuse) test_r_refuse_all ;;
         remove-leader) test_r_leader ;;
         remove-fault) test_r_fault ;;
-        remove-roll) test_r_roll ;;
+        replace) test_replace ;;
         promote)
             test_p_setup && test_learner_partition && test_learner_primary && test_p_main && test_p_joint_leader && test_p_joint_cancel
             test_p_writer_end

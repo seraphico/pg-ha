@@ -1264,7 +1264,7 @@ pg-ha-ctl --endpoint http://node1:8008 member list
 
 In quorum synchronous mode, `member add` can still answer 409 `member_change_refused` (`details.reason` is `sync_not_settled`) once, for up to about one HA cycle, after `GET /cluster` shows `sync.settled: true`: it reads the `quorum_settled` that the primary publishes in its own member record, which is updated one cycle later than `sync.settled` in `/cluster`. Retrying is safe.
 After it has joined, the learner's `node_id` is fixed. Replacing this node in place later depends on its id and address staying in the membership.
-**4. Promote it to a voting member (optional).** Once the learner has caught up (`Caught up` is `yes` in `member list`; for the PostgreSQL layer look at its `replication_lag_bytes` and `state: running` in `GET /cluster` first, the promote does not check that layer), run on any current member:
+**4. Promote it to a voting member (optional).** Once the learner has caught up (`Caught up` is `yes` in `member list`; for the PostgreSQL layer look at `replication_lag_bytes` and `state: running` in the new node's own `GET /node` first, the promote does not check that layer), run on any current member:
 ```bash
 pg-ha-ctl --endpoint http://node1:8008 member promote node4
 ```
@@ -1298,6 +1298,125 @@ Two differences from an add: removing a learner does not need the voters to be o
 **Cancel.** Before the tombstone is written (`membership.change.phase` is `draining`), `pg-ha-ctl member cancel` (`DELETE /membership/change`) deletes the marker; the node stays a member and its tags are as before: 200 `change_cancelled`. Once the tombstone is written, the membership is joint, or the node is out of the membership, the answer is 409 `change_past_point_of_no_return`, and only running `member remove` again completes it. When the marker key holds a value that cannot be read (written by hand, for example), every membership operation gets 409 `change_in_progress`, and `member cancel` deletes it.
 **Removing the Raft leader itself.** This works. The order changes in this case: the membership changes first, the leader steps down once the new membership is committed, and the other voters elect a new leader. The removal is **not finished** at that point: the call answers 202 `removal_finishing` (`membership.change.phase` in `GET /cluster` is `finishing`: out of the membership, waiting for the new leader to finish) with `notice: removal_finishing`. The tombstone and the deletion of the member record and the marker are done by the new leader: by running the same command again against any other node, or automatically at the start of the next membership operation; the removal is finished only when a repeat answers 200 `already_removed`. `pg-ha-ctl member remove --wait` retries until `already_removed` (at most 10 minutes); without `--wait` it prints `NOT FINISHED` and exits with code 3, asking to run it again against another node. A command sent to the removed former leader itself gets 409 `node_removed`. The call may also get no answer (a connection error or a 503): the repeat tells the result. DCS writes pause during the election, so writes see a gap, usually a few seconds (up to about 7 seconds measured in tests under heavy load); the primary keeps retrying its lease renewal within `retry_timeout`, and it fences itself only when it has not renewed within the leader lease, `ttl` − `safety_margin` (10 seconds with the docker development settings, 25 with the defaults). This is the same pause as a Raft leader failure. In production keep the default `ttl`, remove the Raft leader last when you replace several nodes, and do it at low load.
 **The removed node.** Its PostgreSQL keeps running (a read-only standby), but it is in no Raft membership any more. A removed voter stops starting elections: when a node finds its own ID in its tombstone cache, or a peer refused it with 409 `node removed:` within the last 6 seconds (twice the longest election timeout of 3 seconds), it turns its election timer off (one WARN in the log), and turns it back on only once neither has been true for 6 seconds. It still answers vote and append requests: until the membership change commits it is still in the membership and the others may need its vote, for example when, with 4 voters, the leader dies after writing the tombstone and before changing the membership, and the 3 left need 3 votes. The Raft RPCs it sends before it turns elections off are answered by every node with 409 (`node removed: ...`), refused before openraft sees them, so it does not raise anybody's term; both sides log at most one WARN per peer per 30 seconds; `raft_removed` in `GET /node` is `true`. A Raft leader that removed itself has applied the membership without itself: it does not campaign and is not replicated to, after a restart too, so it sends no Raft RPC; its `raft_role` is `null` and `raft_removed` is `true` (it is also set when the node's own membership does not list it). A removed learner sends no Raft RPCs (a learner does not campaign, and the leader no longer replicates to it), so nobody refuses it and `raft_removed` stays `false`: it sees no Raft leader and behaves like a learner cut off from the cluster (`get_cluster` reports `no contact with the Raft leader`). In both cases all its DCS writes fail, so it cannot get the leader lock and its PostgreSQL is not promoted. Each write of its HA loop only fails after the full `retry_timeout`, so the loop slows down and `/health` may answer 503 `ha_loop_stalled`; this is expected, because a removed node should not take load-balancer traffic. A membership operation sent to it gets 409 `node_removed`; send it to another node. Shut the node down once it is removed. With its old Raft data directory it can never come back (the tombstone); with an emptied Raft data directory it is a new node (a new `node_id`) and can be added again under the same name and address with `member add`. The tombstone keeps at most 1000 IDs and drops the oldest first.
+## Replacing nodes online
+Replace every node of a cluster with new machines without stopping it: each round adds one new node, promotes it to a voter and removes one old node, until all old nodes are replaced. For a while the cluster has 4 voters (the majority is 3, so fault tolerance is no better than with 3); this is a transit state. The arguments, return codes and what to do after an interruption of each command are in the two sections above, "Adding a node online" and "Removing a node online"; this section gives the order and the check after each step. The example replaces node1 to node3 (`10.0.1.1` to `10.0.1.3`) with node4 to node6 (`10.0.1.4` to `10.0.1.6`). Neither names nor addresses are reused: the ID of a removed node goes into the tombstone, and replacing a node in place under the same name and address is not done yet (see [TODO.md](TODO.md)).
+**0. Before you start.**
+- The cluster is healthy: every voter in `pg-ha-ctl member list` shows `Caught up` `yes`, the last line is `Change: none`; the primary holds the leader lock; there is no `pause`, no `/recovery` grant and no pending switchover; in quorum mode `sync.settled` in `GET /cluster` is `true`. When one of these fails, `member add` refuses; the reasons are in the table at the end of this section.
+- Every node, the new ones included, runs the same pg-ha version. In production use the default `ttl` and work when write load is low: removing the Raft leader pauses DCS writes for the length of one election (see "Removing a node online").
+- The new node's PostgreSQL can clone from the primary: `pg_hba.conf` of the primary (or of the `clonefrom` node) allows replication connections from the new node, and `max_wal_senders` has spare slots.
+- Make one membership change at a time and wait for each step to finish. Every `member` command can be run again; when you are unsure of the result, run it again.
+**1. Issue a certificate for each new node.** Use the CA that signed the existing Raft certificates. The SAN holds only this node's own host (an IP SAN when the configuration uses an IP, a DNS SAN when it uses a host name), no wildcard, and no certificate shared between nodes. The extended key usage has both `serverAuth` and `clientAuth`. Check before you start the node:
+```bash
+openssl x509 -in node4.crt -noout -ext subjectAltName,extendedKeyUsage
+# X509v3 Subject Alternative Name: IP Address:10.0.1.4
+# X509v3 Extended Key Usage: TLS Web Server Authentication, TLS Web Client Authentication
+```
+**2. Write the new node's configuration.** `scope` and `namespace` are the cluster's; `name` and `raft.self_addr` are new; `raft.partner_addrs` lists **every node in the membership right now** (the `Addr` column of `member list`); the Raft directory and PGDATA are empty:
+```yaml
+name: node4
+raft:
+  self_addr: "10.0.1.4:2380"
+  partner_addrs: ["10.0.1.1:2380", "10.0.1.2:2380", "10.0.1.3:2380"]   # every current node
+  data_dir: /var/lib/pg-ha/raft     # empty directory
+  tls: { ... }                      # the certificate from step 1
+```
+In round two, node5 lists node2, node3 and node4 (node1 is gone and is not listed; a new node that has joined is listed), and so on. With mTLS the new node accepts the leader's certificate because of the hosts in `partner_addrs`; when one current node is missing, the join stalls at the handshake.
+**3. Start the new node and read its `node_id`.** The log line `Raft node identity` has the 16-digit hexadecimal `node_id`; the node logs "waiting to be added" and keeps running.
+**4. Add it.** On any current member:
+```bash
+pg-ha-ctl --endpoint http://10.0.1.2:8008 member add --name node4 --addr 10.0.1.4:2380 --node-id <node_id>
+```
+On success node4 is a learner (`Role` is `learner` in `member list`). It then clones the data from the primary and follows as a standby.
+**5. Wait until it has caught up and check replication.** Continue only when all three hold: its `Caught up` is `yes` in `member list` (the Raft layer); its own `GET /node` shows `state` `running` and `replication_lag_bytes` close to 0 (the PostgreSQL layer; `member promote` does not check it); `GET /replica` answers 200.
+```bash
+pg-ha-ctl --endpoint http://10.0.1.2:8008 member list
+curl -s http://10.0.1.4:8008/node | jq '{state, role, replication_lag_bytes}'
+curl -s -o /dev/null -w '%{http_code}\n' http://10.0.1.4:8008/replica
+```
+The clone takes a few minutes; until then `state` in `GET /node` is not `running`. Wait.
+**6. Promote it to a voter.**
+```bash
+pg-ha-ctl --endpoint http://10.0.1.2:8008 member promote node4
+```
+The command prints `notice: even_voter_count` (4 voters); that is expected. In quorum mode wait until `sync.settled` is `true` again before you continue.
+**7. When the old node holds the PG leader lock, switch over first.** `member remove` refuses the primary (`target_holds_leader_lock`) and the synchronous leader recorded in `/sync` (`target_is_sync_leader`), and never switches over by itself. Hand the primary to the promoted new node, and wait until it is the primary and the old node is a standby again:
+```bash
+pg-ha-ctl --endpoint http://10.0.1.2:8008 switchover --leader node1 --candidate node4
+pg-ha-ctl --endpoint http://10.0.1.2:8008 list
+```
+The candidate must be promoted, caught up and without `nofailover`. Continue when `sync.settled` is `true` again.
+**8. Remove the old node, the Raft leader last.** In each round first find the Raft leader: `curl -s http://10.0.1.2:8008/cluster | jq -r .membership.raft_leader`, and compare it with the `Node ID` column of `member list`. While other old nodes are left, do not remove the Raft leader; pick an old node that is not the leader. The Raft leader can change at any time, so look again in every round. The last old node is removed as it is, even when it is the Raft leader: DCS writes pause for one election, the primary keeps retrying its renewal within the leader lease, and at low write load nothing is noticed (see "Removing a node online"). Send the command to another member and use `--wait`:
+```bash
+pg-ha-ctl --endpoint http://10.0.1.2:8008 member remove node1 --wait
+pg-ha-ctl --endpoint http://10.0.1.2:8008 member list
+```
+When the old node is gone from `member list`, the last line is `Change: none` and there are 3 voters again, stop the old node (pg-ha and PostgreSQL). It cannot come back with its old Raft directory. Wait until `sync.settled` is `true` and `GET /replica` answers 200 on all other standbys, then start the next round.
+**9. Repeat.** Repeat steps 1 to 8 for each remaining old node; write the new node's `partner_addrs` from the membership of that moment each time.
+**10. Finish: update `partner_addrs` on every node and restart node by node.** After the last old node is removed, the new nodes' configurations still list the retired hosts (node4's `partner_addrs` has node1 to node3). The admission list of Raft mTLS is "the hosts in the configuration ∪ the hosts in the live membership", and pg-ha has no CRL support, so the certificates of these retired hosts are still accepted at the TLS layer until they expire. Change `partner_addrs` on every node to the current nodes, then restart node by node:
+```yaml
+raft:
+  partner_addrs: ["10.0.1.4:2380", "10.0.1.5:2380", "10.0.1.6:2380"]   # current nodes only
+```
+Restart one node at a time, standbys first: wait until its `GET /replica` answers 200, every voter in `member list` shows `Caught up` `yes` and `sync.settled` is `true` before the next. Restart the primary last: switch over to a node that has already been restarted, then restart the former primary. Two voters restarted together lose the majority. Also destroy the private keys and data of the old nodes, block the old hosts from the Raft port with the firewall, and update the old addresses in load balancers, DNS and client connection strings.
+**Verify.** `member list` shows only the 3 new nodes, all `voter`, `Caught up` `yes`, `Change: none`; there is exactly one primary and `GET /replica` answers 200 on the others; no write was lost.
+### Read replica
+To add read capacity, add a read-only node: join it as a learner and do not promote it. A learner does not vote and does not change the majority, so adding or removing it does not affect DCS availability. Set the new node's `tags`:
+```yaml
+tags:
+  nosync: true       # not in the synchronous list: a slow replica cannot hold up commits, and in quorum mode it is not in V
+  nofailover: true   # never elected primary
+```
+Then follow steps 1 to 5 above and skip step 6. A learner is by default still a synchronous candidate and a failover candidate, so set both tags. Add `noloadbalance: true` when you do not want the proxy to send reads to it; the RO proxy does not drop a freshly joined replica for replication lag, so to keep reads away while it catches up set it first, remove it once the replica has caught up and restart, or use `/replica?lag=` on an external load balancer. Check: `Role` is `learner` in `member list`; it is not in `sync.voters` of `GET /cluster`; once its `GET /replica` answers 200, connections to the RO proxy (port 6433 by default) are also sent to it. When it loses contact with the Raft leader it gets no cluster state (`no contact with the Raft leader`) and behaves like any node cut off from the cluster. Remove it with `member remove` when it is no longer needed.
+### Remote disaster-recovery node
+A backup node in a remote site also joins as a learner, with `nofailover: true` and `nosync: true`. With several nodes in the remote site, add `replicatefrom: <name of a relay node in that site>` so that only one replication stream crosses the wide-area link and the other remote nodes cascade from the relay:
+```yaml
+tags:
+  nosync: true
+  nofailover: true
+  replicatefrom: node7     # optional: replicate from a relay node in the same site
+```
+Do not make a remote node a voter. Every DCS write (lock renewal, member records, `/sync`) needs an acknowledgement from a majority: when the voter is in the remote site and the majority needs it, every commit pays a wide-area round trip; when the majority does not need it, it adds nothing to fault tolerance and turns the transit state of an even number of voters into a permanent one. If it is also in the synchronous list, the wide-area latency enters every commit, and a broken link can stall synchronous commits. A learner has none of these costs: replication delay only affects how fresh the learner itself is. A learner is not automatic disaster recovery: when the primary site is lost as a whole, the learners left cannot form a majority, the DCS is not writable, and none of them can become primary by itself.
+### Membership error reasons
+Every refusal is an error object with `code` and `details` (see "REST error responses"). The table lists each `code` and `details.reason`, and what to do. Unless stated otherwise, run the same command again after the fix.
+| `code` / `details.reason` | HTTP | Meaning | What to do |
+|---|---|---|---|
+| `member_change_refused` / `change_in_progress` | 409 | Another membership change is in progress: a joint configuration, an uncommitted membership, or a `membership_change` marker of another node. Also seen for a few seconds after a new leader takes over | Read the `Change:` line of `member list`. An unfinished promote: run `member promote` again (or `member cancel`); a remove: run `member remove` again; otherwise wait a few seconds and retry |
+| `member_change_refused` / `voter_offline` | 409 | A voter has no live member record | Start the offline voter; when it is lost for good, `member remove` it first (see the rule for offline voters in "Removing a node online") |
+| `member_change_refused` / `voter_not_caught_up` | 409 | A voter's Raft log is more than 100 entries behind | Wait until it catches up (`Lag` in `member list`); check its network and disk |
+| `member_change_refused` / `no_primary` | 409 | There is no running primary holding the lock | Wait for the failover to finish; check `pg-ha-ctl list` for a primary |
+| `member_change_refused` / `cluster_paused` | 409 | The cluster is in `pause` | `pg-ha-ctl resume`, or clear `pause` with `PATCH /config` |
+| `member_change_refused` / `recovery_grant_active` | 409 | An unexpired `/recovery` grant exists | Finish `pg-ha-ctl recover`, or wait for the grant to expire (its TTL equals the leader-lock TTL) |
+| `member_change_refused` / `switchover_pending` | 409 | A switchover or failover is pending | Wait for it to finish or expire; `DELETE /switchover` clears it |
+| `member_change_refused` / `sync_not_settled` | 409 | In quorum mode the primary reports that the synchronous set is not ready | Wait until `sync.settled` in `GET /cluster` is `true`, then one more HA cycle (`member remove --wait` retries by itself) |
+| `member_change_refused` / `member_limit` | 409 | Add: the membership (voters plus learners) already has 15 members | Remove a node you do not need first |
+| `member_change_refused` / `learner_not_caught_up` | 409 | Promote: the learner's log is more than 100 entries behind (`details.lag_entries`, `null` when no acknowledgement has arrived) | Wait until `Caught up` is `yes`, then promote |
+| `member_change_refused` / `target_holds_leader_lock` | 409 | Remove: the target holds the PG leader lock | Switch over to another node first (step 7) |
+| `member_change_refused` / `target_is_sync_leader` | 409 | Remove: the target is the synchronous leader recorded in `/sync` (seen briefly after a switchover, until the new primary rewrites `/sync`) | Switch over first; after a switchover, wait a few seconds and retry |
+| `member_change_refused` / `cascade_source` | 409 | Remove: a node's `replicatefrom` tag names the target | Change the tags of those nodes first |
+| `member_change_refused` / `sync_would_degrade` | 409 | Remove: without the target fewer nodes than `synchronous_node_count` can be synchronous standbys | Add a new node first, or lower `synchronous_node_count` |
+| `member_change_refused` / `would_leave_no_voters` | 409 | Remove: fewer than 2 voters would be left (`details.remaining`, `details.required`) | Add and promote a new node first |
+| `member_conflict` / `node_id_removed` | 409 | Add: this `node_id` was removed and is in the tombstone | Start the new node with an empty Raft directory and add it with the new ID |
+| `member_conflict` / `node_id_in_use` | 409 | Add: this `node_id` is already a member (not a repeat of the earlier add, for example the address differs) | Check `--node-id` and `--addr` |
+| `member_conflict` / `addr_in_use` | 409 | Add: this address belongs to another member | Use a new address; for a node that lost its Raft directory remove the old ID first (scenario 5a) |
+| `member_conflict` / `name_in_use` | 409 | Add: the name is used by the live member record of another node | Use a new name, or wait for the old record to expire |
+| `member_conflict` / `name` | 409 | Remove: `name` differs from the name in the member record | Use the name shown in `member list` |
+| `joiner_mismatch` / `node_id` | 409 | The node at the address answered, but its `node_id` is not the one in the command | Use the value of `Raft node identity` in the new node's log |
+| `joiner_mismatch` / `name` | 409 | The `name` in the new node's configuration differs from the command | Make the command and the configuration agree |
+| `joiner_mismatch` / `other_cluster` | 409 | The node at the address belongs to another cluster | Check the address; that node must restart with an empty data directory |
+| `joiner_mismatch` / `not_pristine` | 409 | The node at the address already has Raft state | Stop it, empty its Raft directory, restart it and add it with the new ID |
+| `joiner_unreachable` | 502 | The node at the address did not answer, or not with a pg-ha identify answer (`details.addr`) | Check that the new node runs, the Raft port and firewall, the certificate SAN and CA; a `partner_addrs` that misses a current node also fails the handshake |
+| `member_not_found` / `not_a_member` | 404 | Promote, remove: the node is not in the membership (for remove, not in the tombstone either) | Check the name and the `node_id` |
+| `member_not_found` / `no_change` | 404 | `member cancel`: there is no joint configuration to roll back | Nothing to do |
+| `membership_joint` | 503 | A promote stopped in the joint configuration (`details.joint_voters`) | Run `member promote` again to finish it, or `member cancel` to roll it back |
+| `change_past_point_of_no_return` | 409 | `member cancel`: the removal wrote its tombstone or the membership has changed, so it cannot be rolled back | Run `member remove` again to finish it |
+| `node_removed` | 409 | The command went to a node that was removed | Run it on another current member |
+| `no_raft_leader` | 503 | No Raft leader within 5 seconds | Check that the majority is online; retry after the election |
+| `raft_unavailable` | 503 | The Raft leader cannot be reached or did not finish in time; `details.reason` `write_conflict` means the tombstone write kept conflicting | Run the same command again (safe); when it keeps happening check the majority and the network |
+| `dcs_unavailable` | 503 | This DCS has no membership operations | Not expected with the embedded Raft DCS; check the configuration |
+| `invalid_request` | 400 | A parameter is missing or malformed | Fix the parameter as the message says |
+| `drain_in_progress` (202) | 202 | Remove: the node has not left the synchronous set yet | Run again, or add `--wait` |
+| `removal_finishing` (202) | 202 | Removing the Raft leader: out of the membership, waiting for the new leader to finish | Run again against another node until `already_removed`, or add `--wait` |
+The internal error `not_raft_leader` of a membership operation is retried by the forwarding node itself and is never returned to the user.
 ## Failure-recovery SOP
 ### Scenario 1: Recovery after a single-node crash
 
