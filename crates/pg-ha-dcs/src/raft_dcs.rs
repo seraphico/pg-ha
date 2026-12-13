@@ -236,6 +236,7 @@ impl RaftDcs {
         let (log_store, state_machine) = Adaptor::new(store.clone());
         let raft = Raft::new(node_id, config, network, log_store, state_machine).await?;
         let raft = Arc::new(raft);
+        campaign::spawn(Arc::downgrade(&raft), store.clone());
 
         let base_path = format!("/{namespace}/{scope}/");
 
@@ -2671,6 +2672,7 @@ mod tests {
     }
 }
 
+mod campaign;
 #[cfg(test)]
 mod crash_cluster_tests;
 #[cfg(test)]

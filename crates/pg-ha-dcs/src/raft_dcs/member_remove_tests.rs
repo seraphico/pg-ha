@@ -1048,11 +1048,14 @@ async fn a_removed_node_cannot_forward_and_learns_why() {
     fx.stop().await;
 }
 
-/// A removed voter keeps campaigning with its old identity; the others
-/// refuse it before openraft sees the request, so their term stays.
+/// A removed voter that still campaigns (before it learns it was removed)
+/// is refused before openraft sees the request, so the term of the others
+/// stays. The rule that stops a removed node from campaigning is turned off
+/// here so that it keeps trying.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_removed_voter_does_not_raise_the_term_of_the_others() {
     let _serial = ONE_AT_A_TIME.lock().await;
+    super::campaign::GATE_OFF.store(true, std::sync::atomic::Ordering::Relaxed);
     let fx = Fx::start("remove-term").await;
     let t = removable(&fx);
     let tid = id_of(&fx.nodes[t]);
@@ -1079,6 +1082,7 @@ async fn a_removed_voter_does_not_raise_the_term_of_the_others() {
         "INVALID: the removed voter never campaigned"
     );
     put(fx.leader(), "still-writable").await;
+    super::campaign::GATE_OFF.store(false, std::sync::atomic::Ordering::Relaxed);
     fx.stop().await;
 }
 
@@ -1268,6 +1272,115 @@ async fn a_remove_continues_on_the_next_leader_after_the_leader_died() {
         MarkerRead::Absent
     ));
     fx.stop().await;
+}
+
+/// What the removed voter did after the Raft leader died.
+struct AfterLeaderDied {
+    /// Time to a new leader; `None` when none came within the bound.
+    elected_in: Option<Duration>,
+    /// The removed voter was seen as a candidate.
+    target_campaigned: bool,
+    /// Another node was seen voting for the removed voter.
+    vote_for_target: bool,
+    /// How far the removed voter's term rose.
+    target_term_rise: u64,
+}
+/// 4 voters, the removed-node record has the target and the target knows it,
+/// the leader dies before the membership change: the three left need the
+/// target's vote. `gate_off` turns the "a removed node does not campaign"
+/// rule off.
+async fn removed_voter_after_the_leader_died(label: &str, gate_off: bool) -> AfterLeaderDied {
+    super::campaign::GATE_OFF.store(gate_off, std::sync::atomic::Ordering::Relaxed);
+    let mut fx = Fx::start(label).await;
+    add_voter(&mut fx, "node3").await;
+    lead_with_a_node_other_than_the_primary(&fx).await;
+    fx.heal(None).await;
+    let leader_id = leader_of(&fx.nodes[0]).unwrap();
+    let all: Vec<&TestNode> = fx.nodes.iter().chain(fx.joiners.iter()).collect();
+    let t = *all
+        .iter()
+        .find(|n| id_of(n) != leader_id && id_of(n) != id_of(&fx.nodes[0]))
+        .unwrap();
+    let (tid, tname) = (id_of(t), t.dcs.node_name.clone());
+    let target = t.dcs.clone();
+    fx.leader()
+        .dcs
+        .member_remove_inner(&node_hex(tid), &tname, Some(RemoveStep::ChangeMembership))
+        .await
+        .unwrap_err();
+    eventually("the target knows it was removed", || {
+        target.store().is_tombstoned(tid)
+    })
+    .await;
+    // One check of the rule (every 500 ms) has seen it.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let at = fx.nodes.iter().position(|n| id_of(n) == leader_id).unwrap();
+    let _ = fx.nodes.remove(at).stop().await;
+    let term_at_kill = target.raft().metrics().borrow().current_term;
+    let started = std::time::Instant::now();
+    let bound = Duration::from_secs(30);
+    let mut seen = AfterLeaderDied {
+        elected_in: None,
+        target_campaigned: false,
+        vote_for_target: false,
+        target_term_rise: 0,
+    };
+    while started.elapsed() < bound {
+        for n in fx.nodes.iter().chain(fx.joiners.iter()) {
+            let m = n.dcs.raft().metrics().borrow().clone();
+            if m.id == tid && m.state == openraft::ServerState::Candidate {
+                seen.target_campaigned = true;
+            }
+            if m.id != tid && m.vote.leader_id().voted_for() == Some(tid) {
+                seen.vote_for_target = true;
+            }
+        }
+        if leader_of(&fx.nodes[0]).is_some_and(|l| l != leader_id && l != tid) {
+            seen.elected_in = Some(started.elapsed());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    seen.target_term_rise = target
+        .raft()
+        .metrics()
+        .borrow()
+        .current_term
+        .saturating_sub(term_at_kill);
+    println!(
+        "RESULT {label}: elected_in={:?} target_campaigned={} vote_for_target={} target_term_rise={}",
+        seen.elected_in, seen.target_campaigned, seen.vote_for_target, seen.target_term_rise
+    );
+    super::campaign::GATE_OFF.store(false, std::sync::atomic::Ordering::Relaxed);
+    fx.stop().await;
+    seen
+}
+/// A removed voter does not campaign, so the others elect a leader with its
+/// vote.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removed_voter_does_not_campaign_after_the_leader_died() {
+    let _serial = ONE_AT_A_TIME.lock().await;
+    let seen = removed_voter_after_the_leader_died("remove-no-campaign", false).await;
+    assert!(seen.elected_in.is_some(), "no leader within 30 s");
+    assert!(!seen.target_campaigned, "the removed voter campaigned");
+    assert!(!seen.vote_for_target, "a node voted for the removed voter");
+}
+/// Control: without the rule the removed voter campaigns, and one of up to
+/// ten runs ends without a leader or with a node voting for it. Run by hand
+/// (`--ignored`): how often it happens depends on the election timers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn control_a_removed_voter_campaigns_without_the_rule() {
+    let _serial = ONE_AT_A_TIME.lock().await;
+    for i in 0..10 {
+        let seen =
+            removed_voter_after_the_leader_died(&format!("remove-campaign-control-{i}"), true)
+                .await;
+        if seen.target_campaigned || seen.vote_for_target || seen.elected_in.is_none() {
+            return;
+        }
+    }
+    panic!("the removed voter never campaigned in ten runs");
 }
 
 /// The overlay finds a record by its node id, and a record without one (an
