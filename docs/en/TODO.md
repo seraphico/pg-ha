@@ -2,7 +2,7 @@
 
 [中文](../TODO.md)
 
-Checked against the code in November 2026, tag `v0.1.26`. Finished items are marked done. Open items describe the gap that is actually in the code, not an outdated state.
+Checked against the code in December 2026, tag `v0.2.4`. Finished items are marked done. Open items describe the gap that is actually in the code, not an outdated state.
 
 ## Overview
 
@@ -15,7 +15,7 @@ pg-ha is a PostgreSQL HA system written in Rust. It aims at the same job as Patr
 - **REST API** — axum health checks and management endpoints (default port 8008, plaintext HTTP by default; `restapi.tls` switches it to HTTPS, optionally mTLS)
 - **TCP Proxy** — read/write split (RW 6432, RO 6433) with active health checks, fall/rise, and per-backend `maxconn`. Probes use `http://` when REST is plaintext, `https://` when `restapi.tls` is set, and this node's server certificate under mTLS.
 
-**Version**: 0.1.26 (matches git tag `v0.1.26`)  
+**Version**: 0.2.4 (matches git tag `v0.2.4`)  
 **Layout**: Cargo workspace, `edition = "2024"`. Core crates: `pg-ha-core` (HA logic), `pg-ha-dcs` (Raft), `pg-ha-proxy` (proxy), `pg-ha-api` (REST), `pg-ha-ctl` (CLI)
 
 **Key capabilities shipped**:
@@ -213,10 +213,15 @@ A UI for the cluster. Not started.
 - Proxy throughput / latency
 - Raft write throughput (WAL path)
 
-### 13a. Add, remove, replace nodes online and change a node's address — not done
+### 13a. Add, remove, replace nodes online and change a node's address — phase 1 done, phase 2 open
 
 **Have** (B1 node identity): node IDs are random and stored in `raft_log.wal`; the first bootstrap is a single `initialize` by the node with the smallest ID after the `GET /raft/identify` exchange, and needs every node online.
-**Not done**: replacing a node in place under the same name and address in one command, and changing a node's Raft address (a start is refused when the membership lists another address for this node than `raft.self_addr`; the procedure to change an address comes with the address change). Adding, promoting and removing nodes online are done; a node that lost its data directory comes back by removing the old ID and adding the new one (Operations Guide scenario 5a).
+**Phase 1 done** (#152 to #156 and the documentation): `member add` (joins as a learner), `member promote` (including the rollback of an unfinished promote), `member remove` (a learner or a voter, into the tombstone), REST `POST /member`, `POST /member/{node_id}/promote`, `DELETE /member/{node_id}`, `DELETE /membership/change`, `pg-ha-ctl member list|add|promote|remove|cancel`, the waiting-to-be-added state, the Operations Guide "Replacing nodes online", and the container test `tests/e2e/test_membership.sh`. A node that lost its data directory comes back by removing the old ID and adding the new one (Operations Guide scenario 5a).
+**Phase 2 open**:
+- Replacing a node in place under the same name and address in one command (tombstone the old ID, take the old node out, add the new ID; the synchronous voter set and the member record have to be handled when the old node is offline).
+- Automatic `promote` checks: the PostgreSQL layer has caught up (`state: running`, a replication-lag threshold); today only the Raft log is checked.
+- Changing a node's Raft address (a start is refused when the membership lists another address for this node than `raft.self_addr`; the procedure to change an address comes with the address change).
+- A certificate revocation list (CRL): today the certificates of retired hosts stay accepted by the Raft TLS admission until they expire, which is covered by updating `partner_addrs` and restarting.
 
 ---
 

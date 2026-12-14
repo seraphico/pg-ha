@@ -1259,7 +1259,7 @@ pg-ha-ctl --endpoint http://node1:8008 member list
 
 quorum 同步模式下，`GET /cluster` 的 `sync.settled` 变成 `true` 之后，`member add` 可能还会先得到一次 409 `member_change_refused`（`details.reason` 为 `sync_not_settled`），最长约一个 HA 周期：它读的是主库在自己的成员记录里发布的 `quorum_settled`，比 `/cluster` 的 `sync.settled` 晚一个周期更新。直接重试，这样做是安全的。
 加入之后，learner 的 `node_id` 就固定了：以后原地替换这个节点，靠的是它的 id 和地址仍在成员表里。
-**4. 提升为投票成员（可选）。** learner 追上之后（`member list` 里 `Caught up` 为 `yes`；PostgreSQL 层先看 `GET /cluster` 里它的 `replication_lag_bytes` 和 `state: running`，提升不检查这一层），在任一现有成员上执行：
+**4. 提升为投票成员（可选）。** learner 追上之后（`member list` 里 `Caught up` 为 `yes`；PostgreSQL 层先看新节点自己的 `GET /node` 里的 `replication_lag_bytes` 和 `state: running`，提升不检查这一层），在任一现有成员上执行：
 ```bash
 pg-ha-ctl --endpoint http://node1:8008 member promote node4
 ```
@@ -1292,7 +1292,126 @@ pg-ha-ctl --endpoint http://node1:8008 member remove <node_id> --name node3
 4. Raft 成员变更（投票成员要两条日志：先联合配置，再新配置），删除节点的成员记录和标记。成功时 200 `member_removed`，说明里给出剩下的投票成员数和多数派；剩下偶数个时有 `notice: even_voter_count`。重跑得 200 `already_removed`，不写任何东西。
 **撤销。** 墓碑写入之前（`membership.change.phase` 为 `draining`），`pg-ha-ctl member cancel`（`DELETE /membership/change`）删除标记，节点仍是成员，标签恢复原样：200 `change_cancelled`。墓碑写入之后、成员表已改为联合配置或节点已不在成员表时，得到 409 `change_past_point_of_no_return`，只能重跑 `member remove` 完成。标记键的值无法解析时（例如人为写坏），所有成员操作都得到 409 `change_in_progress`，`member cancel` 可以删除它。
 **移除 Raft leader 自己。** 可以。这种情况下顺序调换：先改成员表，leader 在新成员表提交之后下台，其余投票成员选出新 leader；这时移除**还没有完成**：调用返回 202 `removal_finishing`（`GET /cluster` 的 `membership.change.phase` 为 `finishing`：已移出成员表，等新 leader 收尾），带 `notice: removal_finishing`。墓碑、删除成员记录和标记由新 leader 完成：对任一其他节点重跑同一条命令，或下一次任何成员操作开始时自动完成；只有重跑得到 200 `already_removed` 才算完成。`pg-ha-ctl member remove --wait` 一直重试到 `already_removed`（最多 10 分钟）；不加 `--wait` 时打印 `NOT FINISHED` 并以退出码 3 结束，提示换一个节点重跑。发给被移除的旧 leader 本身的命令得到 409 `node_removed`。调用也可能拿不到应答（连接错误或 503）：结果以重跑为准。选举期间 DCS 写入暂停，所以写入有一个空档，通常几秒（测试中在高负载下最长约 7 秒）；主库的续约在 `retry_timeout` 内重试，只有在 leader 租约 `ttl` − `safety_margin`（docker 开发配置为 10 秒，默认配置为 25 秒）内一直没有续约成功，它才会自我围栏。这和 Raft leader 故障时的暂停相同。生产环境请保持默认 `ttl`；替换多个节点时最后再移除 Raft leader，并选在低负载时进行。
-**被移除的节点。** 它的 PostgreSQL 还在运行（只读备库），但它已不在任何 Raft 成员表里。被移除的投票成员不再发起选举：节点在自己的墓碑缓存里看到自己的 ID，或在最近 6 秒（选举超时上限 3 秒的两倍）内被对端以 409 `node removed:` 拒绝过，就关闭自己的选举计时器（日志 WARN 一次），两种迹象都消失满 6 秒后才恢复。它照常应答投票和复制请求：成员变更提交之前它仍在成员表里，其余节点可能需要它的票，例如 4 个投票成员时 leader 在写墓碑之后、改成员表之前死掉，剩下的 3 个要凑齐 3 票。它在关闭选举之前发出的 Raft RPC，各节点返回 409（`node removed: ...`），在交给 openraft 之前拒绝，所以不会抬高别人的任期；双方每个对端每 30 秒最多记一条 WARN；`GET /node` 的 `raft_removed` 为 `true`。移除了自己的 Raft leader 已经应用了不含自己的成员表：它不竞选，也不再收到复制，重启后也一样，所以不发 Raft RPC；`raft_role` 为 `null`，`raft_removed` 为 `true`（成员表里没有自己时也置位）。被移除的 learner 不发 Raft RPC（learner 不竞选，leader 也不再向它复制），所以没有人拒绝它、`raft_removed` 保持 `false`：它看不到 Raft leader，行为与和集群断开的 learner 相同（`get_cluster` 报 `no contact with the Raft leader`）。两种情况下它的 DCS 写入全部失败，所以拿不到 leader 锁，PostgreSQL 不会被提升。它的 HA 循环每次写入要等满 `retry_timeout` 才失败，循环变慢，`/health` 可能返回 503 `ha_loop_stalled`，这是预期的：被移除的节点不该再接负载均衡的流量。对它执行成员操作得到 409 `node_removed`，换一个节点执行。被移除之后请把它关机。带着原来的 Raft 数据目录它永远回不来（墓碑）；清空 Raft 数据目录后它是一个新节点（新的 `node_id`），可以用同一个名字和地址重新 `member add`。墓碑最多保留 1000 个 ID，最旧的先丢。
+**被移除的节点。** 它的 PostgreSQL 还在运行（只读备库），但它已不在任何 Raft 成员表里。被移除的投票成员不再发起选举：节点在自己的墓碑缓存里看到自己的 ID，或在最近 6 秒（选举超时上限 3 秒的两倍）内被对端以 409 `node removed:` 拒绝过，就关闭自己的选举计时器（日志 WARN 一次），两种迹象都消失满 6 秒后才恢复。它照常应答投票和复制请求：成员变更提交之前它仍在成员表里，其余节点可能需要它的票，例如 4 个投票成员时 leader 在写墓碑之后、改成员表之前死掉，剩下的 3 个要凑齐 3 票。它在关闭选举之前发出的 Raft RPC，各节点返回 409（`node removed: ...`），在交给 openraft 之前拒绝，所以不会抬高别人的任期；双方每个对端每 30 秒最多记一条 WARN；`GET /node` 的 `raft_removed` 为 `true`。移除了自己的 Raft leader 已经应用了不含自己的成员表：它不竞选，也不再收到复制，重启后也一样，所以不发 Raft RPC；`raft_role` 为 `null`，`raft_removed` 为 `true`（成员表里没有自己时也置位）。被移除的 learner 不发 Raft RPC（learner 不竞选，leader 也不再向它复制），所以没有人拒绝它、`raft_removed` 保持 `false`：它看不到 Raft leader，行为与和集群断开的 learner 相同（`get_cluster` 报 `no contact with the Raft leader`）。两种情况下它的 DCS 写入全部失败，所以拿不到 leader 锁，PostgreSQL 不会被提升。被移除的节点重启后，pg-ha 不会再启动它的 PostgreSQL：它读不到集群状态，`GET /node` 显示 `state: stopped`（已用被移除的 learner 验证）。它的 HA 循环每次写入要等满 `retry_timeout` 才失败，循环变慢，`/health` 可能返回 503 `ha_loop_stalled`，这是预期的：被移除的节点不该再接负载均衡的流量。对它执行成员操作得到 409 `node_removed`，换一个节点执行。被移除之后请把它关机。带着原来的 Raft 数据目录它永远回不来（墓碑）；清空 Raft 数据目录后它是一个新节点（新的 `node_id`），可以用同一个名字和地址重新 `member add`。墓碑最多保留 1000 个 ID，最旧的先丢。
+## 在线替换节点
+把集群里的每个节点换成新机器，集群不停：每一轮先加一个新节点、提升为投票成员，再移除一个旧节点，重复到旧节点全部换完。中间会有一段时间是 4 个投票成员（多数派是 3，容错不比 3 个多），这是过渡状态。每条命令的参数、返回码和中断后的处理见上面两节「在线添加节点」和「在线移除节点」，这一节只给顺序和每一步的检查。示例把 node1 到 node3（`10.0.1.1` 到 `10.0.1.3`）换成 node4 到 node6（`10.0.1.4` 到 `10.0.1.6`）。名字和地址都不复用：被移除的节点 ID 进入墓碑，同名同地址的原地替换还没有做（见 [TODO.md](TODO.md)）。
+**0. 开始之前。**
+- 集群健康：`pg-ha-ctl member list` 里每个投票成员的 `Caught up` 都是 `yes`，最后一行是 `Change: none`；主库持有 leader 锁；没有 `pause`、`/recovery` 授权和待执行的 switchover；quorum 模式下 `GET /cluster` 的 `sync.settled` 为 `true`。任一条不满足时 `member add` 会拒绝，原因见本节末的表。
+- 所有节点（包括新节点）运行相同版本的 pg-ha。生产环境用默认的 `ttl`，并选在写入负载低的时候做：移除 Raft leader 时 DCS 写入会暂停一次选举的时间（见「在线移除节点」）。
+- 新节点的 PostgreSQL 能从主库克隆：主库（或 `clonefrom` 节点）的 `pg_hba.conf` 允许新节点的复制连接，`max_wal_senders` 留有余量。
+- 同一时间只做一个成员变更，每一步等上一步完成。每条 `member` 命令都可以重跑，不确定结果时直接再执行一次。
+**1. 为每个新节点签发证书。** 用签发现有 Raft 证书的同一个 CA。SAN 只写这个节点自己的主机（配置里写 IP 就签 IP SAN，写主机名就签 DNS SAN），不要通配符，也不要多个节点共用一份。用途同时含 `serverAuth` 和 `clientAuth`。启动前检查：
+```bash
+openssl x509 -in node4.crt -noout -ext subjectAltName,extendedKeyUsage
+# X509v3 Subject Alternative Name: IP Address:10.0.1.4
+# X509v3 Extended Key Usage: TLS Web Server Authentication, TLS Web Client Authentication
+```
+**2. 写新节点的配置。** `scope`、`namespace` 与集群相同，`name` 和 `raft.self_addr` 是新的；`raft.partner_addrs` 写**此刻成员表里的每一个节点**（`member list` 的 `Addr` 列），Raft 目录和 PGDATA 是空的：
+```yaml
+name: node4
+raft:
+  self_addr: "10.0.1.4:2380"
+  partner_addrs: ["10.0.1.1:2380", "10.0.1.2:2380", "10.0.1.3:2380"]   # 现有的每一个节点
+  data_dir: /var/lib/pg-ha/raft     # 空目录
+  tls: { ... }                      # 第 1 步的证书
+```
+第二轮的 node5 写 `node2`、`node3`、`node4` 的地址（node1 已被移除，不再列出；已加入的新节点要列出），以此类推。mTLS 下 leader 连接新节点时，新节点靠 `partner_addrs` 里的主机接受 leader 的证书，漏写一个现有节点，加入会卡在握手。
+**3. 启动新节点，读 `node_id`。** 日志里 `Raft node identity` 一行有 16 位十六进制的 `node_id`；节点记「等待被加入」并保持运行。
+**4. 添加。** 在任一现有成员上执行：
+```bash
+pg-ha-ctl --endpoint http://10.0.1.2:8008 member add --name node4 --addr 10.0.1.4:2380 --node-id <node_id>
+```
+成功时 node4 是 learner，`member list` 里 `Role` 为 `learner`。它随后自己从主库克隆数据并作为备库跟随。
+**5. 等它追上，并检查复制。** 三件事都满足再继续：`member list` 里它的 `Caught up` 为 `yes`（Raft 层追上）；它自己的 `GET /node` 里 `state` 为 `running`、`replication_lag_bytes` 接近 0（PostgreSQL 层追上；`member promote` 不检查这一层）；`GET /replica` 返回 200。
+```bash
+pg-ha-ctl --endpoint http://10.0.1.2:8008 member list
+curl -s http://10.0.1.4:8008/node | jq '{state, role, replication_lag_bytes}'
+curl -s -o /dev/null -w '%{http_code}\n' http://10.0.1.4:8008/replica
+```
+克隆需要几分钟，期间 `GET /node` 的 `state` 不是 `running`，等就是了。`Caught up` 和 `Lag` 只有 Raft leader 会填，其他成员上显示 `-`，所以这一步的 `member list`（以及本节其他看 `Caught up` 的地方）要发给 Raft leader：它的 `node_id` 是 `GET /cluster` 里的 `membership.raft_leader`，在 `member list` 的 `Node ID` 列能查到它的地址。示例假设 `10.0.1.2` 是 Raft leader。
+**6. 提升为投票成员。**
+```bash
+pg-ha-ctl --endpoint http://10.0.1.2:8008 member promote node4
+```
+命令打印 `notice: even_voter_count`（4 个投票成员），预期之内。quorum 模式下等 `sync.settled` 回到 `true`，再继续。
+**7. 旧节点持有 PG leader 锁时，先 switchover。** `member remove` 拒绝移除主库（`target_holds_leader_lock`），也拒绝移除 `/sync` 记录的同步 leader（`target_is_sync_leader`），都不会自动 switchover。把主库交给已经提升的新节点，等它成为主库、旧节点变回备库：
+```bash
+pg-ha-ctl --endpoint http://10.0.1.1:8008 switchover --leader node1 --candidate node4   # endpoint 就是旧主库自己
+pg-ha-ctl --endpoint http://10.0.1.2:8008 list
+```
+`switchover` 要发给主库本身（`--leader` 指的那个节点），发给其他节点会得到 409 `This node is not the leader`。候选必须是已经提升、追上、没有 `nofailover` 的节点。`sync.settled` 回到 `true` 再继续。
+**8. 移除旧节点，Raft leader 留到最后。** 每一轮先查谁是 Raft leader：`curl -s http://10.0.1.2:8008/cluster | jq -r .membership.raft_leader`，对照 `member list` 里的 `Node ID`。还有别的旧节点时，不要移除 Raft leader，选一个不是它的旧节点；Raft leader 随时可能换，每一轮都重新查。最后剩下的旧节点即使是 Raft leader，也照常移除：DCS 写入暂停一次选举的时间，主库的续约在 leader 租约内重试，写入负载低时不影响（见「在线移除节点」）。命令发给另一个成员，加 `--wait`：
+```bash
+pg-ha-ctl --endpoint http://10.0.1.2:8008 member remove node1 --wait
+pg-ha-ctl --endpoint http://10.0.1.2:8008 member list
+```
+`member list` 里旧节点消失、`Change: none`、投票成员回到 3 个，再停掉旧节点（pg-ha 和 PostgreSQL）。它带着原来的 Raft 目录回不来。等 `sync.settled` 为 `true`、其余节点的 `GET /replica` 都是 200，再开始下一轮。
+**9. 重复。** 对剩下的旧节点重复第 1 到 8 步，每次都用此刻的成员表写新节点的 `partner_addrs`。
+**10. 收尾：更新每个节点的 `partner_addrs`，逐个重启。** 最后一个旧节点移除之后，新节点的配置里仍列着已退役的主机（node4 的 `partner_addrs` 里有 node1 到 node3）。Raft mTLS 的准入名单是「配置里的主机 ∪ 实时成员表里的主机」，pg-ha 不支持 CRL，所以这些退役主机的证书在过期之前仍能通过 TLS 层。把每个节点的 `partner_addrs` 改成其他当前节点（不能列自己：`partner_addrs` 含自己的 `self_addr` 时 pg-ha 拒绝启动），然后逐个重启：
+```yaml
+raft:
+  partner_addrs: ["10.0.1.5:2380", "10.0.1.6:2380"]   # 这是 node4 的：只列其他当前节点，不含自己
+```
+一次只重启一个节点，先重启备库，等它的 `GET /replica` 返回 200、`member list` 里所有投票成员 `Caught up` 为 `yes`、`sync.settled` 为 `true` 再重启下一个。主库放在最后：先 switchover 到一个已经重启过的节点，再重启原主库。同时重启两个投票成员会丢掉多数派。收尾还要做：销毁旧节点的私钥和数据，用防火墙挡住旧主机访问 Raft 端口，更新负载均衡、DNS 和客户端连接串里的旧地址。
+**验证。** `member list` 只有 3 个新节点，都是 `voter`、`Caught up` 为 `yes`，`Change: none`；有且只有一个主库，其他节点 `GET /replica` 返回 200；写入没有丢失。
+### 只读副本
+为扩大读能力加一个只读节点：以 learner 加入，不提升。learner 不投票，不改变多数派，加减它都不影响 DCS 的可用性。新节点的 `tags` 设成：
+```yaml
+tags:
+  nosync: true       # 不进同步复制名单，慢副本不会拖住提交，quorum 下也不进 V
+  nofailover: true   # 不会被选为主库
+```
+然后按上面的第 1 到 5 步操作，不执行第 6 步。learner 默认仍是同步候选和 failover 候选，所以这两个标签都要设。不想让代理把读流量发给它时再加 `noloadbalance: true`；RO 代理不会因为复制滞后而剔除刚加入的副本，追赶期间想挡住读流量就先设置它，追上之后去掉并重启，或在外部负载均衡器上用 `/replica?lag=`。检查：`member list` 里 `Role` 为 `learner`；`GET /cluster` 的 `sync.voters` 里没有它；它的 `GET /replica` 返回 200 后，RO 代理（默认 6433 端口）的连接会轮到它。它与 Raft leader 失联时得不到集群状态（`no contact with the Raft leader`），行为与和集群断开的节点相同。不再需要时用 `member remove` 移除。
+### 异地容灾节点
+远端机房的备份节点同样以 learner 加入，标签 `nofailover: true` 和 `nosync: true`；远端有多个节点时，可以再加 `replicatefrom: <远端中继节点的名字>`，让广域网上只走一条复制流，其余远端节点从中继级联：
+```yaml
+tags:
+  nosync: true
+  nofailover: true
+  replicatefrom: node7     # 可选：从同机房的中继节点复制
+```
+不要把远端节点做成投票成员：每条 DCS 写入（leader 锁续约、成员记录、`/sync`）都要多数派确认，投票成员在远端，多数派需要它时每次提交都要付出广域网往返；不需要它时它对容错没有帮助，还把偶数个投票成员的过渡状态变成常态。如果它还在同步名单里，广域网延迟会直接进入每次提交，链路中断还会让同步提交卡住。learner 没有这些代价：复制日志的延迟只影响它自己的新鲜度。注意 learner 不是自动容灾：主机房整体丢失时，剩下的 learner 凑不出多数派，DCS 不可写，它不能自己成为主库。
+### 成员变更错误原因
+所有拒绝都是带 `code` 和 `details` 的错误对象（见「REST 错误响应」）。下面按 `code` 和 `details.reason` 列出每一种，以及怎么处理。除特别说明外，处理后重跑同一条命令即可。
+| `code` / `details.reason` | HTTP | 含义 | 处理 |
+|---|---|---|---|
+| `member_change_refused` / `change_in_progress` | 409 | 有另一个成员变更在进行：联合配置、成员表未提交，或 `membership_change` 标记属于别的节点。新 leader 刚上任的几秒内也会出现 | 看 `member list` 的 `Change:` 一行。是未完成的提升就重跑 `member promote`（或 `member cancel`），是移除就重跑 `member remove`；否则等几秒重试 |
+| `member_change_refused` / `voter_offline` | 409 | 某个投票成员没有存活的成员记录 | 启动离线的投票成员；永久丢失的先 `member remove`（见「在线移除节点」里离线投票成员的规则） |
+| `member_change_refused` / `voter_not_caught_up` | 409 | 某个投票成员的 Raft 日志落后超过 100 条 | 等它追上（`member list` 的 `Lag`），查看它的网络和磁盘 |
+| `member_change_refused` / `no_primary` | 409 | 没有持锁的运行中主库 | 等 failover 完成；用 `pg-ha-ctl list` 确认有主库 |
+| `member_change_refused` / `cluster_paused` | 409 | 集群处于 `pause` | `pg-ha-ctl resume`，或 `PATCH /config` 取消 `pause` |
+| `member_change_refused` / `recovery_grant_active` | 409 | 有未过期的 `/recovery` 授权 | 完成 `pg-ha-ctl recover`，或等授权过期（TTL 等于 leader 锁 TTL） |
+| `member_change_refused` / `switchover_pending` | 409 | 有待执行的 switchover 或 failover | 等它完成或过期；`DELETE /switchover` 清除 |
+| `member_change_refused` / `sync_not_settled` | 409 | quorum 模式下主库报告同步集合还没就绪 | 等 `GET /cluster` 的 `sync.settled` 为 `true`，再多等一个 HA 周期（`member remove --wait` 会自动重试） |
+| `member_change_refused` / `member_limit` | 409 | 添加：成员总数（投票成员加 learner）已达 15 个 | 先移除不要的节点 |
+| `member_change_refused` / `learner_not_caught_up` | 409 | 提升：learner 的日志落后超过 100 条（`details.lag_entries`，没收到确认时为 `null`） | 等 `Caught up` 变 `yes` 再提升 |
+| `member_change_refused` / `target_holds_leader_lock` | 409 | 移除：目标持有 PG leader 锁 | 先 switchover 到别的节点（第 7 步） |
+| `member_change_refused` / `target_is_sync_leader` | 409 | 移除：目标是 `/sync` 记录的同步 leader（switchover 之后新主库重写 `/sync` 前会短暂出现） | 先 switchover；已经 switchover 的，等几秒再试 |
+| `member_change_refused` / `cascade_source` | 409 | 移除：有节点的 `replicatefrom` 标签指向目标 | 先改那些节点的标签 |
+| `member_change_refused` / `sync_would_degrade` | 409 | 移除：去掉目标后，能当同步备库的节点少于 `synchronous_node_count` | 先加新节点，或调低 `synchronous_node_count` |
+| `member_change_refused` / `would_leave_no_voters` | 409 | 移除：之后投票成员少于 2 个（`details.remaining`、`details.required`） | 先加并提升新节点 |
+| `member_conflict` / `node_id_removed` | 409 | 添加：这个 `node_id` 已被移除，进了墓碑 | 清空新节点的 Raft 目录再启动，用新 ID 添加 |
+| `member_conflict` / `node_id_in_use` | 409 | 添加：这个 `node_id` 已是成员（与已有的添加不是同一个请求，例如地址不同） | 核对 `--node-id` 和 `--addr` |
+| `member_conflict` / `addr_in_use` | 409 | 添加：这个地址属于另一个成员 | 用新地址；丢了 Raft 目录的节点先移除旧 ID（场景 5a） |
+| `member_conflict` / `name_in_use` | 409 | 添加：名字被另一个节点的存活成员记录占用 | 用新名字，或等旧记录过期 |
+| `member_conflict` / `name` | 409 | 移除：`name` 与成员记录里的名字不同 | 用 `member list` 里的名字 |
+| `joiner_mismatch` / `node_id` | 409 | 地址上的节点应答了，但 `node_id` 不是命令里的 | 用新节点日志里 `Raft node identity` 的值 |
+| `joiner_mismatch` / `name` | 409 | 新节点配置里的 `name` 与命令不同 | 让命令和新节点配置一致 |
+| `joiner_mismatch` / `other_cluster` | 409 | 地址上的节点属于另一个集群 | 检查地址；那个节点要用空数据目录重新启动 |
+| `joiner_mismatch` / `not_pristine` | 409 | 地址上的节点已有 Raft 状态 | 停掉它，清空 Raft 目录再启动，用新 ID 添加 |
+| `joiner_unreachable` | 502 | 地址上的节点没有应答，或应答不是 pg-ha 的 identify（`details.addr`） | 确认新节点在运行、Raft 端口和防火墙、证书 SAN 和 CA；`partner_addrs` 漏列现有节点时握手也会失败 |
+| `member_not_found` / `not_a_member` | 404 | 提升、移除：节点不在成员表里（移除时也不在墓碑里） | 核对名字和 `node_id` |
+| `member_not_found` / `no_change` | 404 | `member cancel`：没有联合配置可回滚 | 无需处理 |
+| `membership_joint` | 503 | 提升停在联合配置（`details.joint_voters`） | 重跑 `member promote` 完成，或 `member cancel` 回滚 |
+| `change_past_point_of_no_return` | 409 | `member cancel`：移除已写墓碑或成员表已改，不能回滚 | 重跑 `member remove` 向前完成 |
+| `node_removed` | 409 | 命令发给了已被移除的节点 | 换一个现有成员执行 |
+| `no_raft_leader` | 503 | 5 秒内没有 Raft leader | 查看多数派是否在线；选举完成后重试 |
+| `raft_unavailable` | 503 | 连不上 Raft leader，或没有在时限内完成；`details.reason` 为 `write_conflict` 表示墓碑写入一直冲突 | 重跑同一条命令（安全）；反复出现时检查多数派和网络 |
+| `dcs_unavailable` | 503 | 这个 DCS 没有成员操作 | 不应出现在内嵌 Raft 上，检查配置 |
+| `invalid_request` | 400 | 参数缺失或格式不对 | 按提示改参数 |
+| `drain_in_progress`（202） | 202 | 移除：节点还没有离开同步集合 | 重跑，或加 `--wait` |
+| `removal_finishing`（202） | 202 | 移除 Raft leader：已移出成员表，等新 leader 收尾 | 对另一个节点重跑，直到 `already_removed`，或加 `--wait` |
+成员操作的内部错误 `not_raft_leader` 由转发的节点自己重试，不会返回给用户。
 ## 故障恢复 SOP
 ### 场景 1：单节点崩溃后恢复
 

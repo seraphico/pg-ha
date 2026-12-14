@@ -2,7 +2,7 @@
 
 [English](en/TODO.md)
 
-本文对照当前代码（2026-11，标签 `v0.1.26`）。已落地的项标为完成；仍开放的项按代码里的实际缺口描述，不沿用过时现状。
+本文对照当前代码（2026-12，标签 `v0.2.4`）。已落地的项标为完成；仍开放的项按代码里的实际缺口描述，不沿用过时现状。
 
 ## 项目概述
 
@@ -15,7 +15,7 @@ pg-ha 是一个用 Rust 编写的 PostgreSQL 高可用方案，对标 Patroni �
 - **REST API** — axum 实现的健康检查和管理端点（默认端口 8008，默认明文 HTTP；配置 `restapi.tls` 后为 HTTPS，可选 mTLS）
 - **TCP Proxy** — 读写分离代理（RW:6432, RO:6433），带主动健康检查、fall/rise 和每后端 `maxconn`。REST 为明文时探活走 `http://`；配置 `restapi.tls` 后走 `https://`，mTLS 时出示本节点服务端证书。
 
-**当前版本**：0.1.26（与 git tag `v0.1.26` 一致）  
+**当前版本**：0.2.4（与 git tag `v0.2.4` 一致）  
 **代码结构**：Cargo workspace，`edition = "2024"`。核心 crate：`pg-ha-core`（HA 逻辑）、`pg-ha-dcs`（Raft）、`pg-ha-proxy`（代理）、`pg-ha-api`（REST）、`pg-ha-ctl`（CLI）
 
 **已实现的关键能力**：
@@ -213,10 +213,15 @@ pg-ha 明确不支持外部 DCS，保留 failsafe 只会误导，故移除。
 - Proxy 吞吐 / 延迟
 - Raft 写入吞吐（WAL 路径）
 
-### 13a. 在线增删节点、替换节点、修改节点地址 — 未做
+### 13a. 在线增删节点、替换节点、修改节点地址 — 第一期已完成，第二期未做
 
 **已有**（B1 节点身份）：节点 ID 随机生成、存在 `raft_log.wal`；首次引导由最小 ID 的节点通过 `GET /raft/identify` 交换后调用一次 `initialize`，要求所有节点在线。
-**未做**：同名同地址的原地替换（一条命令完成）和修改节点的 Raft 地址（成员表里的地址与 `raft.self_addr` 不同时启动会被拒绝，换地址的流程随地址变更一起做）。在线添加、提升和移除节点已经做了，丢了数据目录的节点用「先移除旧 ID，再添加新 ID」补回（运维指南场景 5a）。
+**第一期已完成**（#152 到 #156 与文档）：`member add`（以 learner 加入）、`member promote`（含回滚没做完的提升）、`member remove`（learner 或投票成员，进墓碑），REST `POST /member`、`POST /member/{node_id}/promote`、`DELETE /member/{node_id}`、`DELETE /membership/change`，`pg-ha-ctl member list|add|promote|remove|cancel`，等待被加入的状态，运维指南「在线替换节点」，容器测试 `tests/e2e/test_membership.sh`。丢了数据目录的节点用「先移除旧 ID，再添加新 ID」补回（运维指南场景 5a）。
+**第二期未做**：
+- 同名同地址的原地替换（一条命令完成：记旧 ID 的墓碑、摘掉旧节点、加入新 ID；要处理旧节点离线时的同步投票集合和成员记录）。
+- `promote` 的自动检查：PostgreSQL 层追上（`state: running`、复制滞后阈值），现在只检查 Raft 日志。
+- 修改节点的 Raft 地址（成员表里的地址与 `raft.self_addr` 不同时启动会被拒绝，换地址的流程随地址变更一起做）。
+- 吊销列表（CRL）：现在退役主机的证书在过期前仍能通过 Raft TLS 的准入，靠更新 `partner_addrs` 并重启弥补。
 
 ---
 

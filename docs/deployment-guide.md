@@ -6,7 +6,7 @@
 
 | 组件 | 最低版本 | 说明 |
 |------|---------|------|
-| PostgreSQL | 14+ | 需要 `pg_ctl`、`pg_basebackup`、`pg_rewind`、`pg_controldata`、`psql`。Docker 使用官方 `postgres` 镜像标签；`make up` 默认 18 |
+| PostgreSQL | 16、18（测试过的版本，18 为主线） | 需要 `pg_ctl`、`pg_basebackup`、`pg_rewind`、`pg_controldata`、`psql`。Docker 使用官方 `postgres` 镜像标签；`make up` 默认 18 |
 | Rust | 1.99.1 | 由 `rust-toolchain.toml` 固定。`edition = "2024"`，并使用已稳定的 if-let chains。不需要 nightly。Docker 构建镜像与 CI 使用同一版本 |
 | Docker | 24.0+ | 容器化部署 |
 | Docker Compose | v2.20+ | 多节点编排 |
@@ -80,7 +80,7 @@ make down
 每台服务器上安装：
 
 ```bash
-# 安装 PostgreSQL 18（主线版本；16 及以上兼容）
+# 安装 PostgreSQL 18（主线版本；16 兼容）
 sudo apt-get install postgresql-18 postgresql-client-18
 
 # 确认 bin 路径
@@ -396,8 +396,15 @@ bootstrap:
 - **不要拷贝数据目录**。v0.2.0 及更早版本的数据目录不能给本版本用：旧格式的 `raft_log.wal` 被拒绝，不做迁移，需要重建集群（运维指南场景 5）。
 - **每个 Raft RPC 都校验身份**：RPC 带 `x-pg-ha-cluster-id` 和 `x-pg-ha-target-id`（`/raft/identify` 除外），缺头、目标 ID 不是接收方、`cluster_id` 不同一律返回 409，接收方每个对端每 30 秒最多记一条 ERROR。拿着别的集群的数据目录、地址被别的节点占用、拷贝的数据目录，都会被挡住。
 - **启动时的检查**：已有 `cluster_id` 的节点与可达的对端比对，`cluster_id` 不同则退出（`this data directory belongs to cluster <local> but <peer> reports cluster <remote>; refusing to start. Point raft.data_dir at the right directory or rebuild this node`），对端不可达不阻止重启；成员表里本节点 ID 对应的地址不是 `raft.self_addr` 时退出（`membership lists node <id> at <addr> but raft.self_addr is <addr2>; changing a node's address is not supported yet`）。
-- 数据目录丢失的节点不能直接加回集群，见运维指南场景 5a。
-- **在线加入新节点**：新节点的 `scope`、`namespace` 与集群相同，用新的 `name` 和新的 `raft.self_addr`，`raft.partner_addrs` 写全部现有 Raft 节点，Raft 目录和 PGDATA 为空；启动后从日志 `Raft node identity` 取 `node_id`，再在任一现有成员上执行 `pg-ha-ctl member add`。步骤和限制见运维指南「在线添加节点」。
+- 数据目录丢失的节点不会自己加回集群：它得到新的 `node_id`，等待被 `member add`，见运维指南场景 5a。
+- **在线加入新节点**：新节点的 `scope`、`namespace` 与集群相同，用新的 `name` 和新的 `raft.self_addr`，`raft.partner_addrs` 写全部现有 Raft 节点，Raft 目录和 PGDATA 为空；启动后从日志 `Raft node identity` 取 `node_id`，再在任一现有成员上执行 `pg-ha-ctl member add`。加入者的配置要点：
+  - `scope`、`namespace`、REST 凭据、`raft.tls.ca_cert` 与集群相同；`name` 和 `raft.self_addr` 是新的，不能与任何现有成员重名或同地址。
+  - `raft.partner_addrs` 写此刻成员表里的每一个节点：mTLS 下加入者靠这份列表接受 leader 的证书。已经被移除的节点不再列出。
+  - `raft.data_dir` 和 PGDATA 为空；有 Raft 状态的目录会被拒绝（`not_pristine`）。
+  - 证书由同一个 CA 签发，SAN 只写本节点自己的主机，用途含 `serverAuth` 和 `clientAuth`。
+  - 只读副本或异地节点在 `tags` 里设 `nosync: true` 和 `nofailover: true`；它以 learner 加入，需要时再提升。
+  - 与集群运行相同版本的 pg-ha。
+  启动后节点记「等待被加入」并保持运行；步骤和限制见运维指南「在线添加节点」，整体替换硬件见「在线替换节点」。
 
 ### 环境变量
 
@@ -502,7 +509,7 @@ sudo chmod 644 /etc/pg-ha/tls/*.crt
 - 不要用通配符 SAN（如 `*.db.example.com`）：它匹配该域下的每个成员主机。
 - 证书的 SAN 要和 `self_addr` / `partner_addrs` 里写的主机形式一致（写 IP 就要 IP SAN，写主机名就要 DNS SAN）。
 - Raft 建议使用独立的 CA。同一个 CA 签发的 REST、pg-ha-ctl、Prometheus 证书，只要不带成员主机的 SAN 就会被 Raft 拒绝；但带有成员 SAN 且含 `clientAuth` 用途的 REST 服务端证书会被接受。若共用 CA，请给 REST/ctl/Prometheus 签发不含成员 SAN 的证书。
-- 扩容：Raft mTLS 的准入名单跟随实时成员表，所以只有新节点的 `partner_addrs` 需要列出当前所有节点；已有节点不用改配置，也不用重启。新节点需要同一个 CA 签发的证书，SAN 等于它自己的主机，用途包含 `serverAuth` 和 `clientAuth`。完整步骤见[在线添加节点](operations-guide.md#在线添加节点)。目前不支持 CRL：节点被移除后，仍留在任意节点 `partner_addrs` 里的已退役主机，在其证书过期前依然会在 TLS 层被接受，请逐个节点更新 `partner_addrs` 并重启。换证书：证书启动时加载一次，没有热重载，逐个节点替换文件后重启进程。
+- 扩容：Raft mTLS 的准入名单跟随实时成员表，所以只有新节点的 `partner_addrs` 需要列出当前所有节点；已有节点不用改配置，也不用重启。新节点需要同一个 CA 签发的证书，SAN 等于它自己的主机，用途包含 `serverAuth` 和 `clientAuth`。完整步骤见[在线添加节点](operations-guide.md#在线添加节点)，整体替换见[在线替换节点](operations-guide.md#在线替换节点)。目前不支持 CRL：节点被移除后，仍留在任意节点 `partner_addrs` 里的已退役主机，在其证书过期前依然会在 TLS 层被接受，请逐个节点更新 `partner_addrs` 并重启。换证书：证书启动时加载一次，没有热重载，逐个节点替换文件后重启进程。
 
 **开发模式（仅限开发/测试）。** 不配 `raft.tls`、并设置 `raft.allow_insecure_raft: true`（容器里是 `PG_HA_RAFT_ALLOW_INSECURE=true`）时，Raft RPC 为明文 HTTP 且无任何认证，启动时记一条 WARN。生产环境不要用。没有 Raft TLS 时，任何能连到 Raft 端口的主机都可以直接在该端口上调用成员变更（`POST /raft/member-op`，包括添加节点、提升和回滚提升），绕过 REST 认证。所以不安全模式只能用于测试环境。
 
@@ -537,7 +544,7 @@ REST 管理 API 也支持内建 HTTPS，配置形状与 `raft.tls` 的服务端�
 
 ### PostgreSQL 版本选择
 
-镜像是官方 `postgres:${PG_VERSION}`。`make up` 把 `PG_VERSION` 传给 compose，默认 **18**（主线版本）；compose 文件和 `docker/Dockerfile` 的 `ARG` 默认值也都是 18。PG 16 及以上保持兼容。
+镜像是官方 `postgres:${PG_VERSION}`。`make up` 把 `PG_VERSION` 传给 compose，默认 **18**（主线版本）；compose 文件和 `docker/Dockerfile` 的 `ARG` 默认值也都是 18。PG 16 保持兼容。
 
 ```bash
 # 默认 PostgreSQL 18
