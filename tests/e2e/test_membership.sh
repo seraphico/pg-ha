@@ -129,6 +129,7 @@ cname() { echo "$CPFX$1"; }                                  # container of node
 nurl() { echo "$SCHEME://localhost:$((8007 + $1))"; }     # REST URL of node <n>
 npg() { echo $((5431 + $1)); }                             # PostgreSQL port of node <n>
 nro() { echo $((6431 + 2 * $1)); }                         # RO proxy port of node <n>
+nrw() { echo $((6430 + 2 * $1)); }                         # RW proxy port of node <n>
 ncode() { curl "${CURL_OPTS[@]}" -m 3 -o /dev/null -w '%{http_code}' "$(nurl "$1")/$2" 2>/dev/null || echo 000; }
 running() { [ "$(docker inspect -f '{{.State.Running}}' "$(cname "$1")" 2>/dev/null)" = true ]; }
 nlogs() { docker logs "$(cname "$1")" 2>&1 | sed "$STRIP_ANSI"; }
@@ -396,6 +397,24 @@ ro_rotation_has() { # <n> <timeout>: connections through the RO proxy of node 1 
         sleep 3
     done
     return 1
+}
+
+# <label> <removed nodes...>: 10 RO and 10 RW connections through the proxy of
+# every other running node must all succeed. A proxy that keeps a removed node
+# in its rotation closes about one connection in three.
+proxy_conns_ok() {
+    local label="$1" n k bad=0 total=0
+    shift
+    for n in $(seq 1 "$MEMB_NODES"); do
+        case " $* " in *" $n "*) continue ;; esac
+        running "$n" || continue
+        for k in $(seq 1 10); do
+            total=$((total + 2))
+            [ "$(pgq "$(nro "$n")" 'select 1')" = 1 ] || { bad=$((bad + 1)); log_info "$label: RO connection $k through node$n failed"; }
+            [ "$(pgq "$(nrw "$n")" 'select 1')" = 1 ] || { bad=$((bad + 1)); log_info "$label: RW connection $k through node$n failed"; }
+        done
+    done
+    assert_eq "0" "$bad" "$label: all $total RO and RW connections through the remaining nodes' proxies succeed"
 }
 
 # ---- preconditions ----
@@ -1333,6 +1352,7 @@ test_r_learner() {
     assert_eq "0" "$(cluster_view | jq '[.members[] | select(.name == "node5")] | length')" "remove learner: the member record of node5 is gone"
     sleep "$(obs_window)"
     if ro_rotation_has 5 6; then fail "remove learner: the RO proxy still sends reads to node5"; else pass "remove learner: the RO proxy rotation no longer reaches node5"; fi
+    proxy_conns_ok "remove learner" 5
 
     log_info "removed learner restarts: node5 comes back with its old data directory"
     local locks_before promos_before
@@ -1388,6 +1408,8 @@ test_r_voter() {
     assert_eq "200" "$M_CODE" "remove voter: a repeat gets 200"
     assert_eq "already_removed" "$(mj .code)" "remove voter: a repeat answers already_removed"
     if [ "$(writer_acked)" -gt "$before" ]; then pass "remove voter: the writer kept acknowledging ($(writer_acked) ids)"; else fail "remove voter: the writer stopped"; fi
+    sleep "$(obs_window)"
+    proxy_conns_ok "remove voter" "$t"
     REMOVED_VOTER="$t"
     log_info "RESULT remove-voter: $SAW_202 waits, longest gap between acknowledged writes $(writer_max_gap "$t0" "$(now_s)") s"
     return 0
