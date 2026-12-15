@@ -318,16 +318,26 @@ impl PgProxy {
         // until the kernel gives up on the socket.
         let names: Vec<String> = backends.iter().map(|b| b.name.clone()).collect();
         let shutdown_on_down = self.health_config.shutdown_on_down;
+        let mut removed: Vec<String> = Vec::new();
         health.retain(|name, backend| {
             if names.contains(name) {
                 return true;
             }
+            removed.push(name.clone());
             if shutdown_on_down {
                 warn!(node = %name, "Backend removed from the member list; shutting down its sessions");
                 let _ = backend.shutdown_tx.send(true);
             }
             false
         });
+        drop(health);
+        // The health checker rebuilds `upstream` only when a tracked backend
+        // changes state, so a removed backend would stay selectable for RO/RW
+        // until then. Drop it from the selection list in this same update.
+        if !removed.is_empty() {
+            let mut state = self.upstream.write().await;
+            state.backends.retain(|b| !removed.contains(&b.name));
+        }
     }
 
     /// Start the proxy with health checking
@@ -882,6 +892,72 @@ mod tests {
             }])
             .await;
         assert!(proxy.health_state.read().await.is_empty());
+    }
+
+    fn test_backend(name: &str, ip: u8, is_primary: bool) -> PgBackend {
+        PgBackend {
+            addr: format!("10.0.0.{ip}:5432").parse().unwrap(),
+            name: name.into(),
+            is_primary,
+            is_healthy: true,
+            api_url: format!("http://{name}:8008"),
+        }
+    }
+
+    /// Puts `members` into the health map and the selection list, as the
+    /// health checker leaves them once it is running.
+    async fn proxy_with_running_health(members: &[PgBackend]) -> PgProxy {
+        let proxy = PgProxy::new(
+            "127.0.0.1:0".parse().unwrap(),
+            "127.0.0.1:0".parse().unwrap(),
+        );
+        proxy.update_backends(members.to_vec()).await;
+        proxy.upstream.write().await.backends = members.to_vec();
+        proxy
+    }
+
+    #[tokio::test]
+    async fn test_update_backends_removes_replica_from_selection() {
+        let members = [
+            test_backend("node1", 1, true),
+            test_backend("node2", 2, false),
+            test_backend("node3", 3, false),
+        ];
+        let proxy = proxy_with_running_health(&members).await;
+        proxy.update_backends(members[..2].to_vec()).await;
+        assert!(!proxy.health_state.read().await.contains_key("node3"));
+        let state = proxy.upstream.read().await;
+        assert!(state.backends.iter().all(|b| b.name != "node3"));
+        let names: Vec<&str> = state.replicas().iter().map(|b| b.name.as_str()).collect();
+        assert_eq!(names, vec!["node2"]);
+    }
+
+    #[tokio::test]
+    async fn test_update_backends_removes_primary_from_selection() {
+        let members = [
+            test_backend("node1", 1, true),
+            test_backend("node2", 2, false),
+        ];
+        let proxy = proxy_with_running_health(&members).await;
+        proxy.update_backends(members[1..].to_vec()).await;
+        let state = proxy.upstream.read().await;
+        assert!(state.primary().is_none());
+        assert_eq!(state.backends.len(), 1);
+        assert_eq!(state.backends[0].name, "node2");
+    }
+
+    #[tokio::test]
+    async fn test_update_backends_removed_primary_is_not_the_ro_fallback() {
+        let members = [
+            test_backend("node1", 1, true),
+            test_backend("node2", 2, false),
+        ];
+        let proxy = proxy_with_running_health(&members).await;
+        proxy.update_backends(members[1..].to_vec()).await;
+        let state = proxy.upstream.read().await;
+        // With no replica left the RO listener falls back to `primary()`.
+        assert!(state.replicas().iter().all(|b| b.name != "node1"));
+        assert!(state.primary().map(|b| b.name.as_str()) != Some("node1"));
     }
 
     #[test]
