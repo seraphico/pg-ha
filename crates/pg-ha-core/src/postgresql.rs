@@ -261,8 +261,8 @@ pub struct Postgresql {
     /// [`ReceivedWal`]). A Mutex because `wal_status` takes `&self`; an Arc so
     /// [`Postgresql::live_wal_probe`] handles read and update the same memory.
     last_received_wal: std::sync::Arc<std::sync::Mutex<Option<ReceivedWal>>>,
-    /// `pg_postmaster_start_time()` of the server run for which a restartpoint
-    /// was already tried (see [`Postgresql::spawn_restartpoint_once`]).
+    /// Postmaster run (see `postmaster_run_key`) for which a restartpoint was
+    /// already tried (see [`Postgresql::spawn_restartpoint_once`]).
     restartpoint_tried: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     /// Test-only seam: when set, [`Postgresql::is_running`] skips the `/proc`
     /// process-identity check (the only platform-forking step) and treats the
@@ -1612,10 +1612,40 @@ impl Postgresql {
         }
     }
 
+    /// Identity of the running postmaster: its pid and start time from
+    /// `postmaster.pid` (lines 1 and 3). A file read only, no PostgreSQL call.
+    fn postmaster_run_key(&self) -> Option<String> {
+        let content = std::fs::read_to_string(self.postmaster_pid_path()).ok()?;
+        let mut lines = content.lines();
+        let pid = lines.next()?.trim();
+        let started = lines.nth(1)?.trim();
+        (!pid.is_empty() && !started.is_empty()).then(|| format!("{pid}@{started}"))
+    }
+
+    /// Reserve the one restartpoint attempt of the current PostgreSQL start.
+    /// True for the first call per start; false afterwards (also when the
+    /// start cannot be identified). Decided before any I/O, so every outcome
+    /// of the attempt, including a failed connection, counts as the attempt.
+    fn claim_restartpoint_attempt(&self) -> bool {
+        let Some(key) = self.postmaster_run_key() else {
+            return false;
+        };
+        let mut seen = self
+            .restartpoint_tried
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if seen.as_deref() == Some(key.as_str()) {
+            return false;
+        }
+        *seen = Some(key);
+        true
+    }
+
     /// Run `CHECKPOINT` (a restartpoint while in recovery) in the background,
     /// at most once per PostgreSQL start. Never blocks and never fails the
-    /// caller: the connection and the statement are bounded, the outcome is
-    /// logged once, and a later start gets its own attempt.
+    /// caller: the attempt is reserved before the task is spawned (later calls
+    /// of the same start return at once), the connection and the statement are
+    /// bounded, and the outcome is logged once.
     ///
     /// A restartpoint only runs when a checkpoint record was replayed since the
     /// previous one. If none was, PostgreSQL does nothing, `pg_control` stays
@@ -1624,44 +1654,25 @@ impl Postgresql {
     ///
     /// Must be called from within a Tokio runtime.
     pub(crate) fn spawn_restartpoint_once(&self) {
+        if !self.claim_restartpoint_attempt() {
+            return;
+        }
         let connstr = self.connection_string();
-        let tried = std::sync::Arc::clone(&self.restartpoint_tried);
         tokio::spawn(async move {
             let run = async {
                 let client = connect_pg(&connstr, PG_CALL_TIMEOUT)
                     .await
                     .map_err(|e| format!("connection failed: {e}"))?;
-                let rows = client
-                    .simple_query("SELECT pg_postmaster_start_time()::text")
-                    .await
-                    .map_err(|e| format!("start time query failed: {e}"))?;
-                let start = rows.iter().find_map(|m| match m {
-                    tokio_postgres::SimpleQueryMessage::Row(r) => r.get(0).map(str::to_owned),
-                    _ => None,
-                });
-                let Some(start) = start else {
-                    return Err("start time unknown".to_owned());
-                };
-                {
-                    let mut seen = tried
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if seen.as_deref() == Some(start.as_str()) {
-                        return Ok(false);
-                    }
-                    *seen = Some(start);
-                }
                 client
                     .simple_query("CHECKPOINT")
                     .await
                     .map_err(|e| format!("CHECKPOINT failed: {e}"))?;
-                Ok(true)
+                Ok::<(), String>(())
             };
             match tokio::time::timeout(RESTARTPOINT_TIMEOUT, run).await {
-                Ok(Ok(true)) => info!(
+                Ok(Ok(())) => info!(
                     "Ran a restartpoint: this restarted standby reported a timeline older than the latest one although its WAL is past that timeline's start; the next WAL report shows the real timeline if PostgreSQL had a new checkpoint record to restart from"
                 ),
-                Ok(Ok(false)) => {}
                 Ok(Err(e)) => warn!("Restartpoint for a restarted standby not done: {e}"),
                 Err(_) => warn!(
                     "Restartpoint for a restarted standby did not finish within {}s; PostgreSQL keeps working on it, this node is not waiting",

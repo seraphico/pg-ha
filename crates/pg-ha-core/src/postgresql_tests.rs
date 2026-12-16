@@ -2130,3 +2130,24 @@ fn restartpoint_not_wanted_when_the_report_is_consistent() {
         0
     ));
 }
+
+#[test]
+fn restartpoint_attempt_is_claimed_once_per_postmaster_start() {
+    let dir = std::env::temp_dir().join(format!("pg-ha-test-rp-claim-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut config = test_config();
+    config.data_dir = dir.clone();
+    let pg = Postgresql::new(config);
+    let pid_file = dir.join("postmaster.pid");
+    // No postmaster.pid: the start cannot be identified, nothing is claimed.
+    assert!(!pg.claim_restartpoint_attempt());
+    std::fs::write(&pid_file, "100\n/data\n1700000000\n5432\n").unwrap();
+    assert!(pg.claim_restartpoint_attempt(), "first call of a start");
+    assert!(!pg.claim_restartpoint_attempt(), "same start: no second");
+    assert!(!pg.claim_restartpoint_attempt());
+    // A restart (new pid and start time) gets its own attempt.
+    std::fs::write(&pid_file, "200\n/data\n1700000900\n5432\n").unwrap();
+    assert!(pg.claim_restartpoint_attempt(), "new start");
+    assert!(!pg.claim_restartpoint_attempt());
+    let _ = std::fs::remove_dir_all(&dir);
+}
