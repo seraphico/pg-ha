@@ -9,6 +9,7 @@ mod quorum_vote_tests;
 mod quorum_win_tests;
 mod recampaign_tests;
 mod rejoin_and_shutdown_tests;
+mod restartpoint_wiring_tests;
 mod stop_bounded_tests;
 use super::*;
 use crate::cluster::{
