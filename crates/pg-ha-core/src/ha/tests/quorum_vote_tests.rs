@@ -2321,3 +2321,54 @@ async fn a_voter_is_not_helped_by_the_window_rule() {
     assert_eq!(lock_held_by(&dcs), None);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn pos(name: &str, timeline: u64, lsn: u64) -> WalPosition {
+    WalPosition {
+        name: name.to_string(),
+        in_recovery: true,
+        timeline,
+        lsn,
+    }
+}
+
+#[test]
+fn uncounted_voter_is_named_with_timeline_lsn_and_reason() {
+    use crate::quorum::AncestorEnd;
+    let voters: crate::quorum::Names = ["node1", "node3"].iter().map(|s| s.to_string()).collect();
+    let ancestors = [AncestorEnd {
+        timeline: 91,
+        switchpoint: 0x57366D8,
+    }];
+    let note = super::super::vote::uncounted_voters_note(
+        &pos("node1", 92, 0x57563D0),
+        &voters,
+        &[pos("node3", 91, 0x57546B0)],
+        &ancestors,
+    );
+    assert!(
+        note.contains("node3 answered but was not counted"),
+        "{note}"
+    );
+    assert!(note.contains("timeline 91 at 0/57546B0"), "{note}");
+    assert!(note.contains("0/57366D8"), "{note}");
+}
+
+#[test]
+fn counted_or_unrelated_answers_add_no_note() {
+    use crate::quorum::AncestorEnd;
+    let voters: crate::quorum::Names = ["node1", "node3"].iter().map(|s| s.to_string()).collect();
+    let ancestors = [AncestorEnd {
+        timeline: 91,
+        switchpoint: 0x57366D8,
+    }];
+    let candidate = pos("node1", 92, 0x57563D0);
+    let note = |answers: &[WalPosition]| {
+        super::super::vote::uncounted_voters_note(&candidate, &voters, answers, &ancestors)
+    };
+    // A prefix on the older timeline counts.
+    assert_eq!(note(&[pos("node3", 91, 0x57366D0)]), "");
+    // Same timeline counts.
+    assert_eq!(note(&[pos("node3", 92, 0x57563D0)]), "");
+    // A non-voter is not a voter that failed to count.
+    assert_eq!(note(&[pos("node2", 91, 0x57546B0)]), "");
+}

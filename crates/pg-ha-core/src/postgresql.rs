@@ -261,6 +261,9 @@ pub struct Postgresql {
     /// [`ReceivedWal`]). A Mutex because `wal_status` takes `&self`; an Arc so
     /// [`Postgresql::live_wal_probe`] handles read and update the same memory.
     last_received_wal: std::sync::Arc<std::sync::Mutex<Option<ReceivedWal>>>,
+    /// Postmaster run (see `postmaster_run_key`) for which a restartpoint was
+    /// already tried (see [`Postgresql::spawn_restartpoint_once`]).
+    restartpoint_tried: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     /// Test-only seam: when set, [`Postgresql::is_running`] skips the `/proc`
     /// process-identity check (the only platform-forking step) and treats the
     /// live PID as a PostgreSQL process. It lets unit-test fixtures fake a
@@ -353,6 +356,8 @@ impl std::fmt::Display for PgState {
     }
 }
 
+/// Bound of the background restartpoint request (connect and statement).
+const RESTARTPOINT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Result of querying PostgreSQL for WAL position and timeline
 #[derive(Debug, Clone)]
 pub struct WalStatus {
@@ -531,6 +536,32 @@ pub(crate) fn resolve_replica_wal(
     }
 }
 
+/// Is a restarted standby's published WAL position self-contradicting?
+///
+/// After a restart a standby has no receiver memory, so
+/// [`resolve_replica_wal`] can only publish a lower-bound timeline (the
+/// checkpoint timeline), while the replay may already be past the point where
+/// the newer timelines began. `latest_timeline`/`latest_begin` are the latest
+/// timeline recorded in the DCS and the LSN where it began; every older
+/// timeline ended at or before that LSN, so a position beyond it cannot belong
+/// to a timeline below `latest_timeline`. The vote does not count such an
+/// answer (it cannot tell this node from a diverged former primary).
+///
+/// True means a restartpoint is worth trying: a restartpoint rewrites
+/// `pg_control` from the WAL already replayed, so the next sample reports the
+/// real timeline. It never raises a timeline the WAL does not have.
+pub(crate) fn self_contradicting_replica_wal(
+    in_recovery: bool,
+    timeline: Option<u64>,
+    wal_position: u64,
+    latest_timeline: u64,
+    latest_begin: u64,
+) -> bool {
+    in_recovery
+        && latest_begin > 0
+        && timeline.is_some_and(|t| t < latest_timeline)
+        && wal_position > latest_begin
+}
 /// Parse a PostgreSQL LSN string (e.g., "0/3000060") into a byte offset (u64).
 ///
 /// LSN format is "A/B" where A and B are 1 to 8 hexadecimal digits (either
@@ -614,6 +645,7 @@ impl Postgresql {
             in_recovery: None,
             starts_blocked: false,
             last_received_wal: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            restartpoint_tried: std::sync::Arc::new(std::sync::Mutex::new(None)),
             #[cfg(test)]
             fake_running: false,
             #[cfg(test)]
@@ -1580,6 +1612,75 @@ impl Postgresql {
         }
     }
 
+    /// Identity of the running postmaster: its pid and start time from
+    /// `postmaster.pid` (lines 1 and 3). A file read only, no PostgreSQL call.
+    fn postmaster_run_key(&self) -> Option<String> {
+        let content = std::fs::read_to_string(self.postmaster_pid_path()).ok()?;
+        let mut lines = content.lines();
+        let pid = lines.next()?.trim();
+        let started = lines.nth(1)?.trim();
+        (!pid.is_empty() && !started.is_empty()).then(|| format!("{pid}@{started}"))
+    }
+
+    /// Reserve the one restartpoint attempt of the current PostgreSQL start.
+    /// True for the first call per start; false afterwards (also when the
+    /// start cannot be identified). Decided before any I/O, so every outcome
+    /// of the attempt, including a failed connection, counts as the attempt.
+    fn claim_restartpoint_attempt(&self) -> bool {
+        let Some(key) = self.postmaster_run_key() else {
+            return false;
+        };
+        let mut seen = self
+            .restartpoint_tried
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if seen.as_deref() == Some(key.as_str()) {
+            return false;
+        }
+        *seen = Some(key);
+        true
+    }
+
+    /// Run `CHECKPOINT` (a restartpoint while in recovery) in the background,
+    /// at most once per PostgreSQL start. Never blocks and never fails the
+    /// caller: the attempt is reserved before the task is spawned (later calls
+    /// of the same start return at once), the connection and the statement are
+    /// bounded, and the outcome is logged once.
+    ///
+    /// A restartpoint only runs when a checkpoint record was replayed since the
+    /// previous one. If none was, PostgreSQL does nothing, `pg_control` stays
+    /// as it was and the published timeline stays a lower bound (conservative,
+    /// as before).
+    ///
+    /// Must be called from within a Tokio runtime.
+    pub(crate) fn spawn_restartpoint_once(&self) {
+        if !self.claim_restartpoint_attempt() {
+            return;
+        }
+        let connstr = self.connection_string();
+        tokio::spawn(async move {
+            let run = async {
+                let client = connect_pg(&connstr, PG_CALL_TIMEOUT)
+                    .await
+                    .map_err(|e| format!("connection failed: {e}"))?;
+                client
+                    .simple_query("CHECKPOINT")
+                    .await
+                    .map_err(|e| format!("CHECKPOINT failed: {e}"))?;
+                Ok::<(), String>(())
+            };
+            match tokio::time::timeout(RESTARTPOINT_TIMEOUT, run).await {
+                Ok(Ok(())) => info!(
+                    "Ran a restartpoint: this restarted standby reported a timeline older than the latest one although its WAL is past that timeline's start; the next WAL report shows the real timeline if PostgreSQL had a new checkpoint record to restart from"
+                ),
+                Ok(Err(e)) => warn!("Restartpoint for a restarted standby not done: {e}"),
+                Err(_) => warn!(
+                    "Restartpoint for a restarted standby did not finish within {}s; PostgreSQL keeps working on it, this node is not waiting",
+                    RESTARTPOINT_TIMEOUT.as_secs()
+                ),
+            }
+        });
+    }
     /// [`Postgresql::wal_status`] bounded by `limit`. On timeout the whole
     /// future (connect and queries) is dropped, which closes the connection.
     pub async fn wal_status_bounded(&self, limit: Duration) -> Result<WalStatus> {

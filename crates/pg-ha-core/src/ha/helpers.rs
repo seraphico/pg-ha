@@ -918,17 +918,22 @@ impl Ha {
         );
 
         // Query real-time WAL position and timeline from PostgreSQL
-        let (wal_position, timeline) = if self.postgresql.is_running() {
+        let (wal_position, timeline, in_recovery) = if self.postgresql.is_running() {
             match self.postgresql.wal_status().await {
-                Ok(status) => (Some(status.wal_position), status.timeline),
+                Ok(status) => (
+                    Some(status.wal_position),
+                    status.timeline,
+                    status.in_recovery,
+                ),
                 Err(e) => {
                     warn!("Failed to query WAL position: {e}");
-                    (None, None)
+                    (None, None, false)
                 }
             }
         } else {
-            (None, None)
+            (None, None, false)
         };
+        self.restartpoint_if_timeline_underreported(in_recovery, wal_position, timeline);
         // Keep the sample for api_snapshot (no second query).
         *self
             .wal_sample
@@ -974,6 +979,31 @@ impl Ha {
         }
         self.dcs.touch_member(&data).await?;
         Ok(())
+    }
+
+    /// A restarted standby that publishes a timeline below the latest recorded
+    /// one while its WAL is past that timeline's start would not be counted in
+    /// a vote until PostgreSQL makes a restartpoint on its own timer. Ask for
+    /// one now (once per PostgreSQL start, in the background). This only
+    /// refreshes what the node publishes; the vote rules are unchanged.
+    fn restartpoint_if_timeline_underreported(
+        &self,
+        in_recovery: bool,
+        wal_position: Option<u64>,
+        timeline: Option<u64>,
+    ) {
+        let (Some(position), Some(record)) = (wal_position, self.cluster.timeline.record()) else {
+            return;
+        };
+        if crate::postgresql::self_contradicting_replica_wal(
+            in_recovery,
+            timeline,
+            position,
+            record.timeline,
+            record.begin,
+        ) {
+            self.postgresql.spawn_restartpoint_once();
+        }
     }
 
     /// D6 evidence read from the data directory. None (nothing published,

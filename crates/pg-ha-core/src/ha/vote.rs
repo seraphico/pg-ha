@@ -27,8 +27,8 @@ use crate::quorum::round::{
     PEER_REQUEST_TIMEOUT, PeerTarget, VOTE_ROUND_TIMEOUT, collect_wal_positions,
 };
 use crate::quorum::{
-    AncestorEnd, Names, VoteDecision, WalPosition, quorum_vote_decision_with_history,
-    recampaign_vote_decision, recovery_vote_decision,
+    AncestorEnd, Names, Standing, VoteDecision, WalPosition, holds_a_prefix,
+    quorum_vote_decision_with_history, recampaign_vote_decision, recovery_vote_decision, standing,
 };
 
 /// Is a rate-limited log line due? `last` is when it was last logged.
@@ -40,6 +40,43 @@ pub(super) fn log_due(
     last.is_none_or(|at| now.saturating_duration_since(at) >= interval)
 }
 
+/// Voters that answered the vote but were not counted because they report an
+/// older timeline than the candidate and a position the candidate's history
+/// does not cover (the prefix rule). Empty when every answer counted or
+/// refused. Text for the operator: it names the voter's reported timeline and
+/// position and the reason, so a refusal is not read as "nobody answered".
+pub(super) fn uncounted_voters_note(
+    candidate: &WalPosition,
+    voters: &Names,
+    answers: &[WalPosition],
+    ancestors: &[AncestorEnd],
+) -> String {
+    let notes: Vec<String> = answers
+        .iter()
+        .filter(|p| {
+            standing(candidate, voters, p, ancestors, holds_a_prefix) == Standing::NotCounted
+                && voters.contains(&p.name.to_ascii_lowercase())
+                && !p.name.eq_ignore_ascii_case(&candidate.name)
+        })
+        .map(|p| {
+            let at = crate::postgresql::format_lsn(p.lsn);
+            match ancestors.iter().find(|a| a.timeline == p.timeline) {
+                Some(a) => format!(
+                    "{} answered but was not counted: it reports timeline {} at {at}, beyond where timeline {} ended in this node's history ({}); it may be a restarted standby that under-reports its timeline until PostgreSQL makes a restartpoint",
+                    p.name,
+                    p.timeline,
+                    p.timeline,
+                    crate::postgresql::format_lsn(a.switchpoint)
+                ),
+                None => format!(
+                    "{} answered but was not counted: it reports timeline {} at {at}, which is not in this node's history",
+                    p.name, p.timeline
+                ),
+            }
+        })
+        .collect();
+    notes.join("; ")
+}
 /// Outcome of the vote step.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum VoteGate {
@@ -175,7 +212,15 @@ impl Ha {
         match decision {
             VoteDecision::Refused(reason) => match &grant_lost {
                 Some(_) => VoteGate::Refuse(format!("quorum recovery vote refused: {reason:?}")),
-                None => VoteGate::Refuse(format!("quorum vote refused: {reason:?}")),
+                None => {
+                    let mut text = format!("quorum vote refused: {reason:?}");
+                    let note =
+                        uncounted_voters_note(&candidate, &voters, &round.answers, &ancestors);
+                    if !note.is_empty() {
+                        text.push_str(&format!(" [{note}]"));
+                    }
+                    VoteGate::Refuse(text)
+                }
             },
             VoteDecision::Granted { .. } => {
                 if recampaign {
@@ -401,8 +446,7 @@ impl Ha {
             })
             .collect();
         let silent = if silent.is_empty() {
-            "none (every other voter is a running member; they did not answer with enough votes)"
-                .to_owned()
+            "none (every other voter is a running member)".to_owned()
         } else {
             silent.join(",")
         };

@@ -1461,11 +1461,11 @@ fn test_all_methods_follow_same_preservation_pattern() {
     }
     let postgresql = production(include_str!("postgresql.rs"));
     let bootstrap = production(include_str!("bootstrap.rs"));
-    // The nine former connect sites of postgresql.rs and the one of
-    // bootstrap.rs, each passing the bound of its call.
+    // The ten connect sites of postgresql.rs and the one of bootstrap.rs,
+    // each passing the bound of its call.
     assert_eq!(
         postgresql.matches("connect_pg(&connstr, ").count(),
-        9,
+        10,
         "postgresql.rs: every PostgreSQL call opens its connection with connect_pg and a limit"
     );
     assert_eq!(
@@ -2076,4 +2076,78 @@ async fn every_postgres_call_returns_when_the_server_never_answers() {
         assert_eq!(failing_call_takes(pg.replay_point()).await, bound);
         assert!(failing_call_takes(pg.current_synchronous_standby_names()).await <= bound);
     }
+}
+
+// ── self_contradicting_replica_wal (restartpoint decision) ──
+
+#[test]
+fn restartpoint_wanted_for_older_timeline_beyond_latest_begin() {
+    // The restarted standby of a failover: reports timeline 91 at an LSN
+    // past where timeline 92 began.
+    assert!(self_contradicting_replica_wal(
+        true,
+        Some(91),
+        0x57546B0,
+        92,
+        0x57366D8
+    ));
+}
+
+#[test]
+fn restartpoint_not_wanted_when_the_report_is_consistent() {
+    // Already on the latest timeline.
+    assert!(!self_contradicting_replica_wal(
+        true,
+        Some(92),
+        0x57546B0,
+        92,
+        0x57366D8
+    ));
+    // Older timeline but still before the latest one began.
+    assert!(!self_contradicting_replica_wal(
+        true,
+        Some(91),
+        0x57366D8,
+        92,
+        0x57366D8
+    ));
+    // A primary, an unknown timeline, or an unknown begin never asks.
+    assert!(!self_contradicting_replica_wal(
+        false,
+        Some(91),
+        0x57546B0,
+        92,
+        0x57366D8
+    ));
+    assert!(!self_contradicting_replica_wal(
+        true, None, 0x57546B0, 92, 0x57366D8
+    ));
+    assert!(!self_contradicting_replica_wal(
+        true,
+        Some(91),
+        0x57546B0,
+        92,
+        0
+    ));
+}
+
+#[test]
+fn restartpoint_attempt_is_claimed_once_per_postmaster_start() {
+    let dir = std::env::temp_dir().join(format!("pg-ha-test-rp-claim-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut config = test_config();
+    config.data_dir = dir.clone();
+    let pg = Postgresql::new(config);
+    let pid_file = dir.join("postmaster.pid");
+    // No postmaster.pid: the start cannot be identified, nothing is claimed.
+    assert!(!pg.claim_restartpoint_attempt());
+    std::fs::write(&pid_file, "100\n/data\n1700000000\n5432\n").unwrap();
+    assert!(pg.claim_restartpoint_attempt(), "first call of a start");
+    assert!(!pg.claim_restartpoint_attempt(), "same start: no second");
+    assert!(!pg.claim_restartpoint_attempt());
+    // A restart (new pid and start time) gets its own attempt.
+    std::fs::write(&pid_file, "200\n/data\n1700000900\n5432\n").unwrap();
+    assert!(pg.claim_restartpoint_attempt(), "new start");
+    assert!(!pg.claim_restartpoint_attempt());
+    let _ = std::fs::remove_dir_all(&dir);
 }
