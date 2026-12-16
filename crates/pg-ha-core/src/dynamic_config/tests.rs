@@ -540,3 +540,114 @@ fn read_error_with_baseline_changes_nothing() {
     assert!(st.has_baseline);
     assert_eq!(st.last_config.sync_mode(), SynchronousMode::Quorum);
 }
+
+// ─────────── postgresql.parameters: what is applied, what is refused ───────────
+
+fn params(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+    pairs
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+}
+
+fn with_params(pairs: &[(&str, &str)]) -> GlobalConfig {
+    GlobalConfig {
+        postgresql: Some(PostgresqlDynamicConfig {
+            parameters: params(pairs),
+        }),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn plan_sets_new_and_changed_and_resets_removed() {
+    let applied = params(&[("work_mem", "4MB"), ("Max_Parallel_Workers", "2")]);
+    let desired = params(&[("work_mem", "8MB"), ("checkpoint_timeout", "2min")]);
+    let plan = plan_pg_params(Some(&applied), &desired);
+    assert_eq!(
+        plan.set,
+        vec![
+            ("checkpoint_timeout".to_string(), "2min".to_string()),
+            ("work_mem".to_string(), "8MB".to_string())
+        ]
+    );
+    assert_eq!(plan.reset, vec!["max_parallel_workers".to_string()]);
+}
+
+#[test]
+fn plan_is_empty_when_nothing_changed_and_full_on_first_apply() {
+    let desired = params(&[("work_mem", "8MB")]);
+    assert!(plan_pg_params(Some(&desired), &desired).is_empty());
+    assert!(plan_pg_params(None, &HashMap::new()).is_empty());
+    let first = plan_pg_params(None, &desired);
+    assert_eq!(first.set.len(), 1);
+    assert!(first.reset.is_empty());
+    // Names differ only in case: the same setting.
+    assert!(plan_pg_params(Some(&params(&[("Work_Mem", "8MB")])), &desired).is_empty());
+}
+
+#[test]
+fn plan_leaves_out_what_pg_ha_owns() {
+    let desired = params(&[
+        ("port", "1"),
+        ("Listen_Addresses", "*"),
+        ("work_mem", "8MB"),
+    ]);
+    let plan = plan_pg_params(None, &desired);
+    assert_eq!(plan.set, vec![("work_mem".to_string(), "8MB".to_string())]);
+}
+
+#[test]
+fn parameter_names_cannot_smuggle_sql() {
+    for bad in [
+        "work_mem; DROP TABLE x",
+        "work mem",
+        "",
+        "a.b.c",
+        "1abc",
+        "work_mem=1",
+        "x'y",
+        "\"quoted\"",
+    ] {
+        assert!(pg_parameter_problem(bad, "1").is_some(), "{bad:?}");
+    }
+    for good in ["work_mem", "pg_stat_statements.max", "_x", "A1"] {
+        assert_eq!(pg_parameter_problem(good, "1"), None, "{good}");
+    }
+    assert!(pg_parameter_problem("work_mem", "a\0b").is_some());
+}
+
+#[test]
+fn owned_parameters_are_refused_in_any_case() {
+    for name in [
+        "port",
+        "Listen_Addresses",
+        "hot_standby",
+        "primary_conninfo",
+        "primary_slot_name",
+        "synchronous_standby_names",
+        "data_directory",
+    ] {
+        let problem = pg_parameter_problem(name, "x").unwrap();
+        assert!(problem.contains("managed by pg-ha"), "{name}: {problem}");
+    }
+    assert_eq!(pg_parameter_problem("max_connections", "200"), None);
+    assert_eq!(pg_parameter_problem("wal_level", "logical"), None);
+}
+
+#[test]
+fn only_new_or_changed_entries_are_refused() {
+    let stored = with_params(&[("port", "5433")]);
+    // An old document that holds a refused entry does not block an update
+    // that leaves it alone.
+    assert_eq!(
+        pg_parameter_rejection(
+            &stored,
+            &with_params(&[("port", "5433"), ("work_mem", "8MB")])
+        ),
+        None
+    );
+    // Adding it, or changing its value, is refused.
+    assert!(pg_parameter_rejection(&GlobalConfig::default(), &stored).is_some());
+    assert!(pg_parameter_rejection(&stored, &with_params(&[("port", "5434")])).is_some());
+}

@@ -1953,6 +1953,53 @@ impl Postgresql {
         Ok(())
     }
 
+    /// Put the `/config` `postgresql.parameters` into PostgreSQL: `ALTER
+    /// SYSTEM SET` / `RESET` for each entry of `plan` (the settings land in
+    /// `postgresql.auto.conf`, which wins over `postgresql.conf`), then one
+    /// `pg_reload_conf()`. PostgreSQL checks each name and value itself, so a
+    /// value it rejects changes nothing: it is returned as `(name, reason)`
+    /// and the rest is still applied. `Err` means PostgreSQL could not be
+    /// asked (connection or transport failure); nothing is known to be done
+    /// then and the caller tries again.
+    pub async fn apply_parameters(
+        &self,
+        plan: &crate::dynamic_config::PgParamPlan,
+    ) -> Result<Vec<(String, String)>> {
+        let connstr = self.connection_string();
+        let client = connect_pg(&connstr, PG_CALL_TIMEOUT)
+            .await
+            .map_err(|e| Error::Postgres(format!("Connection failed: {e}")))?;
+        let mut rejected = Vec::new();
+        let statements = plan
+            .set
+            .iter()
+            .map(|(name, value)| {
+                let escaped = value.replace('\'', "''");
+                (name, format!("ALTER SYSTEM SET {name} TO '{escaped}'"))
+            })
+            .chain(
+                plan.reset
+                    .iter()
+                    .map(|name| (name, format!("ALTER SYSTEM RESET {name}"))),
+            );
+        for (name, sql) in statements {
+            match client.simple_query(&sql).await {
+                Ok(_) => {}
+                Err(crate::pg_conn::PgCallError::Pg(e)) if e.as_db_error().is_some() => {
+                    let reason = e.as_db_error().map(|db| db.message().to_owned());
+                    rejected.push((name.clone(), reason.unwrap_or_default()));
+                }
+                Err(e) => {
+                    return Err(Error::Postgres(format!(
+                        "ALTER SYSTEM for {name} failed: {e}"
+                    )));
+                }
+            }
+        }
+        Self::first_value(&client, "SELECT pg_reload_conf()::text").await?;
+        Ok(rejected)
+    }
+
     /// The value PostgreSQL is currently using for
     /// `synchronous_standby_names`, exactly as `SHOW` returns it (verbatim:
     /// no case change, no whitespace or quote normalisation; empty when

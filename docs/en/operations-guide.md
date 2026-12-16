@@ -100,6 +100,7 @@ Health checks (`/primary`, `/replica`, `/health`, `/liveness`, `/standby-leader`
 | `not_found` | 404 | Unknown route |
 | `method_not_allowed` | 405 | The route does not accept this method |
 | `invalid_config` | 400 | `PUT` / `PATCH /config` body cannot be applied as a configuration |
+| `pg_parameter_rejected` | 400 | `PUT` / `PATCH /config` adds or changes a `postgresql.parameters` entry with an invalid name, or one that pg-ha manages itself |
 | `lease_timing_rejected` | 400 | The `ttl` / `loop_wait` / `retry_timeout` change breaks the lease-timing constraint |
 | `stored_config_invalid` | 409 on `PATCH /config`, 500 on `GET /config` | The `/config` document stored in the DCS is not a valid configuration (not JSON, or JSON that does not parse as a configuration, which `GET` used to pass through unchanged); repair it with `PUT /config` |
 | `command_rejected` | 409 | The HA loop refused the command (ineligible candidate, a switchover that names the current leader as the candidate, no leader, `POST /recovery` state changed, and so on). A refused `POST /recovery` has the recovery assessment (the `GET /recovery` shape) in `details` |
@@ -577,10 +578,12 @@ curl -u admin:secret -X PUT http://localhost:8008/config \
 |---------|---------|------|
 | HA parameters | Applied immediately on the next cycle | `loop_wait`, `ttl`, `pause` |
 | Synchronous-replication parameters | On the primary's next cycle: change PG and write DCS `/sync` (two phases) | `synchronous_mode`, `synchronous_mode_strict`, `synchronous_node_count`, `maximum_lag_on_syncnode` |
-| PG reload parameters | `pg_ctl reload` runs automatically | `work_mem`, `effective_cache_size` |
-| PG restart parameters | Set the `pending_restart` flag; do not restart automatically | `max_connections`, `shared_buffers`, `wal_level`, `max_wal_senders` |
+| PG reload parameters | Each node writes the value with `ALTER SYSTEM SET` (into `postgresql.auto.conf`) and reloads the configuration | `work_mem`, `effective_cache_size`, `checkpoint_timeout` |
+| PG restart parameters | Written the same way, and the `pending_restart` flag is set; PostgreSQL does not restart automatically | `max_connections`, `shared_buffers`, `wal_level`, `max_wal_senders` |
 | `failsafe_mode` | Kept for backward compatibility, but a **no-op** (failsafe does not apply under RaftDcs) | See [TODO #4](TODO.md) |
 | `standby_cluster` | Next cycle: the node holding the lock switches to following the remote | See "Standby cluster" below |
+
+`postgresql.parameters` in `/config` applies to every node, each one writing its own PostgreSQL, and wins over the same name in the node's `pg-ha.yml`. A name removed from `/config` (`null`) is reset on every node, so it returns to the value in `pg-ha.yml` or the PostgreSQL default. A node whose PostgreSQL is not running applies the parameters once it runs again. PostgreSQL checks each value itself: a value it rejects is not applied and is logged as an ERROR on that node, and the other parameters are still applied. `PUT` and `PATCH /config` answer `400 pg_parameter_rejected` and write nothing when an added or changed entry is not a valid parameter name, or is a setting pg-ha manages on each node: `listen_addresses`, `port`, `hot_standby`, `primary_conninfo`, `primary_slot_name`, `synchronous_standby_names`, `data_directory`, `config_file`, `hba_file`, `ident_file`, `unix_socket_directories`. A key removed from `ttl`, `loop_wait` or `retry_timeout` returns to the value in the node's own `pg-ha.yml`.
 
 For a parameter that requires a restart, run this by hand:
 
