@@ -3,6 +3,7 @@ mod candidate_selection_tests;
 mod failover_and_peer_tests;
 mod follow_gate_tests;
 mod lease_and_start_tests;
+mod pg_parameters_tests;
 mod promote_and_history_tests;
 mod quorum_vote_tests;
 mod quorum_win_tests;

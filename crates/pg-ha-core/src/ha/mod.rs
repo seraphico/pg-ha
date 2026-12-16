@@ -126,6 +126,13 @@ pub struct Ha {
 
     // ─── Dynamic configuration ───
     dynamic_config_state: DynamicConfigState,
+    /// `ttl`, `loop_wait` and `retry_timeout` from the node's own
+    /// configuration file: what a key removed from `/config` goes back to.
+    static_timing: crate::config::LeaseTiming,
+    /// The `/config` `postgresql.parameters` this process has put into
+    /// PostgreSQL (`None` before the first apply). The next apply sends only
+    /// the difference to the desired parameters.
+    applied_pg_params: Option<std::collections::HashMap<String, String>>,
 
     // ─── Command channel ───
     cmd_rx: mpsc::Receiver<(ManagementCommand, mpsc::Sender<CommandResponse>)>,
@@ -261,6 +268,7 @@ impl Ha {
         let (cmd_tx, cmd_rx) = mpsc::channel(16);
         let watchdog = crate::watchdog::Watchdog::new(config.watchdog.clone());
         let local_wal: Arc<dyn LiveWalProbe> = Arc::new(postgresql.live_wal_probe());
+        let static_timing = config.lease_timing();
         let ha = Self {
             config,
             dcs,
@@ -269,6 +277,8 @@ impl Ha {
             is_leader: false,
             is_paused: false,
             dynamic_config_state: DynamicConfigState::new(),
+            static_timing,
+            applied_pg_params: None,
             cmd_rx,
             pending_switchover: None,
             start_fail_count: 0,
@@ -1414,36 +1424,52 @@ impl Ha {
             .dynamic_config_state
             .apply_new_config(new_config.clone());
 
-        if !changes.has_changes() {
-            return;
-        }
-
         // Apply HA parameter changes immediately. Lock TTL and DCS write
         // timeout live in the DCS adapter: keep them aligned with the lease
-        // (which uses dcs.ttl()), not only the HA memory copy.
+        // (which uses dcs.ttl()), not only the HA memory copy. A key that was
+        // removed from /config goes back to this node's own configuration.
         if changes.ha_params_changed {
-            if let Some(lw) = new_config.loop_wait {
-                self.config.loop_wait = lw;
-            }
-            if let Some(ttl) = new_config.ttl {
-                self.config.ttl = ttl;
-            }
-            if let Some(rt) = new_config.retry_timeout {
-                self.config.retry_timeout = rt;
-            }
+            let timing = new_config.lease_timing(self.static_timing);
+            self.config.loop_wait = timing.loop_wait;
+            self.config.ttl = timing.ttl;
+            self.config.retry_timeout = timing.retry_timeout;
             self.dcs
                 .set_lock_timing(self.config.ttl, self.config.retry_timeout);
         }
 
-        // Apply PG reload-only parameter changes via pg_ctl reload
-        if changes.needs_reload() && self.postgresql.is_running() {
-            info!(
-                params = ?changes.pg_reload_params.keys().collect::<Vec<_>>(),
-                "Applying PG parameter changes via reload"
-            );
-            if let Err(e) = self.postgresql.reload().await {
-                warn!("pg_ctl reload failed: {e}");
+        self.apply_pg_parameters(&new_config).await;
+    }
+
+    /// Make PostgreSQL's settings match `/config` `postgresql.parameters`
+    /// (see [`Postgresql::apply_parameters`]). Runs every cycle but does
+    /// nothing while this process has already applied the same parameters; a
+    /// PostgreSQL that is not running, or does not answer, is retried next
+    /// cycle. A value PostgreSQL rejects is logged once and not retried.
+    async fn apply_pg_parameters(&mut self, config: &GlobalConfig) {
+        let desired = crate::dynamic_config::pg_parameters(config);
+        let plan = crate::dynamic_config::plan_pg_params(self.applied_pg_params.as_ref(), &desired);
+        if plan.is_empty() {
+            self.applied_pg_params.get_or_insert(desired);
+            return;
+        }
+        if !self.postgresql.is_running() {
+            return;
+        }
+        info!(
+            set = ?plan.set.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+            reset = ?plan.reset,
+            "Applying PostgreSQL parameters from /config"
+        );
+        match self.postgresql.apply_parameters(&plan).await {
+            Ok(rejected) => {
+                for (name, reason) in &rejected {
+                    error!(
+                        "PostgreSQL rejected /config parameter '{name}': {reason}; it is not applied (fix it with PATCH /config)"
+                    );
+                }
+                self.applied_pg_params = Some(desired);
             }
+            Err(e) => warn!("Applying /config postgresql.parameters failed, will retry: {e}"),
         }
     }
 

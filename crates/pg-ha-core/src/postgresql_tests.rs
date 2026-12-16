@@ -1461,11 +1461,11 @@ fn test_all_methods_follow_same_preservation_pattern() {
     }
     let postgresql = production(include_str!("postgresql.rs"));
     let bootstrap = production(include_str!("bootstrap.rs"));
-    // The ten connect sites of postgresql.rs and the one of bootstrap.rs,
+    // The eleven connect sites of postgresql.rs and the one of bootstrap.rs,
     // each passing the bound of its call.
     assert_eq!(
         postgresql.matches("connect_pg(&connstr, ").count(),
-        10,
+        11,
         "postgresql.rs: every PostgreSQL call opens its connection with connect_pg and a limit"
     );
     assert_eq!(

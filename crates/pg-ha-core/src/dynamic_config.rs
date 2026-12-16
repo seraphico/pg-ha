@@ -155,6 +155,130 @@ pub fn classify_pg_param(name: &str) -> PgParamClassification {
     }
 }
 
+/// PostgreSQL settings pg-ha owns. They are node-local (`port`,
+/// `listen_addresses`, the data and config file locations) or written by pg-ha
+/// itself (replication source, synchronous standbys, `hot_standby`), so the
+/// cluster-wide `/config` must not set them.
+const PG_HA_OWNED_PARAMS: &[&str] = &[
+    "listen_addresses",
+    "port",
+    "hot_standby",
+    "primary_conninfo",
+    "primary_slot_name",
+    "synchronous_standby_names",
+    "data_directory",
+    "config_file",
+    "hba_file",
+    "ident_file",
+    "unix_socket_directories",
+];
+
+/// Why a `postgresql.parameters` entry cannot be applied, or None when it can.
+pub fn pg_parameter_problem(name: &str, value: &str) -> Option<String> {
+    if !valid_pg_parameter_name(name) {
+        return Some(format!(
+            "'{name}' is not a valid PostgreSQL parameter name (letters, digits and '_', with at most one '.')"
+        ));
+    }
+    let lower = name.to_ascii_lowercase();
+    if PG_HA_OWNED_PARAMS.contains(&lower.as_str()) {
+        return Some(format!(
+            "'{name}' is managed by pg-ha on each node and cannot be set in /config"
+        ));
+    }
+    if value.contains('\0') {
+        return Some(format!("the value of '{name}' contains a NUL byte"));
+    }
+    None
+}
+
+/// `name` or `extension.name`, each part an identifier. The name is placed
+/// into an `ALTER SYSTEM` statement, so nothing else may pass.
+fn valid_pg_parameter_name(name: &str) -> bool {
+    let mut parts = name.split('.');
+    let ident = |p: &str| {
+        let mut chars = p.chars();
+        chars
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(a), None, _) => ident(a),
+        (Some(a), Some(b), None) => ident(a) && ident(b),
+        _ => false,
+    }
+}
+
+/// The `postgresql.parameters` of `config` (empty when the section is absent).
+pub fn pg_parameters(config: &GlobalConfig) -> HashMap<String, String> {
+    config
+        .postgresql
+        .as_ref()
+        .map(|p| p.parameters.clone())
+        .unwrap_or_default()
+}
+
+/// The first parameter of `new` that is not in `current` (or has another
+/// value there) and cannot be applied. Entries that are already stored stay
+/// untouched, so a document written by an older version does not block an
+/// unrelated update.
+pub fn pg_parameter_rejection(current: &GlobalConfig, new: &GlobalConfig) -> Option<String> {
+    let old = pg_parameters(current);
+    let mut names: Vec<_> = pg_parameters(new).into_iter().collect();
+    names.sort();
+    names
+        .into_iter()
+        .filter(|(name, value)| old.get(name) != Some(value))
+        .find_map(|(name, value)| pg_parameter_problem(&name, &value))
+}
+
+/// What to run on PostgreSQL so that its settings match the desired
+/// `/config` parameters.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PgParamPlan {
+    /// `ALTER SYSTEM SET name = value`, sorted by name
+    pub set: Vec<(String, String)>,
+    /// `ALTER SYSTEM RESET name`, sorted
+    pub reset: Vec<String>,
+}
+
+impl PgParamPlan {
+    pub fn is_empty(&self) -> bool {
+        self.set.is_empty() && self.reset.is_empty()
+    }
+}
+
+/// Plan the step from `applied` (what this process has already put into
+/// PostgreSQL; `None` before the first apply) to `desired`. Entries pg-ha
+/// cannot apply are left out (the API refuses them; an older stored document
+/// may still hold some). Names are compared in lower case, as PostgreSQL does.
+pub fn plan_pg_params(
+    applied: Option<&HashMap<String, String>>,
+    desired: &HashMap<String, String>,
+) -> PgParamPlan {
+    let lower = |m: &HashMap<String, String>| -> std::collections::BTreeMap<String, String> {
+        m.iter()
+            .filter(|(k, v)| pg_parameter_problem(k, v).is_none())
+            .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
+            .collect()
+    };
+    let want = lower(desired);
+    let have = applied.map(lower).unwrap_or_default();
+    PgParamPlan {
+        set: want
+            .iter()
+            .filter(|(k, v)| have.get(*k) != Some(*v))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+        reset: have
+            .keys()
+            .filter(|k| !want.contains_key(*k))
+            .cloned()
+            .collect(),
+    }
+}
+
 /// Detected changes between two GlobalConfig instances
 #[derive(Debug, Clone, Default)]
 pub struct ConfigChanges {

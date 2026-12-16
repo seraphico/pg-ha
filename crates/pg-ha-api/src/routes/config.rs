@@ -5,7 +5,9 @@ use serde_json::json;
 
 use super::error::{ApiError, ApiJson};
 use super::router_state::RouterState;
-use pg_ha_core::dynamic_config::{GlobalConfig, check_lease_timing_change, patch_config};
+use pg_ha_core::dynamic_config::{
+    GlobalConfig, check_lease_timing_change, patch_config, pg_parameter_rejection,
+};
 
 // ─────────────────── Config Endpoints ───────────────────
 
@@ -103,6 +105,9 @@ pub(crate) async fn put_config(
     if let Some(rejected) = reject_lease_timing(&state, &current_config, &config) {
         return rejected;
     }
+    if let Some(rejected) = reject_pg_parameters(&current_config, &config) {
+        return rejected;
+    }
     // Serialize and write to DCS
     let value = serde_json::to_string(&config).unwrap_or_default();
     match dcs.set_config_value(&value).await {
@@ -169,6 +174,9 @@ pub(crate) async fn patch_config_endpoint(
     if let Some(rejected) = reject_lease_timing(&state, &current_config, &patched) {
         return rejected;
     }
+    if let Some(rejected) = reject_pg_parameters(&current_config, &patched) {
+        return rejected;
+    }
     // Write back to DCS
     let value = serde_json::to_string(&patched).unwrap_or_default();
     match dcs.set_config_value(&value).await {
@@ -182,6 +190,24 @@ pub(crate) async fn patch_config_endpoint(
         Err(e) => ApiError::dcs_unavailable(format!("DCS write failed: {e}")).into_response(),
     }
 }
+/// 400 when the update adds or changes a `postgresql.parameters` entry that
+/// pg-ha cannot apply (a name that is not a PostgreSQL setting name, or a
+/// setting pg-ha manages itself). The update is not written.
+fn reject_pg_parameters(
+    current: &GlobalConfig,
+    new: &GlobalConfig,
+) -> Option<axum::response::Response> {
+    let problem = pg_parameter_rejection(current, new)?;
+    Some(
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "pg_parameter_rejected",
+            format!("Rejected, configuration not changed: {problem}"),
+        )
+        .into_response(),
+    )
+}
+
 /// 400 when the update changes `ttl` / `loop_wait` / `retry_timeout` to
 /// values that break `ttl >= loop_wait + retry_timeout + safety_margin` on
 /// this node. The update is not written.
