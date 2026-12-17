@@ -649,8 +649,19 @@ e2e_ro_port() { echo $((6431 + 2 * ${1#node})); }
 e2e_now() { perl -MTime::HiRes=time -e 'printf "%.2f\n", time'; }
 e2e_iso() { perl -MPOSIX -e 'print strftime("%Y-%m-%dT%H:%M:%SZ", gmtime(int($ARGV[0])))' "$1"; }
 e2e_alarm() { # <seconds> <command...>: run with a hard time limit (no coreutils timeout on macOS)
+    # The command runs in a child; after <seconds> the child gets SIGKILL and the call returns 137.
+    # An alarm inherited through exec is not enough: psql catches SIGALRM and keeps running.
     local secs="$1"; shift
-    perl -e 'alarm shift; exec @ARGV or exit 127' "$secs" "$@"
+    perl -e '
+        my $secs = shift;
+        my $pid = fork;
+        exit 127 unless defined $pid;
+        if (!$pid) { exec @ARGV or exit 127 }
+        local $SIG{ALRM} = sub { kill "KILL", $pid; waitpid $pid, 0; exit 137 };
+        alarm $secs;
+        waitpid $pid, 0;
+        exit($? & 127 ? 128 + ($? & 127) : $? >> 8);
+    ' "$secs" "$@"
 }
 e2e_running() { # <node>: container is running and not paused
     [ "$(docker inspect -f '{{.State.Running}} {{.State.Paused}}' "$(e2e_container "$1")" 2>/dev/null)" = "true false" ]
@@ -716,11 +727,14 @@ e2e_sampler_stop() { # <stopfile>
 # Each ack also records inet_server_addr() of the backend that served the insert,
 # so a later check can tell which node accepted the write ("-" when PostgreSQL
 # reported no address, e.g. a Unix socket).
-# Files in <dir>: writer.stop (create to stop), acked.ids, acked.times ("<ts> <id> <backend address>"), rejected.log.
+# Each ack also records when the INSERT was sent, so a reply that a freeze held back can be told
+# from a request made after the freeze.
+# Files in <dir>: writer.stop (create to stop), acked.ids, acked.times ("<ts> <id> <backend address> <sent ts>"), rejected.log.
 e2e_writer_loop() { # <dir> <table>
-    local dir="$1" table="$2" i=0 n=${#E2E_NODES[@]} port id rc out addr
+    local dir="$1" table="$2" i=0 n=${#E2E_NODES[@]} port id rc out addr sent
     while [ ! -f "$dir/writer.stop" ]; do
         port=$(e2e_rw_port "${E2E_NODES[$((i % n))]}")
+        sent=$(e2e_now)
         out=$(PGAPPNAME=soak PGPASSWORD="$PG_PASSWORD" PGCONNECT_TIMEOUT=3 e2e_alarm 15 psql -X -v ON_ERROR_STOP=1 \
             -h localhost -p "$port" -U "$PG_USER" -d postgres -qAtc "insert into $table default values returning id, inet_server_addr()" 2>"$dir/writer.err")
         rc=$?
@@ -728,7 +742,7 @@ e2e_writer_loop() { # <dir> <table>
         [ "$addr" = "$out" ] && addr=""
         if [ "$rc" = 0 ] && [ ! -s "$dir/writer.err" ] && [ -n "$id" ]; then
             echo "$id" >> "$dir/acked.ids"
-            echo "$(e2e_now) $id ${addr:--}" >> "$dir/acked.times"
+            echo "$(e2e_now) $id ${addr:--} $sent" >> "$dir/acked.times"
         else
             echo "$(e2e_now) port=$port rc=$rc id=${id:-none} $(head -c 200 "$dir/writer.err" | tr '\n\t' '  ')" >> "$dir/rejected.log"
             i=$((i + 1))
