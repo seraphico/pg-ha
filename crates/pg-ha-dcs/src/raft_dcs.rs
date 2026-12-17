@@ -702,6 +702,31 @@ impl RaftDcs {
         bounded_write(self.write_timeout(), self.propose_unbounded(request)).await
     }
 
+    /// The leader-lock renewal: a set with `prev_value` = this node (CAS, only
+    /// the holder can renew).
+    fn renewal_request(&self) -> Request {
+        Request::Set {
+            key: self.leader_path(),
+            value: self.node_name.clone(),
+            ttl: Some(self.lock_ttl()),
+            prev_exist: None,
+            prev_value: Some(self.node_name.clone()),
+            prev_version: None,
+            now: current_millis(),
+        }
+    }
+
+    /// Whether a renewal's answer means the lock is still ours.
+    fn renewal_landed(&self, response: Response) -> bool {
+        match response {
+            Response::Ok { .. } => true,
+            Response::NotChanged => {
+                error!(node = %self.node_name, "Failed to renew leader lock — lost leadership");
+                false
+            }
+        }
+    }
+
     /// The retry loop behind `propose`. A write that did not reach a Raft
     /// leader (no leader known, the old leader's port refused the connection,
     /// or it answered `ForwardToLeader`) is repeated every
@@ -784,7 +809,33 @@ impl RaftDcs {
             }
             None => return Attempt::NotApplied("Cannot find Raft leader address".into()),
         };
-        // POST the request to leader's /raft/client-write endpoint
+        let exchange = self.post_client_write(leader_id, leader_addr, request);
+        if !repeat_is_harmless(request) {
+            return exchange.await;
+        }
+        // A leader that died does not answer, and the request waits on a
+        // connection nobody will close (a SIGKILLed container's address is
+        // gone, so there is no reset). A write that is safe to repeat (the
+        // lock renewal among them) stops waiting as soon as this node's Raft
+        // metrics no longer name that leader, and the retry loop sends it to
+        // whoever leads now. Other writes keep waiting as before: abandoning
+        // them would turn a slow answer into a failure.
+        tokio::select! {
+            attempt = exchange => attempt,
+            () = leader_changed(self.raft.metrics(), leader_id) => Attempt::Unknown(Error::Dcs(format!(
+                "Forward to leader abandoned: Raft leader {leader_id} is no longer the leader this node sees"
+            ))),
+        }
+    }
+
+    /// POST `request` to the leader's `/raft/client-write` and classify the
+    /// answer.
+    async fn post_client_write(
+        &self,
+        leader_id: NodeId,
+        leader_addr: String,
+        request: &Request,
+    ) -> Attempt {
         let url = format!("{leader_addr}/raft/client-write");
         let req = crate::network::with_identity_headers(
             self.http_client.post(&url),
@@ -837,6 +888,32 @@ impl RaftDcs {
                 Attempt::Unknown(err)
             }
         }
+    }
+}
+/// Resolves once `metrics` no longer name `leader` as the current Raft leader
+/// (a new election started or another node won). Never resolves while they
+/// do, or when the metrics channel is closed.
+async fn leader_changed<T>(mut metrics: tokio::sync::watch::Receiver<T>, leader: NodeId)
+where
+    T: CurrentLeader,
+{
+    loop {
+        if metrics.borrow_and_update().current_leader() != Some(leader) {
+            return;
+        }
+        if metrics.changed().await.is_err() {
+            return std::future::pending().await;
+        }
+    }
+}
+/// The current Raft leader named by a metrics value (a trait so the wait above
+/// can be tested without a Raft node).
+trait CurrentLeader {
+    fn current_leader(&self) -> Option<NodeId>;
+}
+impl CurrentLeader for openraft::RaftMetrics<NodeId, openraft::BasicNode> {
+    fn current_leader(&self) -> Option<NodeId> {
+        self.current_leader
     }
 }
 /// Rate limit of the forwarded-write refusals of a removed node.
@@ -1452,24 +1529,22 @@ impl DcsAdapter for RaftDcs {
     }
 
     async fn update_leader(&self, _leader: &Leader) -> Result<bool> {
-        // Renew: set with prevValue=self.node_name (CAS — only current leader can renew)
-        let request = Request::Set {
-            key: self.leader_path(),
-            value: self.node_name.clone(),
-            ttl: Some(self.lock_ttl()),
-            prev_exist: None,
-            prev_value: Some(self.node_name.clone()),
-            prev_version: None,
-            now: current_millis(),
-        };
+        let response = self.propose(self.renewal_request()).await?;
+        Ok(self.renewal_landed(response))
+    }
 
-        match self.propose(request).await? {
-            Response::Ok { .. } => Ok(true),
-            Response::NotChanged => {
-                error!(node = %self.node_name, "Failed to renew leader lock — lost leadership");
-                Ok(false)
-            }
-        }
+    async fn update_leader_within(
+        &self,
+        _leader: &Leader,
+        limit: std::time::Duration,
+    ) -> Result<bool> {
+        let response = bounded_write_for(
+            limit,
+            "the rest of the leader lease",
+            self.propose_unbounded(self.renewal_request()),
+        )
+        .await?;
+        Ok(self.renewal_landed(response))
     }
 
     async fn delete_leader(&self, _leader: &Leader) -> Result<bool> {
@@ -1830,15 +1905,23 @@ async fn bounded_write<F>(limit: std::time::Duration, write: F) -> Result<Respon
 where
     F: std::future::Future<Output = Result<Response>>,
 {
+    bounded_write_for(limit, "retry_timeout", write).await
+}
+
+/// `bounded_write` with the name of the bound in the log and the error.
+async fn bounded_write_for<F>(limit: std::time::Duration, bound: &str, write: F) -> Result<Response>
+where
+    F: std::future::Future<Output = Result<Response>>,
+{
     match tokio::time::timeout(limit, write).await {
         Ok(result) => result,
         Err(_) => {
             warn!(
-                "DCS write timed out after {}s (retry_timeout); treating it as failed",
+                "DCS write timed out after {}s ({bound}); treating it as failed",
                 limit.as_secs()
             );
             Err(Error::Timeout(format!(
-                "DCS write did not complete within {}s (retry_timeout)",
+                "DCS write did not complete within {}s ({bound})",
                 limit.as_secs()
             )))
         }
@@ -2409,6 +2492,62 @@ mod tests {
             "{elapsed:?}"
         );
     }
+    /// The Raft leader dies and the lock holder (a follower) renews at once.
+    /// With retry_timeout 1 s, shorter than any Raft election here, a plain
+    /// renewal times out; given the rest of the lease it waits for the new
+    /// Raft leader and keeps the lock.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_renewal_given_the_lease_outlasts_a_raft_election() {
+        use std::time::Duration;
+        let (nodes, servers) = three_node_cluster(1).await;
+        let l = raft_leader_index(&nodes).await;
+        let f = (l + 1) % 3;
+        assert!(nodes[f].attempt_to_acquire_leader().await.unwrap());
+        let lock = Leader {
+            name: nodes[f].node_name.clone(),
+            version: 0,
+        };
+        kill(&nodes, &servers, l).await;
+        let plain = nodes[f].update_leader(&lock).await;
+        assert!(matches!(plain, Err(Error::Timeout(_))), "{plain:?}");
+        let start = std::time::Instant::now();
+        let renewed = nodes[f]
+            .update_leader_within(&lock, Duration::from_secs(20))
+            .await;
+        let elapsed = start.elapsed();
+        assert!(matches!(renewed, Ok(true)), "{renewed:?} after {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(20), "{elapsed:?}");
+    }
+    /// The limit replaces retry_timeout for this write: with no Raft leader
+    /// it ends at the limit, and says which bound it hit.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_renewal_given_the_lease_still_ends_at_the_limit() {
+        use std::time::Duration;
+        let (nodes, servers) = three_node_cluster(1).await;
+        let l = raft_leader_index(&nodes).await;
+        let f = (l + 1) % 3;
+        assert!(nodes[f].attempt_to_acquire_leader().await.unwrap());
+        let lock = Leader {
+            name: nodes[f].node_name.clone(),
+            version: 0,
+        };
+        for i in 0..3 {
+            if i != f {
+                kill(&nodes, &servers, i).await;
+            }
+        }
+        let start = std::time::Instant::now();
+        let renewed = nodes[f]
+            .update_leader_within(&lock, Duration::from_secs(3))
+            .await;
+        let elapsed = start.elapsed();
+        assert!(
+            matches!(renewed, Err(Error::Timeout(ref m)) if m.contains("the rest of the leader lease")),
+            "{renewed:?}"
+        );
+        assert!(elapsed >= Duration::from_secs(3), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(4), "{elapsed:?}");
+    }
     /// Acquire does retry when the write definitely did not reach a leader.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn acquire_waits_for_a_new_raft_leader() {
@@ -2444,6 +2583,54 @@ mod tests {
             prev_version,
             now: 1,
         }
+    }
+    /// Stand-in for the Raft metrics: only the current leader matters.
+    #[derive(Clone)]
+    struct SeenLeader(Option<NodeId>);
+    impl CurrentLeader for SeenLeader {
+        fn current_leader(&self) -> Option<NodeId> {
+            self.0
+        }
+    }
+    #[tokio::test(start_paused = true)]
+    async fn leader_changed_waits_while_the_same_leader_is_named() {
+        let (tx, rx) = tokio::sync::watch::channel(SeenLeader(Some(3)));
+        let wait = tokio::spawn(leader_changed(rx, 3));
+        // Other metrics updates that keep the leader do not end the wait.
+        tx.send(SeenLeader(Some(3))).unwrap();
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        assert!(!wait.is_finished());
+        // The election that follows a dead leader: no leader known.
+        tx.send(SeenLeader(None)).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), wait)
+            .await
+            .expect("ends when the leader is no longer named")
+            .unwrap();
+    }
+    #[tokio::test(start_paused = true)]
+    async fn leader_changed_ends_at_once_for_another_leader() {
+        let (_tx, rx) = tokio::sync::watch::channel(SeenLeader(Some(2)));
+        tokio::time::timeout(std::time::Duration::from_millis(1), leader_changed(rx, 3))
+            .await
+            .expect("already another leader");
+        let (tx, rx) = tokio::sync::watch::channel(SeenLeader(Some(3)));
+        let wait = tokio::spawn(leader_changed(rx, 3));
+        tx.send(SeenLeader(Some(1))).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), wait)
+            .await
+            .expect("a new leader was elected")
+            .unwrap();
+    }
+    #[tokio::test(start_paused = true)]
+    async fn leader_changed_never_ends_on_a_closed_channel() {
+        let (tx, rx) = tokio::sync::watch::channel(SeenLeader(Some(3)));
+        drop(tx);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(60), leader_changed(rx, 3))
+                .await
+                .is_err(),
+            "a closed channel says nothing about the leader"
+        );
     }
     #[test]
     fn repeat_is_harmless_only_for_idempotent_sets() {

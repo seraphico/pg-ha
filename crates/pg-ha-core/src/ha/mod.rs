@@ -544,7 +544,10 @@ impl Ha {
             }
             let leader = self.cluster.leader.as_ref().unwrap().clone();
             let anchor = LeaseAnchor::now();
-            let renewed = self.dcs.update_leader(&leader).await;
+            let renewed = self
+                .dcs
+                .update_leader_within(&leader, self.renewal_limit())
+                .await;
             if !matches!(renewed, Ok(true)) {
                 self.set_leader_lease(None);
             }

@@ -169,7 +169,7 @@ fn test_shipped_timings_satisfy_lease_requirement() {
         }
     );
     assert!(defaults.violation().is_none());
-    // docker/entrypoint.sh and test-config.yml: 15 >= 5 + 5 + 5
+    // test-config.yml: 15 >= 5 + 5 + 5 (docker/entrypoint.sh uses ttl 20)
     let docker = LeaseTiming {
         ttl: 15,
         loop_wait: 5,

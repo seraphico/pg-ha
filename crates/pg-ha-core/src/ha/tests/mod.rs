@@ -9,6 +9,7 @@ mod quorum_vote_tests;
 mod quorum_win_tests;
 mod recampaign_tests;
 mod rejoin_and_shutdown_tests;
+mod renewal_limit_tests;
 mod restartpoint_wiring_tests;
 mod stop_bounded_tests;
 use super::*;
@@ -64,6 +65,8 @@ struct MockDcs {
     hang_leader_writes: std::sync::atomic::AtomicBool,
     /// How long each leader-lock write takes before it answers.
     leader_write_delay: Mutex<std::time::Duration>,
+    /// The `limit` of every `update_leader_within` call, in order.
+    renewal_limits: Mutex<Vec<std::time::Duration>>,
     /// `ttl()`: the TTL written into the lock.
     lock_ttl: std::sync::atomic::AtomicU64,
     /// Number of `update_leader` calls (lock renewals), whatever they return.
@@ -99,6 +102,7 @@ impl MockDcs {
             last_member_data: Mutex::new(None),
             hang_leader_writes: std::sync::atomic::AtomicBool::new(false),
             leader_write_delay: Mutex::new(std::time::Duration::ZERO),
+            renewal_limits: Mutex::new(Vec::new()),
             lock_ttl: std::sync::atomic::AtomicU64::new(30),
             leader_renewals: std::sync::atomic::AtomicUsize::new(0),
             touch_count: std::sync::atomic::AtomicUsize::new(0),
@@ -134,6 +138,7 @@ impl MockDcs {
             last_member_data: Mutex::new(None),
             hang_leader_writes: std::sync::atomic::AtomicBool::new(false),
             leader_write_delay: Mutex::new(std::time::Duration::ZERO),
+            renewal_limits: Mutex::new(Vec::new()),
             lock_ttl: std::sync::atomic::AtomicU64::new(30),
             leader_renewals: std::sync::atomic::AtomicUsize::new(0),
             touch_count: std::sync::atomic::AtomicUsize::new(0),
@@ -268,6 +273,15 @@ impl DcsAdapter for MockDcs {
         self.leader_writes_fail()?;
         let held = self.leader_held_by.lock().unwrap();
         Ok(held.as_deref() == Some(leader.name.as_str()))
+    }
+
+    async fn update_leader_within(
+        &self,
+        leader: &Leader,
+        limit: std::time::Duration,
+    ) -> Result<bool> {
+        self.renewal_limits.lock().unwrap().push(limit);
+        self.update_leader(leader).await
     }
 
     async fn delete_leader(&self, _leader: &Leader) -> Result<bool> {

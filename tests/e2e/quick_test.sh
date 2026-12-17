@@ -58,8 +58,8 @@ check "$LW" "10" "config visible on replica"
 curl "${CURL_OPTS[@]}" "${REST_AUTH[@]}" -X PATCH $SCHEME://localhost:$PRIMARY_PORT/config -H "Content-Type: application/json" \
   -d '{"loop_wait":null}' > /dev/null
 sleep 1
-# Remove loop_wait (not ttl): dropping ttl back to 15 with loop_wait=10 is rightly
-# rejected by the ttl >= loop_wait + retry_timeout + safety_margin check.
+# Remove loop_wait (not ttl): removing ttl while loop_wait=10 would leave
+# ttl = loop_wait + retry_timeout + safety_margin with no slack at all.
 HAS_TTL=$(curl "${CURL_OPTS[@]}" "${REST_AUTH[@]}" $SCHEME://localhost:$PRIMARY_PORT/config | python3 -c "import sys,json; print(json.load(sys.stdin).get('loop_wait', 'missing'))")
 check "$HAS_TTL" "None" "PATCH null removes key (shown as null)"
 echo ""
