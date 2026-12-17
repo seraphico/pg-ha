@@ -100,6 +100,7 @@ curl -s http://localhost:8008/node | jq .
 | `not_found` | 404 | 未知路由 |
 | `method_not_allowed` | 405 | 该路由不接受这个方法 |
 | `invalid_config` | 400 | `PUT` / `PATCH /config` 的内容不能作为配置使用 |
+| `pg_parameter_rejected` | 400 | `PUT` / `PATCH /config` 新增或修改的 `postgresql.parameters` 条目名字不合法，或是 pg-ha 自己管理的设置 |
 | `lease_timing_rejected` | 400 | 对 `ttl` / `loop_wait` / `retry_timeout` 的修改违反租约时间约束 |
 | `stored_config_invalid` | `PATCH /config` 为 409，`GET /config` 为 500 | DCS 里存的 `/config` 文档不是合法配置（不是 JSON，或是 JSON 但解析不成配置，`GET` 以前会原样返回这种文档）；用 `PUT /config` 修复 |
 | `command_rejected` | 409 | HA 循环拒绝了命令（候选不合格、switchover 把当前 leader 指定为候选、没有 leader、`POST /recovery` 时状态已变等）。被拒绝的 `POST /recovery` 在 `details` 里带恢复评估（与 `GET /recovery` 同形状） |
@@ -576,10 +577,12 @@ curl -u admin:secret -X PUT http://localhost:8008/config \
 |---------|---------|------|
 | HA 参数 | 下一 cycle 立即应用 | `loop_wait`, `ttl`, `pause` |
 | 同步复制参数 | Primary 下一 cycle：改 PG + 写 DCS `/sync`（两阶段） | `synchronous_mode`, `synchronous_mode_strict`, `synchronous_node_count`, `maximum_lag_on_syncnode` |
-| PG reload 参数 | 自动执行 `pg_ctl reload` | `work_mem`, `effective_cache_size` |
-| PG restart 参数 | 设置 `pending_restart` 标志，不自动重启 | `max_connections`, `shared_buffers`, `wal_level`, `max_wal_senders` |
+| PG reload 参数 | 每个节点用 `ALTER SYSTEM SET` 写入（落到 `postgresql.auto.conf`）并重新加载配置 | `work_mem`, `effective_cache_size`, `checkpoint_timeout` |
+| PG restart 参数 | 同样写入，并设置 `pending_restart` 标志；不自动重启 PostgreSQL | `max_connections`, `shared_buffers`, `wal_level`, `max_wal_senders` |
 | `failsafe_mode` | 向后兼容保留但为 **no-op**（RaftDcs 下 failsafe 不适用） | 见 [TODO #4](TODO.md) |
 | `standby_cluster` | 下一 cycle：持锁节点改为跟随远端 | 见下文「Standby cluster」 |
+
+`/config` 里的 `postgresql.parameters` 对每个节点生效，由各节点写入自己的 PostgreSQL，并覆盖该节点 `pg-ha.yml` 里的同名参数。从 `/config` 删除的参数（设为 `null`）会在每个节点上 reset，回到 `pg-ha.yml` 里的值或 PostgreSQL 默认值。PostgreSQL 没有运行的节点，等它重新运行后再写入。每个值由 PostgreSQL 自己校验：被拒绝的值不生效，并在该节点记一条 ERROR，其余参数照常生效。新增或修改的条目如果名字不是合法的参数名，或者是 pg-ha 在每个节点上自己管理的设置（`listen_addresses`、`port`、`hot_standby`、`primary_conninfo`、`primary_slot_name`、`synchronous_standby_names`、`data_directory`、`config_file`、`hba_file`、`ident_file`、`unix_socket_directories`），`PUT` 和 `PATCH /config` 返回 `400 pg_parameter_rejected`，什么也不写。从 `ttl`、`loop_wait`、`retry_timeout` 中删除的键，回到该节点自己 `pg-ha.yml` 里的值。
 
 对于需要 restart 的参数，需手动执行：
 
@@ -597,7 +600,9 @@ PostgreSQL 停止并重新启动之后才回复（HTTP 200，`{"message": "Postg
 ttl >= loop_wait + retry_timeout + watchdog.safety_margin，且 retry_timeout >= 1
 ```
 
-原因：锁持有者在最后一次续锁**开始前**的时刻 + `ttl` − `safety_margin` 秒内没有再次续锁成功，就自己停掉 PostgreSQL（leader 租约，见 [invariants.md](invariants.md) 1a「leader 租约」）；健康的主库要在这段时间里完成一轮 HA 周期（`loop_wait`）和一次续锁写（每次 DCS 写最多等 `retry_timeout` 秒，其中包含等待新的 Raft leader）。默认值 30 ≥ 10 + 10 + 5，docker 开发集群 15 ≥ 5 + 5 + 5。
+原因：锁持有者在最后一次续锁**开始前**的时刻 + `ttl` − `safety_margin` 秒内没有再次续锁成功，就自己停掉 PostgreSQL（leader 租约，见 [invariants.md](invariants.md) 1a「leader 租约」）；健康的主库要在这段时间里完成一轮 HA 周期（`loop_wait`）和一次续锁写（每次 DCS 写最多等 `retry_timeout` 秒，其中包含等待新的 Raft leader）。唯一的例外是锁持有者的续锁：租约有效期间，它可以一直等到租约剩余时间用完（至少 `retry_timeout`）。所以续锁在等一次 Raft 选主时（Raft 集群的 leader 所在节点故障后，这可能要好几秒，比较短的 `retry_timeout` 罩不住）会保住锁，不会让主库降级。如果先到的是租约到期，PostgreSQL 照旧被围栏。默认值 30 ≥ 10 + 10 + 5，docker 开发集群 20 ≥ 5 + 5 + 5。
+
+`ttl − safety_margin − loop_wait` 最好保持在大约 10 秒以上（默认值是 15，开发集群是 10）。这大致是锁持有者开始续锁时还剩的租约；而内嵌 Raft 集群的 leader 所在节点故障后，集群可能好几秒没有 Raft leader（其余节点在它最后一次心跳后的 3 秒内拒绝投票，之后再等各自 1.5 到 3 秒的选举超时，两个节点同时参选时更久）。小于这个值时，主库可能在这次选主期间降级，尽管它自身没有任何问题。
 
 - 静态配置（`pg-ha.yml`、环境变量覆盖、`bootstrap.dcs`）不满足时 pg-ha 拒绝启动，`--validate-config` 同样报错：
   ```text
@@ -611,12 +616,12 @@ ttl >= loop_wait + retry_timeout + watchdog.safety_margin，且 retry_timeout >=
   动态配置里没有的项按接收请求的节点的静态值计算；`safety_margin` 只有静态值。不改这三项的请求不检查。
 - 动态修改 `ttl` / `retry_timeout` 会实时生效：写进锁的 TTL 与 DCS 写的超时都从原子变量读取，`PATCH` / `PUT /config` 通过校验后立即更新（`RaftDcs::set_lock_timing`）。无需重启。调大 `loop_wait` 前仍要确认约束 `ttl >= loop_wait + retry_timeout + safety_margin` 成立（否则返回 400、配置不写入）。
 
-**分区下的旧主**：锁持有者与多数派断开后，最晚在最后一次续锁开始后 `ttl − safety_margin` 秒停掉 PostgreSQL（默认 25 秒，docker 10 秒），不论 DCS 调用是否返回；多数派最早在 `ttl` 秒后抢锁。前提是节点间墙钟偏差小于 `safety_margin`。pause 下不围栏。相关日志：
+**分区下的旧主**：锁持有者与多数派断开后，最晚在最后一次续锁开始后 `ttl − safety_margin` 秒停掉 PostgreSQL（默认 25 秒，docker 15 秒），不论 DCS 调用是否返回；多数派最早在 `ttl` 秒后抢锁。前提是节点间墙钟偏差小于 `safety_margin`。pause 下不围栏。相关日志：
 
 | 日志 | 含义 |
 |------|------|
-| WARN `DCS write timed out after <n>s (retry_timeout); treating it as failed` | 一次 DCS 写在 `retry_timeout` 内没有完成（例如本节点是失去多数派的 Raft leader），按写失败处理。这次写之后仍可能提交，这是安全的（[invariants.md](invariants.md) 1a） |
-| DEBUG `DCS write retry <n>: ...`，INFO `DCS write succeeded after <n> retries in <ms> ms` | Raft leader 未知或已消失时，写每 250 毫秒重试。Raft leader 重启或停止期间，主库以前会记 `DCS error during lock renewal: ... Forward to leader failed` 并降级；现在新 leader 在 `retry_timeout` 内出现就保住锁，没出现时该错误照旧 |
+| WARN `DCS write timed out after <n>s (retry_timeout); treating it as failed`，锁持有者续锁时为 `(the rest of the leader lease)` | 一次 DCS 写在 `retry_timeout` 内没有完成（续锁：在租约剩余时间内没有完成）（例如本节点是失去多数派的 Raft leader），按写失败处理。这次写之后仍可能提交，这是安全的（[invariants.md](invariants.md) 1a） |
+| DEBUG `DCS write retry <n>: ...`，INFO `DCS write succeeded after <n> retries in <ms> ms` | Raft leader 未知或已消失时，写每 250 毫秒重试。Raft leader 重启或停止期间，主库以前会记 `DCS error during lock renewal: ... Forward to leader failed` 并降级；现在新 leader 在租约剩余时间内出现就保住锁，没出现时该错误照旧。转发给一个不再应答的 Raft leader（例如被冻结的节点）的续锁，不会一直等到上限：本节点一旦不再把它看作 Raft leader，就立刻重新发送 |
 | ERROR `Leader lease expired before the lock renewal completed; fencing PostgreSQL (immediate stop) without waiting for the DCS` | 租约到期，本轮 HA 周期被放弃，PostgreSQL 以 `immediate` 模式停库 |
 | ERROR `Leader lease expired before pg_ctl promote; fencing PostgreSQL (immediate stop)` / `Leader lease expired before reporting the leader role; fencing PostgreSQL (immediate stop)` | 续锁返回成功，但返回时租约已经到期（续锁写太慢），不 promote、不报告主库，按失去锁围栏 |
 | ERROR `Leader lease already expired at shutdown; skipping drain, CHECKPOINT and lock release, fencing PostgreSQL (immediate stop)` | 关停时租约已到期，直接围栏停库 |

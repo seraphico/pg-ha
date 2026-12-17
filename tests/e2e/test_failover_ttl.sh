@@ -251,7 +251,7 @@ test_normal_switchover_still_works() {
     fi
 }
 
-# The dev cluster's entrypoint default is ttl=15, and there is no
+# The dev cluster's entrypoint default is ttl=20, and there is no
 # docker-compose.override.yml bumping it to 60. Align the running cluster's ttl
 # to TTL up-front so the observable expiry window matches what this test
 # measures. The update must satisfy ttl >= loop_wait + retry_timeout +
@@ -281,7 +281,7 @@ test_normal_switchover_still_works
 # Restore the cluster's default ttl so later suites see a stock cluster.
 restore_url=$(get_primary || true)
 if [ -n "${restore_url:-}" ]; then
-    http_patch "$restore_url/config" '{"ttl": 15}' > /dev/null
+    http_patch "$restore_url/config" '{"ttl": 20}' > /dev/null
 fi
 
 print_results

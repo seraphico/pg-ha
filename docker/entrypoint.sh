@@ -22,11 +22,13 @@ PROXY_RO_PORT=${PG_HA_PROXY_RO_PORT:-6433}
 RAFT_SELF=${PG_HA_RAFT_SELF:-$(hostname):${RAFT_PORT}}
 RAFT_PARTNERS=${PG_HA_RAFT_PARTNERS:-}
 
-# Lease timing. Defaults keep the historical dev values; overridable via env so
-# tests can widen the window. Constraint: ttl >= loop_wait + retry_timeout +
-# watchdog.safety_margin (see config.rs).
+# Lease timing, shorter than the product defaults so dev failovers are quick;
+# overridable via env. Constraint: ttl >= loop_wait + retry_timeout +
+# watchdog.safety_margin (see config.rs). ttl 20 leaves the lock holder's
+# renewal about 10 s of lease (ttl - safety_margin - loop_wait), enough to wait
+# out a Raft election after the node that leads the Raft cluster fails.
 LOOP_WAIT=${PG_HA_LOOP_WAIT:-5}
-TTL=${PG_HA_TTL:-15}
+TTL=${PG_HA_TTL:-20}
 RETRY_TIMEOUT=${PG_HA_RETRY_TIMEOUT:-5}
 
 # Build partner_addrs YAML list

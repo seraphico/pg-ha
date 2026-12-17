@@ -33,6 +33,20 @@ pub trait DcsAdapter: Send + Sync {
 
     /// Renew the leader lock TTL using CAS (prevValue=self.name).
     async fn update_leader(&self, leader: &Leader) -> Result<bool>;
+    /// `update_leader`, but the write may take up to `limit` instead of the
+    /// adapter's own write timeout (`retry_timeout`). The lock holder passes
+    /// what is left of its lease: while the lease is valid a renewal that
+    /// waits for a new Raft leader is not given up, and the lease bounds it
+    /// (the HA cycle fences PostgreSQL when the lease expires). Adapters
+    /// without their own bound ignore `limit`.
+    async fn update_leader_within(
+        &self,
+        leader: &Leader,
+        limit: std::time::Duration,
+    ) -> Result<bool> {
+        let _ = limit;
+        self.update_leader(leader).await
+    }
 
     /// Voluntarily release the leader lock using CAS.
     async fn delete_leader(&self, leader: &Leader) -> Result<bool>;

@@ -83,8 +83,8 @@
 #   SOAK_NODES [3]             3 (docker-compose.yml) or 5 (docker-compose.5node.yml, started by hand)
 #   SYNC_MODE []               async|sync|quorum; empty keeps the cluster's current mode
 #   SOAK_FAULTS []             comma-separated subset of the fault names above
-#   SOAK_LONG_FREEZE [ttl+15]  seconds of a "longer than the lease" freeze (lease = ttl - safety margin = 10 s
-#                              with the dev cluster's ttl 15, so 30 s; 25 s with the product default ttl 30,
+#   SOAK_LONG_FREEZE [ttl+15]  seconds of a "longer than the lease" freeze (lease = ttl - safety margin = 15 s
+#                              with the dev cluster's ttl 20, so 35 s; 25 s with the product default ttl 30,
 #                              so 45 s; the lock itself expires after ttl seconds). The ttl is read from GET /config.
 #                              Set it only to override that.
 #   SOAK_SHORT_FREEZE [3]      seconds of the short SIGSTOP
@@ -114,9 +114,9 @@
 #                              data must come out INVALID. The real run's verdict is printed separately and
 #                              decides the exit code unless a defect was missed (exit 1).
 #                              SOAK_DURATION defaults to 3m.
-# Lease ttl: the dev cluster runs ttl 15 (entrypoint default), the product default is 30. To soak with the
+# Lease ttl: the dev cluster runs ttl 20 (entrypoint default), the product default is 30. To soak with the
 # default, start the cluster with `PG_HA_TTL=30 make up` (docker-compose.yml and docker-compose.5node.yml pass
-# PG_HA_TTL to the entrypoint; unset keeps 15). The soak reads the ttl from the cluster and prints it in the summary.
+# PG_HA_TTL to the entrypoint; unset keeps 20). The soak reads the ttl from the cluster and prints it in the summary.
 # Usage (--no-teardown is required: without it the runner ends with `docker compose down -v`
 # and deletes the cluster and its volumes):
 #   make up

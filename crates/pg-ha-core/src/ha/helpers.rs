@@ -395,6 +395,20 @@ impl Ha {
         self.publish_fence_deadline();
     }
 
+    /// How long the lock holder's renewal may take. With a valid lease it is
+    /// what is left of the lease, at least `retry_timeout`: a renewal that
+    /// waits for a new Raft leader is not given up while the lease still
+    /// covers this node, and the HA cycle fences PostgreSQL when the lease
+    /// expires (`run_cycle_bounded`). Without a lease, or in pause mode (no
+    /// lease fence, W1), it is `retry_timeout`, as for every other DCS write.
+    pub(super) fn renewal_limit(&self) -> std::time::Duration {
+        let retry = std::time::Duration::from_secs(self.config.retry_timeout.max(1));
+        match self.leader_lease {
+            Some(lease) if !self.is_paused => lease.remaining().max(retry),
+            _ => retry,
+        }
+    }
+
     /// Publish the deadline `run_cycle_bounded` races against: none while
     /// paused (W1).
     pub(super) fn publish_fence_deadline(&self) {

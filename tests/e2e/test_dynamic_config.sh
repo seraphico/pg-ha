@@ -246,7 +246,7 @@ test_restore_defaults() {
     local primary_url
     primary_url=$(get_primary)
     # PUT replaces the whole document: the max_connections set above goes away too
-    http_put "$primary_url/config" '{"loop_wait": 5, "ttl": 15}' > /dev/null
+    http_put "$primary_url/config" '{"loop_wait": 5, "ttl": 20}' > /dev/null
     sleep 3
     log_info "Defaults restored"
 }
