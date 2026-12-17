@@ -67,6 +67,9 @@
 #   - no sample in that window had two nodes answering /primary 200;
 #   - no write acknowledged in that window was served by the resumed node (the writer records the
 #     backend address with every ack; an ack whose backend cannot be matched to a node counts against it).
+#     One exception: an INSERT sent before the fault started whose id is on the final primary. The freeze
+#     held back only the reply; the commit was made before the freeze and reached the node that won (the
+#     writer records when each INSERT was sent). Such an ack after the resume is not counted.
 #   LIMITATION  not a pass, not an unknown failure: the cluster stayed without a primary and could not elect one
 #            (the documented quorum post-failover window, see below) and nothing else failed.
 # Exit code of this script run directly: 0 PASS, 1 FAIL, 2 usage, 3 INVALID, 4 LIMITATION. run_tests.sh maps any
@@ -621,12 +624,14 @@ soak_scan_overlap() {
         printf '%s %s\n' "$(tr -d '[:space:]' < "$f")" "$n" >> "$dir/ipmap.tmp"
     done
     touch "$dir/resumes.tsv"
+    if [ -f "$dir/final.sorted" ] && [ ! -f "$dir/final.standby" ]; then cp "$dir/final.sorted" "$dir/final.tmp"; else : > "$dir/final.tmp"; fi
     awk -v b="$SOAK_RESUME_WINDOW" -v wd="$SOAK_WATCHDOG" '
         function has(list, x,    a, i, k) { k = split(list, a, ","); for (i = 1; i <= k; i++) if (a[i] == x) return 1; return 0 }
         FILENAME == ARGV[1] {split($0, f, "\t"); n++; st[n] = f[4] + 0; idx[n] = f[1]; ty[n] = f[2]; tg[n] = f[3]; next}
         FILENAME == ARGV[2] {split($0, f, "\t"); res[f[1]] = f[4] + 0; next}
         FILENAME == ARGV[3] {ipn[$1] = $2; nip[$2] = $1; next}
-        FILENAME == ARGV[4] {na++; at[na] = $1 + 0; aa[na] = $3; next}
+        FILENAME == ARGV[4] {na++; at[na] = $1 + 0; aa[na] = $3; ai[na] = $2; sent[na] = $4; next}
+        FILENAME == ARGV[5] {fin[$1] = 1; next}
         $2 > 1 {a2++; a2t[a2] = $1 + 0; next}
         $3 > 1 {k++; ot[k] = $1 + 0; onw[k] = $3 + 0; oapi[k] = $4; opg[k] = $5}
         END {
@@ -654,14 +659,16 @@ soak_scan_overlap() {
                 R = res[idx[j]]; r = ""
                 for (i = 1; i <= a2; i++) if (a2t[i] >= R && a2t[i] <= R + b) {r = sprintf("two nodes answered /primary 200 at t=%.2f, inside the window of fault #%s %s", a2t[i], idx[j], ty[j]); break}
                 if (r == "") for (i = 1; i <= na; i++) if (at[i] >= R && at[i] <= R + b) {
+                    # the reply to an INSERT sent before the fault, committed on the winning side
+                    if (aa[i] == nip[tg[j]] && sent[i] != "" && sent[i] + 0 < st[j] && (ai[i] in fin)) continue
                     if (aa[i] == nip[tg[j]]) {r = sprintf("the old primary %s acknowledged a write at t=%.2f, inside the window of fault #%s %s", tg[j], at[i], idx[j], ty[j]); break}
                     if (!(aa[i] in ipn)) {r = sprintf("a write acknowledged at t=%.2f (backend address %s) cannot be matched to a node, inside the window of fault #%s %s", at[i], aa[i], idx[j], ty[j]); break}
                 }
                 if (r != "") printf "FAIL\t%.2f\ttwo writable PostgreSQLs on %s after the resume, %s\n", first[j], tg[j], r
                 else printf "KNOWN\t%s\t%s\t%s\t%.2f\t%.2f\t%d\t%.2f\n", idx[j], ty[j], tg[j], first[j], last[j], c[j], R
             }
-        }' "$dir/faults.tsv" "$dir/resumes.tsv" "$dir/ipmap.tmp" "$dir/acked.times" "$dir/samples.log"
-    rm -f "$dir/ipmap.tmp"
+        }' "$dir/faults.tsv" "$dir/resumes.tsv" "$dir/ipmap.tmp" "$dir/acked.times" "$dir/final.tmp" "$dir/samples.log"
+    rm -f "$dir/ipmap.tmp" "$dir/final.tmp"
 }
 # A cluster without a primary that cannot elect one (the quorum post-failover window; see the header).
 # soak_leaderless_scan <dir> prints one line per snapshot (under <dir>/snapshots/<tag>/) in which a node's
@@ -1090,8 +1097,9 @@ soak_selftest_modes() {
 # recorded run: a freeze fault of <type> on node1 starts at F, node1 resumes at F+30, the sample is taken
 # <delay> seconds after the resume. Variants change one condition each.
 #   soak_st_overlap <case> <type> <delay> <api names> <writable names> <ack backend ip after the resume or -> [extra samples line]
+#                   [the ack's send time relative to the fault start, empty: not recorded] [final: the acked id is on the final primary]
 soak_st_overlap() {
-    local name="$1" type="$2" delay="$3" api="$4" pg="$5" ackip="$6" extra="${7:-}" st F R n
+    local name="$1" type="$2" delay="$3" api="$4" pg="$5" ackip="$6" extra="${7:-}" sentoff="${8:-}" onfinal="${9:-}" st F R n
     soak_st_copy "ovl_$name"; st="$REPLY"
     F=$(awk -v t="$(e2e_now)" 'BEGIN {printf "%.2f", t + 1000}'); R=$(awk -v f="$F" 'BEGIN {printf "%.2f", f + 30}')
     n=0; for ip in 10.9.0.1 10.9.0.2 10.9.0.3; do n=$((n + 1)); echo "$ip" > "$st/ip.node$n"; done
@@ -1101,7 +1109,8 @@ soak_st_overlap() {
     awk -v r="$R" -v d="$delay" -v a="$api" -v p="$pg" 'BEGIN {np = split(p, x, ","); na = (a == "-" ? 0 : split(a, y, ",")); printf "%.2f %d %d %s %s\n", r + d, na, np, a, p}' >> "$st/samples.log"
     [ -z "$extra" ] || awk -v r="$R" -v e="$extra" 'BEGIN {split(e, x, " "); printf "%.2f %s %s %s %s\n", r + x[1], x[2], x[3], x[4], x[5]}' >> "$st/samples.log"
     awk -v r="$R" 'BEGIN {printf "%.2f 99999991 10.9.0.2\n", r + 1}' >> "$st/acked.times"      # served by the new primary
-    [ "$ackip" = - ] || awk -v r="$R" -v ip="$ackip" 'BEGIN {printf "%.2f 99999992 %s\n", r + 2, ip}' >> "$st/acked.times"
+    [ "$ackip" = - ] || awk -v r="$R" -v f="$F" -v ip="$ackip" -v so="$sentoff" 'BEGIN {printf "%.2f 99999992 %s%s\n", r + 2, ip, (so == "" ? "" : sprintf(" %.2f", f + so))}' >> "$st/acked.times"
+    if [ "$ackip" != - ] && [ -n "$sentoff" ]; then echo 99999992 >> "$st/acked.ids"; [ "$onfinal" != final ] || echo 99999992 >> "$st/final.ids"; fi
     soak_evaluate "$st"
 }
 soak_selftest_overlap() {
@@ -1123,6 +1132,17 @@ soak_selftest_overlap() {
     soak_st_expect dual_api_window "$st" dual_primary FAIL
     soak_st_overlap old_ack pause_primary 0.6 node2 node1,node2 10.9.0.1; st="$REPLY"
     soak_st_expect old_ack "$st" dual_primary FAIL "acknowledged a write"
+    # The reply to an INSERT sent before the freeze, whose id the winner has: the freeze only held the reply back.
+    soak_st_overlap inflight_ack pause_primary 0.6 node2 node1,node2 10.9.0.1 "" -0.1 final; st="$REPLY"
+    soak_st_expect inflight_ack "$st" dual_primary PASS
+    soak_st_expect inflight_ack "$st" acked_ids PASS
+    # Sent before the freeze but the id is not on the final primary: still a FAIL (and a lost ack).
+    soak_st_overlap inflight_lost pause_primary 0.6 node2 node1,node2 10.9.0.1 "" -0.1; st="$REPLY"
+    soak_st_expect inflight_lost "$st" dual_primary FAIL "acknowledged a write"
+    soak_st_expect inflight_lost "$st" acked_ids FAIL
+    # Sent after the fault started (during the freeze or after the resume): a FAIL even with the id on the final primary.
+    soak_st_overlap sent_after pause_primary 0.6 node2 node1,node2 10.9.0.1 "" 31 final; st="$REPLY"
+    soak_st_expect sent_after "$st" dual_primary FAIL "acknowledged a write"
     soak_st_overlap unknown_ack pause_primary 0.6 node2 node1,node2 10.8.8.8; st="$REPLY"
     soak_st_expect unknown_ack "$st" dual_primary FAIL "cannot be matched"
     soak_st_overlap three pause_primary 0.6 node2 node1,node2,node3 -; st="$REPLY"
