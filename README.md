@@ -2,6 +2,20 @@
 
 [中文](README.zh.md)
 
+<p align="center">
+  <a href="https://github.com/seraphico/pg-ha/releases"><img alt="Release" src="https://img.shields.io/github/v/release/seraphico/pg-ha?label=release"></a>
+  <img alt="PostgreSQL 16 – 18" src="https://img.shields.io/badge/PostgreSQL-16%20%E2%80%93%2018-336791">
+  <img alt="Rust 2024 edition" src="https://img.shields.io/badge/Rust-2024%20edition-b7410e">
+  <a href="LICENSE"><img alt="License Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-blue"></a>
+  <a href="https://github.com/seraphico/pg-ha/wiki"><img alt="wiki" src="https://img.shields.io/badge/wiki-GitHub-lightgrey"></a>
+</p>
+<p align="center">
+  <a href="docs/en/deployment-guide.md">Documentation</a> ·
+  <a href="https://github.com/seraphico/pg-ha/wiki/Quick-Start">Quick Start</a> ·
+  <a href="https://github.com/seraphico/pg-ha/releases">Releases</a> ·
+  <a href="https://github.com/seraphico/pg-ha/wiki">Wiki</a>
+</p>
+
 PostgreSQL High Availability with built-in Raft consensus and load balancing.
 
 ## Overview

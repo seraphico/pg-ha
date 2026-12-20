@@ -2,6 +2,20 @@
 
 [English](README.md)
 
+<p align="center">
+  <a href="https://github.com/seraphico/pg-ha/releases"><img alt="版本" src="https://img.shields.io/github/v/release/seraphico/pg-ha?label=release"></a>
+  <img alt="PostgreSQL 16 – 18" src="https://img.shields.io/badge/PostgreSQL-16%20%E2%80%93%2018-336791">
+  <img alt="Rust 2024 edition" src="https://img.shields.io/badge/Rust-2024%20edition-b7410e">
+  <a href="LICENSE"><img alt="License Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-blue"></a>
+  <a href="https://github.com/seraphico/pg-ha/wiki"><img alt="wiki" src="https://img.shields.io/badge/wiki-GitHub-lightgrey"></a>
+</p>
+<p align="center">
+  <a href="docs/deployment-guide.md">文档</a> ·
+  <a href="https://github.com/seraphico/pg-ha/wiki/Quick-Start">快速开始</a> ·
+  <a href="https://github.com/seraphico/pg-ha/releases">版本发布</a> ·
+  <a href="https://github.com/seraphico/pg-ha/wiki">Wiki</a>
+</p>
+
 带内置 Raft 共识和负载均衡的 PostgreSQL 高可用。
 
 ## 概述
