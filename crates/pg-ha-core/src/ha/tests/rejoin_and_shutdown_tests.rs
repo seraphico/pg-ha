@@ -22,8 +22,9 @@ async fn test_rejoin_unclean_target_runs_single_user_then_pg_rewind() {
                 rewind_single_user_cmd(&dir),
                 "controldata".to_string(),
                 "pg_rewind".to_string(),
+                "controldata".to_string(),
             ],
-            "{state}: state, single-user run, state again, pg_rewind"
+            "{state}: state, single-user run, state again, pg_rewind, start"
         );
         assert!(rewind_called(&dir), "{state}");
         assert_eq!(
@@ -64,6 +65,7 @@ async fn test_start_fail_count_with_unclean_target_rewinds_after_single_user() {
             rewind_single_user_cmd(&dir),
             "controldata".to_string(),
             "pg_rewind".to_string(),
+            "controldata".to_string(),
         ]
     );
     assert!(rewind_called(&dir));
@@ -145,7 +147,12 @@ async fn test_rejoin_clean_target_skips_single_user() {
 
         assert_eq!(
             rewind_fake_calls(&dir),
-            ["controldata".to_string(), "pg_rewind".to_string()],
+            [
+                "controldata".to_string(),
+                "pg_rewind".to_string(),
+                // The start after the rewind reads the required parameters.
+                "controldata".to_string(),
+            ],
             "{state}: no single-user run on a clean target"
         );
         let _ = std::fs::remove_dir_all(&dir);

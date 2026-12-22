@@ -58,6 +58,7 @@ fn member(name: &str, tl: Option<u64>, tl_begin: Option<u64>, hist: TimelineId) 
         watchdog_failed: false,
         node_id: None,
         quorum_settled: None,
+        parameter_overrides: Vec::new(),
     }
 }
 

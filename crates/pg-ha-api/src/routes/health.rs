@@ -97,6 +97,11 @@ fn process_block(s: &crate::state::NodeState) -> Option<&'static str> {
 fn replica_block(s: &crate::state::NodeState) -> Option<&'static str> {
     if let Some(reason) = loop_block(s) {
         Some(reason)
+    } else if s.insufficient_parameters.is_some() {
+        // PostgreSQL is down because of a parameter lower than the primary's.
+        // More specific than `pg_not_running`, and the only reason that can
+        // meet `replay_stuck` is a node that is not running, so it goes first.
+        Some("insufficient_parameters")
     } else if s.replay_stuck {
         // Before process_block: a stuck node is advertised `unknown`, which
         // would otherwise read as `pg_not_ready` and hide the real reason.
@@ -187,6 +192,23 @@ pub(crate) async fn health_async(State(state): State<RouterState>) -> impl IntoR
     let reason = replica_block(&s).or(is_sync.then_some("is_sync_standby"));
     health_response(&s, None, reason)
 }
+/// What to do about a parameter that differs from the configured one, in
+/// plain words; null when nothing is pending.
+fn parameter_next_step(s: &crate::state::NodeState) -> Option<String> {
+    if let Some(p) = &s.insufficient_parameters {
+        Some(format!(
+            "PostgreSQL cannot start: {} is {} here but the primary needs {}. Restart this node after the primary has been restarted with the lower value and this node has replayed the change.",
+            p.name, p.local, p.required
+        ))
+    } else if !s.parameter_overrides.is_empty() {
+        Some(
+            "Restart this node after the primary has been restarted with the lower value and this node has replayed the change."
+                .to_string(),
+        )
+    } else {
+        None
+    }
+}
 /// GET /node — Full status of this node
 pub(crate) async fn node_status(State(state): State<RouterState>) -> impl IntoResponse {
     let s = state.app.read().await;
@@ -208,6 +230,17 @@ pub(crate) async fn node_status(State(state): State<RouterState>) -> impl IntoRe
         "pg_in_recovery": s.pg_in_recovery,
         "tags": s.tags,
         "replay_stuck": s.replay_stuck,
+        "parameter_overrides": s.parameter_overrides.iter().map(|o| json!({
+            "name": o.name,
+            "configured": o.configured,
+            "running": o.used,
+        })).collect::<Vec<_>>(),
+        "insufficient_parameters": s.insufficient_parameters.as_ref().map(|p| json!({
+            "name": p.name,
+            "configured": p.local,
+            "required": p.required,
+        })),
+        "next_step": parameter_next_step(&s),
     }))
 }
 /// The `sync` object of `GET /cluster`, from a fresh `/sync` read.

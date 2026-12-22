@@ -1281,6 +1281,7 @@ mod tests {
             watchdog_failed: false,
             node_id: None,
             quorum_settled: None,
+            parameter_overrides: Vec::new(),
         }]);
         drop(tx);
         tokio::time::timeout(std::time::Duration::from_secs(5), task)
@@ -1320,6 +1321,7 @@ mod tests {
             watchdog_failed: false,
             node_id: None,
             quorum_settled: None,
+            parameter_overrides: Vec::new(),
         }]);
         drop(tx);
         tokio::time::timeout(std::time::Duration::from_secs(5), task)

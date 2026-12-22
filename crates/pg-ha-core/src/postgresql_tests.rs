@@ -2300,3 +2300,83 @@ mod stuck_replay {
         );
     }
 }
+
+mod standby_parameters {
+    use crate::postgresql::{
+        ParameterOverride, merge_overrides, parse_controldata_required_parameters,
+        parse_insufficient_parameters,
+    };
+    use std::collections::HashMap;
+    const REAL_LOG: &str = "\
+2026-12-23 08:00:01.000 UTC [30] LOG:  entering standby mode
+2026-12-23 08:00:01.100 UTC [30] FATAL:  recovery aborted because of insufficient parameter settings
+2026-12-23 08:00:01.100 UTC [30] DETAIL:  max_connections = 100 is a lower setting than on the primary server, where its value was 120.
+2026-12-23 08:00:01.100 UTC [30] HINT:  You can restart the server after making the necessary configuration changes.
+";
+    #[test]
+    fn parses_the_refusal_from_the_log() {
+        let found = parse_insufficient_parameters(REAL_LOG);
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            (found[0].name.as_str(), found[0].local, found[0].required),
+            ("max_connections", 100, 120)
+        );
+    }
+    #[test]
+    fn unrelated_fatal_and_unknown_names_do_not_match() {
+        assert!(parse_insufficient_parameters("FATAL:  could not map shared memory\n").is_empty());
+        let other = REAL_LOG.replace("max_connections", "shared_buffers");
+        assert!(parse_insufficient_parameters(&other).is_empty());
+        // The DETAIL line without the FATAL (old text) is not a refusal.
+        let detail_only: String = REAL_LOG.lines().filter(|l| l.contains("DETAIL")).collect();
+        assert!(parse_insufficient_parameters(&detail_only).is_empty());
+    }
+    #[test]
+    fn parses_the_five_controldata_labels() {
+        let out = "max_connections setting:              120\n\
+                   max_worker_processes setting:         16\n\
+                   max_wal_senders setting:              12\n\
+                   max_prepared_xacts setting:           5\n\
+                   max_locks_per_xact setting:           128\n\
+                   track_commit_timestamp setting:       off\n";
+        let got = parse_controldata_required_parameters(out);
+        assert_eq!(got.len(), 5);
+        assert_eq!(got["max_connections"], 120);
+        assert_eq!(got["max_prepared_transactions"], 5);
+        assert_eq!(got["max_locks_per_transaction"], 128);
+        assert_eq!(got["max_wal_senders"], 12);
+        assert_eq!(got["max_worker_processes"], 16);
+    }
+    #[test]
+    fn merge_takes_the_higher_value_only() {
+        let configured: HashMap<&str, u64> = [
+            ("max_connections", 100),
+            ("max_wal_senders", 10),
+            ("max_worker_processes", 8),
+        ]
+        .into();
+        let required: HashMap<&str, u64> = [
+            ("max_connections", 120),
+            ("max_wal_senders", 10),
+            ("max_worker_processes", 4),
+            ("shared_buffers", 999),
+        ]
+        .into();
+        let got = merge_overrides(&configured, &required, &[]);
+        assert_eq!(
+            got,
+            [ParameterOverride {
+                name: "max_connections".into(),
+                configured: 100,
+                used: 120
+            }]
+        );
+        // Asking for the same value again changes nothing (no retry loop).
+        assert_eq!(merge_overrides(&configured, &required, &got), got);
+        // A higher requirement raises it; a lower one never lowers it.
+        let higher: HashMap<&str, u64> = [("max_connections", 150)].into();
+        assert_eq!(merge_overrides(&configured, &higher, &got)[0].used, 150);
+        let lower: HashMap<&str, u64> = [("max_connections", 110)].into();
+        assert_eq!(merge_overrides(&configured, &lower, &got)[0].used, 120);
+    }
+}

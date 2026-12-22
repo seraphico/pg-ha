@@ -61,6 +61,9 @@ curl -s http://localhost:8008/node | jq .
   "pending_restart": false,
   "pg_in_recovery": false,
   "replay_stuck": false,
+  "parameter_overrides": [],
+  "insufficient_parameters": null,
+  "next_step": null,
   "tags": {
     "clonefrom": false,
     "failover_priority": 1,
@@ -157,14 +160,14 @@ Basic Auth 现在用常量时间比较用户名和密码。没有文档说明的
 | 路由 | 503 的 `reason`（按检查顺序） |
 |---|---|
 | `/primary`、`/`、`/read-write` | `ha_loop_stalled`、`pg_not_running`、`pg_not_ready`、`shutting_down`（关停期间）、`not_primary`（没有 leader 锁、角色不是 primary，或观测到在恢复中或未知） |
-| `/replica` | `ha_loop_stalled`、`replay_stuck`、`pg_not_running`、`pg_not_ready`、`not_replica`、`rewind_check_pending`、`leaderless_stuck`、`noloadbalance`（标签）、`lag_exceeds_threshold`（`?lag=N` 且已知 lag 大于 N） |
+| `/replica` | `ha_loop_stalled`、`insufficient_parameters`、`replay_stuck`、`pg_not_running`、`pg_not_ready`、`not_replica`、`rewind_check_pending`、`leaderless_stuck`、`noloadbalance`（标签）、`lag_exceeds_threshold`（`?lag=N` 且已知 lag 大于 N） |
 | `/health` | `pg_not_running` |
 | `/liveness` | `ha_loop_stalled`（HA 循环在 `ttl` 内没有运行） |
 | `/standby-leader` | `ha_loop_stalled`、`not_standby_leader` |
-| `/sync`、`/synchronous` | `ha_loop_stalled`、`replay_stuck`、`pg_not_running`、`pg_not_ready`、`not_replica`、`rewind_check_pending`、`leaderless_stuck`、`not_sync_standby` |
-| `/async`、`/asynchronous` | `ha_loop_stalled`、`replay_stuck`、`pg_not_running`、`pg_not_ready`、`not_replica`、`rewind_check_pending`、`leaderless_stuck`、`is_sync_standby` |
+| `/sync`、`/synchronous` | `ha_loop_stalled`、`insufficient_parameters`、`replay_stuck`、`pg_not_running`、`pg_not_ready`、`not_replica`、`rewind_check_pending`、`leaderless_stuck`、`not_sync_standby` |
+| `/async`、`/asynchronous` | `ha_loop_stalled`、`insufficient_parameters`、`replay_stuck`、`pg_not_running`、`pg_not_ready`、`not_replica`、`rewind_check_pending`、`leaderless_stuck`、`is_sync_standby` |
 
-`ha_loop_stalled` 表示这个节点的 HA 循环在 `ttl` 内没有运行，判定与 `/liveness` 完全相同；除 `/health`、`/liveness`、`/node`、`/cluster` 外的角色检查都先判这一条，不再用循环停止前发布的旧状态回答 200（负载均衡器看到 503，不再把读写请求发给一个 PostgreSQL 已经无应答的节点）。`replay_stuck` 表示这个备库已收到但没有重放的 WAL，重放位置在卡住判定时限内没有前进（见「Replica 检查」）；它排在 `pg_not_ready` 之前，因为卡住的节点对外是 `unknown`。`pg_not_running` 表示 PostgreSQL 进程没有运行；`pg_not_ready` 表示进程在运行，但 `state` 不是 `running`（正在启动，或 pg-ha 无法确认它的状态），这时 `/health` 仍是 200。
+`ha_loop_stalled` 表示这个节点的 HA 循环在 `ttl` 内没有运行，判定与 `/liveness` 完全相同；除 `/health`、`/liveness`、`/node`、`/cluster` 外的角色检查都先判这一条，不再用循环停止前发布的旧状态回答 200（负载均衡器看到 503，不再把读写请求发给一个 PostgreSQL 已经无应答的节点）。`insufficient_parameters` 表示这个备库上的 PostgreSQL 没有运行，因为 `max_connections`、`max_prepared_transactions`、`max_locks_per_transaction`、`max_wal_senders`、`max_worker_processes` 之一在本节点比主库低，而且没有任何一次启动能把它调高（见「场景 9」）；它排在 `replay_stuck` 和 `pg_not_running` 之前，因为它指明了原因，`/node` 会写出下一步。`replay_stuck` 表示这个备库已收到但没有重放的 WAL，重放位置在卡住判定时限内没有前进（见「Replica 检查」）；它排在 `pg_not_ready` 之前，因为卡住的节点对外是 `unknown`。`pg_not_running` 表示 PostgreSQL 进程没有运行；`pg_not_ready` 表示进程在运行，但 `state` 不是 `running`（正在启动，或 pg-ha 无法确认它的状态），这时 `/health` 仍是 200。
 没有 DCS 句柄或读 DCS 失败时，`/sync` 总是 503（`not_sync_standby`），`/async` 仍可能是 200（现有行为，对 `/sync` 保持 fail-closed）。
 
 #### 管理命令
@@ -348,6 +351,9 @@ pg_ha_is_paused 0
 # HELP pg_ha_replay_stuck Whether replay is stuck behind received WAL (1 = stuck)
 # TYPE pg_ha_replay_stuck gauge
 pg_ha_replay_stuck 0
+# HELP pg_ha_parameter_overrides Number of parameters this standby runs with above their configured value
+# TYPE pg_ha_parameter_overrides gauge
+pg_ha_parameter_overrides 0
 ```
 
 Failsafe 在 pg-ha 的内嵌 RaftDcs 下不适用，已移除，因此没有 `pg_ha_failsafe_active` 指标。无法到达共识的场景由租约到期 fencing（见 [invariants.md](invariants.md) L5 /「租约到期围栏」）处理。见 [TODO #4](TODO.md)。
@@ -607,6 +613,11 @@ curl -u admin:secret -X PUT http://localhost:8008/config \
 
 `/config` 里的 `postgresql.parameters` 对每个节点生效，由各节点写入自己的 PostgreSQL，并覆盖该节点 `pg-ha.yml` 里的同名参数。从 `/config` 删除的参数（设为 `null`）会在每个节点上 reset，回到 `pg-ha.yml` 里的值或 PostgreSQL 默认值。PostgreSQL 没有运行的节点，等它重新运行后再写入。每个值由 PostgreSQL 自己校验：被拒绝的值不生效，并在该节点记一条 ERROR，其余参数照常生效。新增或修改的条目如果名字不是合法的参数名，或者是 pg-ha 在每个节点上自己管理的设置（`listen_addresses`、`port`、`hot_standby`、`primary_conninfo`、`primary_slot_name`、`synchronous_standby_names`、`data_directory`、`config_file`、`hba_file`、`ident_file`、`unix_socket_directories`），`PUT` 和 `PATCH /config` 返回 `400 pg_parameter_rejected`，什么也不写。从 `ttl`、`loop_wait`、`retry_timeout` 中删除的键，回到该节点自己 `pg-ha.yml` 里的值。
 
+#### 需要重启的参数的重启顺序
+备库上这些参数低于主库运行时用过的值时，PostgreSQL 拒绝启动备库，运行中的备库也会停止重放：`max_connections`、`max_prepared_transactions`、`max_locks_per_transaction`、`max_wal_senders`、`max_worker_processes`。顺序很重要：
+- **调高**：先重启所有备库，最后重启主库。备库用较高的值重启，主库仍是较低的值，没有问题。
+- **调低**：先重启主库。每个备库要等它重放完主库的这次变更之后再重启（备库上 `pg_controldata` 里该参数已是较低的值，或主库 `SHOW` 已是新值且备库的重放已越过主库的重启点）。
+备库顺序错了，pg-ha 不会把它保持住。备库启动前，pg-ha 先从该备库的 `pg_controldata` 得到 PostgreSQL 要求的值；如果 PostgreSQL 仍然拒绝（例如重放 WAL 里的 `PARAMETER_CHANGE` 记录时才发现），就从 PostgreSQL 日志里的拒绝信息读出要求的值，再用「配置值和要求值中较高者」启动（`pg_ctl start` 带 `-c name=value`）。不写 `postgresql.auto.conf`，不改 `/config`。pg-ha 每个参数记一条 WARN（`max_connections: configured 100, starting with 120 because ...`）；`/node` 显示 `parameter_overrides`（`name`、`configured`、`running`）、`pending_restart: true` 和 `next_step`；`GET /cluster` 的成员显示 `parameter_overrides`；`pg_ha_parameter_overrides` 给出个数。该备库的 `/replica` 仍返回 200。主库用较低的值重启、且这个备库已重放之后，重启备库（`POST /restart`）：它的 `pg_controldata` 已是较低的值，不再需要调高，状态随之消失。没有任何一次启动能解决的拒绝，不算启动失败，也不会进入 rejoin、`pg_rewind` 或重建（`remove_data_directory_on_rewind_failure: true` 时同样不会），见「场景 9」。pg-ha 不会因为顺序错了而拒绝 `PATCH /config` 或 `POST /restart`：备库不问主库就不知道主库的值，拒绝还会挡住顺序正确的重启。集群级滚动重启不在 pg-ha 里。
 对于需要 restart 的参数，需手动执行：
 
 ```bash
@@ -1935,6 +1946,25 @@ curl -s http://localhost:8008/node | jq '{state, replay_stuck, wal_position}'
 ```
 
 重放位置重新前进、PostgreSQL 重启或节点离开恢复状态时，这个状态会自行清除。
+### 场景 9：备库启动被拒绝：参数设置不足
+备库重启时，主库仍在用更高的 `max_connections`（或 `max_prepared_transactions`、`max_locks_per_transaction`、`max_wal_senders`、`max_worker_processes`）。PostgreSQL 拒绝启动它：
+```
+FATAL:  recovery aborted because of insufficient parameter settings
+DETAIL:  max_connections = 100 is a lower setting than on the primary server, where its value was 120.
+```
+通常 pg-ha 会自己恢复：它用较高的值启动备库（WARN `max_connections: configured 100, starting with 120 because the primary ran with 120 ...`），节点重放并流复制，`/replica` 返回 200，`/node` 显示 `parameter_overrides` 和 `pending_restart: true`。主库已经调低之后，WAL 里仍有 `PARAMETER_CHANGE` 记录、只有重放时才发现的要求也在此列：第一次启动失败，pg-ha 从拒绝信息里读出要求的值，再用它启动一次。
+没有任何一次启动能成功时（例如较高的值超出主机共享内存，或用了调高的值仍被拒绝），节点保持停止，`/replica` 返回 503 `insufficient_parameters`，`/node` 显示 `insufficient_parameters`（`name`、`configured`、`required`）和 `next_step`，pg-ha 用同样的话记一条 ERROR。每个 HA 周期再试一次。这不算启动失败：不 rejoin，不 `pg_rewind`，不重建，也不写保持文件，因为它们都改不了这个参数。
+处理：
+```bash
+# 看节点报告了什么，以及 pg-ha 试过什么
+curl -s http://localhost:8008/node | jq '{state, pending_restart, parameter_overrides, insufficient_parameters, next_step}'
+# 把本节点的这个参数调到不低于要求值（PATCH /config，或 postgresql.auto.conf），
+# 或排除较高的值起不来的原因（共享内存、内核限制），pg-ha 下一个周期会启动它。
+# 要有意调低参数时：先重启主库，等备库重放之后再重启备库，调高状态就结束了：
+curl -s -X POST http://localhost:8008/restart
+curl -s http://localhost:8008/node | jq '{pending_restart, parameter_overrides}'
+```
+不要为此使用 `POST /reinitialize`：重建会从主库的 WAL 里再次得到同样的要求值。PostgreSQL 崩溃后留在数据目录里的 core 文件，pg-ha 不会删除。
 
 ---
 
@@ -2071,6 +2101,7 @@ PG_HA_USERNAME=admin PG_HA_PASSWORD=secret pg-ha-ctl \
 | 待重启 | `pg_ha_pending_restart` | 需要手动 `POST /restart` |
 | 暂停模式 | `pg_ha_is_paused` | 自动 failover 已禁用 |
 | 重放卡住 | `pg_ha_replay_stuck` | 1 表示该备库无法重放已收到的 WAL，不参与选举和投票 |
+| 参数被调高 | `pg_ha_parameter_overrides` | 大于 0 表示该备库以高于配置的值运行；等主库用较低的值重启后，再重启这个备库（见「需要重启的参数的重启顺序」） |
 
 Failsafe 在内嵌 RaftDcs 下不适用，已移除；没有 `pg_ha_failsafe_active` 指标。
 

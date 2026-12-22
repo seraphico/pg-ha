@@ -722,6 +722,7 @@ async fn touch_member_publishes_the_node_id() {
         watchdog_failed: false,
         node_id: None,
         quorum_settled: None,
+        parameter_overrides: Vec::new(),
     };
     let value = serde_json::to_value(&member).unwrap();
     assert!(

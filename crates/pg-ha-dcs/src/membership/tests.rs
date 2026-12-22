@@ -26,6 +26,7 @@ fn record(name: &str, id: NodeId, role: MemberRole) -> Member {
         watchdog_failed: false,
         node_id: Some(fmt_node_id(id)),
         quorum_settled: None,
+        parameter_overrides: Vec::new(),
     }
 }
 

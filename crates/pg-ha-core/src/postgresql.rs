@@ -154,6 +154,159 @@ fn is_clean_shutdown_state(state: &str) -> bool {
     matches!(state.trim(), "shut down" | "shut down in recovery")
 }
 
+/// The shared-memory parameters PostgreSQL refuses to start a standby with
+/// when they are lower than on the primary, in the order they are reported.
+pub const STANDBY_MIN_PARAMETERS: [&str; 5] = [
+    "max_connections",
+    "max_prepared_transactions",
+    "max_locks_per_transaction",
+    "max_wal_senders",
+    "max_worker_processes",
+];
+/// Start attempts inside one [`Postgresql::start`] call. PostgreSQL reports
+/// one parameter per refusal, so five names need at most six attempts.
+const MAX_START_ATTEMPTS: usize = 6;
+/// Largest part of `pg_log.log` read after a failed start.
+const START_LOG_TAIL_MAX: u64 = 64 * 1024;
+/// A standby parameter that is started with a value other than the configured
+/// one because PostgreSQL requires a higher one.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ParameterOverride {
+    pub name: String,
+    /// Value in `postgresql.conf` / `postgresql.auto.conf`.
+    pub configured: u64,
+    /// Value the standby was started with (`running` in JSON).
+    #[serde(rename = "running")]
+    pub used: u64,
+}
+/// One refusal read from the PostgreSQL log: `name` is `local` here but the
+/// primary ran with `required`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct InsufficientParameter {
+    pub name: String,
+    pub local: u64,
+    pub required: u64,
+}
+/// Map a `pg_controldata` label to the parameter name it describes.
+fn controldata_parameter(label: &str) -> Option<&'static str> {
+    match label.trim() {
+        "max_connections setting" => Some("max_connections"),
+        "max_prepared_xacts setting" => Some("max_prepared_transactions"),
+        "max_locks_per_xact setting" => Some("max_locks_per_transaction"),
+        "max_wal_senders setting" => Some("max_wal_senders"),
+        "max_worker_processes setting" => Some("max_worker_processes"),
+        _ => None,
+    }
+}
+/// The values PostgreSQL requires of a standby, from `pg_controldata` output.
+pub fn parse_controldata_required_parameters(
+    stdout: &str,
+) -> std::collections::HashMap<&'static str, u64> {
+    let mut out = std::collections::HashMap::new();
+    for line in stdout.lines() {
+        let Some((label, value)) = line.split_once(':') else {
+            continue;
+        };
+        if let (Some(name), Ok(v)) = (controldata_parameter(label), value.trim().parse::<u64>()) {
+            out.insert(name, v);
+        }
+    }
+    out
+}
+/// Refusals in a piece of PostgreSQL log: lines such as
+/// `DETAIL:  max_connections = 100 is a lower setting than on the primary
+/// server, where its value was 120.` of a `recovery aborted because of
+/// insufficient parameter settings` FATAL. Only the five known names count.
+pub fn parse_insufficient_parameters(log_tail: &str) -> Vec<InsufficientParameter> {
+    const MIDDLE: &str = " is a lower setting than on the primary server, where its value was ";
+    if !log_tail.contains("insufficient parameter settings") {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for line in log_tail.lines() {
+        let Some((left, right)) = line.split_once(MIDDLE) else {
+            continue;
+        };
+        let Some((_, detail)) = left.rsplit_once("DETAIL:") else {
+            continue;
+        };
+        let Some((name, local)) = detail.split_once('=') else {
+            continue;
+        };
+        let name = name.trim();
+        let digits: String = right.chars().take_while(char::is_ascii_digit).collect();
+        let (Some(known), Ok(local), Ok(required)) = (
+            STANDBY_MIN_PARAMETERS.iter().find(|n| **n == name),
+            local.trim().parse::<u64>(),
+            digits.parse::<u64>(),
+        ) else {
+            continue;
+        };
+        out.push(InsufficientParameter {
+            name: (*known).to_string(),
+            local,
+            required,
+        });
+    }
+    out
+}
+/// The overrides for a standby start: for each of the five parameters whose
+/// required value is higher than both the configured value and the value
+/// already passed, the required value. `already_passed` entries that are
+/// not raised again are kept. Unknown names and equal or lower requirements
+/// are ignored. Sorted in [`STANDBY_MIN_PARAMETERS`] order.
+pub fn merge_overrides(
+    configured: &std::collections::HashMap<&str, u64>,
+    required: &std::collections::HashMap<&str, u64>,
+    already_passed: &[ParameterOverride],
+) -> Vec<ParameterOverride> {
+    let mut out = Vec::new();
+    for name in STANDBY_MIN_PARAMETERS {
+        let passed = already_passed.iter().find(|o| o.name == name);
+        let (Some(&conf), req) = (configured.get(name), required.get(name)) else {
+            if let Some(p) = passed {
+                out.push(p.clone());
+            }
+            continue;
+        };
+        let used = passed.map_or(conf, |p| p.used.max(conf));
+        let used = req.map_or(used, |r| used.max(*r));
+        if used > conf {
+            out.push(ParameterOverride {
+                name: name.to_string(),
+                configured: conf,
+                used,
+            });
+        }
+    }
+    out
+}
+/// The `&'static str` key of a known parameter name.
+fn name_key(name: &str) -> &'static str {
+    STANDBY_MIN_PARAMETERS
+        .iter()
+        .find(|n| **n == name)
+        .copied()
+        .unwrap_or("")
+}
+/// The part of the log file written after `offset`, at most
+/// [`START_LOG_TAIL_MAX`] bytes. A file shorter than `offset` is read from
+/// the start. Unreadable gives an empty string.
+fn read_log_tail(path: &std::path::Path, offset: u64) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return String::new();
+    };
+    let len = f.metadata().map_or(0, |m| m.len());
+    let start = if len < offset { 0 } else { offset };
+    let start = start.max(len.saturating_sub(START_LOG_TAIL_MAX));
+    if f.seek(SeekFrom::Start(start)).is_err() {
+        return String::new();
+    }
+    let mut buf = Vec::new();
+    let _ = f.take(START_LOG_TAIL_MAX).read_to_end(&mut buf);
+    String::from_utf8_lossy(&buf).into_owned()
+}
 /// `standby.signal` / `recovery.signal` renamed to `<name>.pg-ha-aside` while
 /// a single-user server runs. Renaming (not deleting and rewriting) keeps the
 /// content and metadata exactly; absent files stay absent. [`restore`] puts
@@ -290,6 +443,12 @@ pub struct Postgresql {
     /// failed `pg_ctl` or a stop that was answered and then ran too long do
     /// not set it. Cleared at the start of every stop.
     last_stop_unacknowledged: bool,
+    /// Parameters the running standby was started with at a value above its
+    /// configured one. Replaced at every start.
+    started_overrides: Vec<ParameterOverride>,
+    /// The last start ended with PostgreSQL refusing a parameter that no
+    /// retry could raise. Taken by the HA loop.
+    insufficient_blocked: Option<InsufficientParameter>,
 }
 
 /// Live WAL reader backed by a [`Postgresql`] handle from
@@ -748,6 +907,8 @@ impl Postgresql {
             #[cfg(test)]
             stop_wait_override: None,
             last_stop_unacknowledged: false,
+            started_overrides: Vec::new(),
+            insufficient_blocked: None,
         }
     }
 
@@ -904,7 +1065,16 @@ impl Postgresql {
 
     // ─────────────────────── Process management ───────────────────────
 
-    /// Start PostgreSQL using pg_ctl start
+    /// Start PostgreSQL using pg_ctl start.
+    ///
+    /// A standby is started with the higher of its configured value and the
+    /// value PostgreSQL requires for `max_connections`,
+    /// `max_prepared_transactions`, `max_locks_per_transaction`,
+    /// `max_wal_senders` and `max_worker_processes`: first from
+    /// `pg_controldata`, then, when PostgreSQL refuses a start because a
+    /// replayed `PARAMETER_CHANGE` record needs more, from the refusal in the
+    /// log. Nothing is stored: each start works out what it needs, so the
+    /// override ends with the first start that no longer needs it.
     pub async fn start(&mut self) -> Result<()> {
         if self.starts_blocked {
             warn!("Not starting PostgreSQL: graceful shutdown in progress");
@@ -915,24 +1085,99 @@ impl Postgresql {
         info!("Starting PostgreSQL");
         self.state = PgState::Starting;
         self.in_recovery = None;
-
+        self.started_overrides.clear();
+        self.insufficient_blocked = None;
+        let log_file = self.config.data_dir.join("pg_log.log");
+        let standby = self.has_standby_signal_file();
+        let mut configured = std::collections::HashMap::new();
+        let mut overrides: Vec<ParameterOverride> = Vec::new();
+        if standby {
+            let required = self.controldata_required_parameters().await;
+            if !required.is_empty() {
+                configured = self.configured_parameters().await;
+                overrides = merge_overrides(&configured, &required, &[]);
+            }
+        }
+        let mut attempt = 1;
+        loop {
+            let log_offset = std::fs::metadata(&log_file).map_or(0, |m| m.len());
+            let err = match self.start_once(&overrides).await {
+                Ok(()) => {
+                    self.started_overrides = overrides;
+                    for o in &self.started_overrides {
+                        warn!(
+                            parameter = %o.name,
+                            configured = o.configured,
+                            used = o.used,
+                            "{}: configured {}, starting with {} because the primary ran with {} and this node has not yet replayed the primary's change. Next step: restart this node after the primary was restarted with the lower value.",
+                            o.name, o.configured, o.used, o.used
+                        );
+                    }
+                    return Ok(());
+                }
+                Err(e) => e,
+            };
+            if !standby {
+                return Err(err);
+            }
+            let refused = parse_insufficient_parameters(&read_log_tail(&log_file, log_offset));
+            if refused.is_empty() {
+                return Err(err);
+            }
+            // The refusal names the value this start used; the configured
+            // value of a parameter not seen before is the value it reported.
+            let mut required = std::collections::HashMap::new();
+            for r in &refused {
+                configured.entry(name_key(&r.name)).or_insert(r.local);
+                required.insert(name_key(&r.name), r.required);
+            }
+            let next = merge_overrides(&configured, &required, &overrides);
+            if next == overrides || attempt >= MAX_START_ATTEMPTS {
+                let r = &refused[0];
+                let conf = configured
+                    .get(name_key(&r.name))
+                    .copied()
+                    .unwrap_or(r.local);
+                error!(
+                    parameter = %r.name,
+                    configured = conf,
+                    required = r.required,
+                    "PostgreSQL refuses to start: {} is {} here but the primary needs {}. Next step: restart this node after the primary was restarted with the lower value and this node has replayed the change, or raise {} here",
+                    r.name, conf, r.required, r.name
+                );
+                self.insufficient_blocked = Some(InsufficientParameter {
+                    name: r.name.clone(),
+                    local: conf,
+                    required: r.required,
+                });
+                return Err(err);
+            }
+            overrides = next;
+            attempt += 1;
+        }
+    }
+    /// One `pg_ctl start` with `-c name=value` for every override.
+    async fn start_once(&mut self, overrides: &[ParameterOverride]) -> Result<()> {
         // Build pg_ctl start command with log file in data directory
         let log_file = self.config.data_dir.join("pg_log.log");
         let log_file_str = log_file.to_string_lossy().to_string();
-
-        let output = Command::new(self.pg_ctl())
-            .args([
-                "start",
-                "-D",
-                self.data_dir_str(),
-                "-l",
-                &log_file_str,
-                "-w",
-            ])
-            .stdin(std::process::Stdio::null())
-            .output()
-            .await?;
-
+        let mut cmd = Command::new(self.pg_ctl());
+        cmd.args([
+            "start",
+            "-D",
+            self.data_dir_str(),
+            "-l",
+            &log_file_str,
+            "-w",
+        ]);
+        if !overrides.is_empty() {
+            let opts: Vec<String> = overrides
+                .iter()
+                .map(|o| format!("-c {}={}", o.name, o.used))
+                .collect();
+            cmd.arg("-o").arg(opts.join(" "));
+        }
+        let output = cmd.stdin(std::process::Stdio::null()).output().await?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             let stdout = String::from_utf8_lossy(&output.stdout);
@@ -940,14 +1185,12 @@ impl Postgresql {
             self.state = PgState::Crashed;
             return Err(Error::Postgres(format!("pg_ctl start failed: {stderr}")));
         }
-
         // Verify PostgreSQL is running
         if self.is_running() {
             self.state = PgState::Running;
             info!("PostgreSQL started successfully");
             return Ok(());
         }
-
         // Poll briefly in case postmaster.pid hasn't appeared yet
         for _ in 0..10 {
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
@@ -957,13 +1200,68 @@ impl Postgresql {
                 return Ok(());
             }
         }
-
         self.state = PgState::Crashed;
         Err(Error::Postgres(
             "PostgreSQL did not start within timeout".into(),
         ))
     }
-
+    /// `standby.signal` or `recovery.signal` is present in the data directory.
+    fn has_standby_signal_file(&self) -> bool {
+        self.config.data_dir.join("standby.signal").exists()
+            || self.config.data_dir.join(RECOVERY_SIGNAL).exists()
+    }
+    /// What PostgreSQL requires of this standby, from `pg_controldata`.
+    /// Empty when it cannot be read: the start then goes ahead unchanged.
+    async fn controldata_required_parameters(
+        &self,
+    ) -> std::collections::HashMap<&'static str, u64> {
+        match Command::new(self.pg_controldata_bin())
+            .args(["-D", self.data_dir_str()])
+            .output()
+            .await
+        {
+            Ok(o) if o.status.success() => {
+                parse_controldata_required_parameters(&String::from_utf8_lossy(&o.stdout))
+            }
+            _ => std::collections::HashMap::new(),
+        }
+    }
+    /// The configured value of each of the five parameters, read with
+    /// `postgres -C` (works while PostgreSQL is stopped). Names that cannot
+    /// be read are left out.
+    async fn configured_parameters(&self) -> std::collections::HashMap<&'static str, u64> {
+        let mut out = std::collections::HashMap::new();
+        for name in STANDBY_MIN_PARAMETERS {
+            let Ok(o) = Command::new(self.postgres_bin())
+                .args(["-C", name, "-D", self.data_dir_str()])
+                .stdin(std::process::Stdio::null())
+                .output()
+                .await
+            else {
+                continue;
+            };
+            if o.status.success()
+                && let Ok(v) = String::from_utf8_lossy(&o.stdout).trim().parse::<u64>()
+            {
+                out.insert(name, v);
+            }
+        }
+        out
+    }
+    /// Parameters the running standby was started with at a higher value than
+    /// configured. Empty while PostgreSQL is not running.
+    pub fn parameter_overrides(&self) -> &[ParameterOverride] {
+        if self.state == PgState::Running {
+            &self.started_overrides
+        } else {
+            &[]
+        }
+    }
+    /// The refusal that ended the last start, once: PostgreSQL needs a higher
+    /// value than any start attempt could give. Not an ordinary start failure.
+    pub fn take_insufficient_parameters_blocked(&mut self) -> Option<InsufficientParameter> {
+        self.insufficient_blocked.take()
+    }
     /// Stop PostgreSQL with the specified mode (smart, fast, immediate).
     ///
     /// Bounded: `pg_ctl stop -W` only sends the signal, then pg-ha watches

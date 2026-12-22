@@ -189,6 +189,7 @@ fn member(name: &str, nosync: bool) -> Member {
         watchdog_failed: false,
         node_id: None,
         quorum_settled: None,
+        parameter_overrides: Vec::new(),
     }
 }
 

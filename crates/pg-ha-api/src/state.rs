@@ -87,6 +87,12 @@ pub struct NodeState {
     /// Replay is stuck behind received WAL; `/replica` is 503 with reason
     /// `replay_stuck`.
     pub replay_stuck: bool,
+    /// Parameters the running standby was started with at a higher value than
+    /// configured (PostgreSQL required more).
+    pub parameter_overrides: Vec<pg_ha_core::postgresql::ParameterOverride>,
+    /// PostgreSQL is down because a parameter here is lower than the primary's
+    /// and no start could raise it; `/replica` is 503 `insufficient_parameters`.
+    pub insufficient_parameters: Option<pg_ha_core::postgresql::InsufficientParameter>,
 }
 
 impl AppState {
@@ -116,6 +122,8 @@ impl AppState {
                 leaderless_stuck: false,
                 election_stalled: false,
                 replay_stuck: false,
+                parameter_overrides: Vec::new(),
+                insufficient_parameters: None,
             })),
             dcs: None,
             lease_timing: None,
@@ -160,6 +168,8 @@ impl AppState {
                 leaderless_stuck: false,
                 election_stalled: false,
                 replay_stuck: false,
+                parameter_overrides: Vec::new(),
+                insufficient_parameters: None,
             })),
             dcs: Some(dcs),
             lease_timing: Some(lease_timing),
@@ -246,6 +256,8 @@ impl NodeState {
         self.leaderless_stuck = snapshot.leaderless_stuck;
         self.election_stalled = snapshot.election_stalled;
         self.replay_stuck = snapshot.replay_stuck;
+        self.parameter_overrides = snapshot.parameter_overrides.clone();
+        self.insufficient_parameters = snapshot.insufficient_parameters.clone();
     }
 
     /// H1: `/primary` is 200 exactly when this node holds the leader lock,
@@ -313,6 +325,8 @@ mod tests {
             leaderless_stuck: true,
             election_stalled: true,
             replay_stuck: true,
+            parameter_overrides: Vec::new(),
+            insufficient_parameters: None,
         }
     }
 

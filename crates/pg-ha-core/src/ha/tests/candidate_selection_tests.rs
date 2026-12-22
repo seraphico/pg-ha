@@ -63,6 +63,7 @@ async fn test_healthiest_node_wins_by_wal_position() {
                 watchdog_failed: false,
                 node_id: None,
                 quorum_settled: None,
+                parameter_overrides: Vec::new(),
             },
             Member {
                 name: "node2".to_string(),
@@ -79,6 +80,7 @@ async fn test_healthiest_node_wins_by_wal_position() {
                 watchdog_failed: false,
                 node_id: None,
                 quorum_settled: None,
+                parameter_overrides: Vec::new(),
             },
         ],
         ..Default::default()
@@ -115,6 +117,7 @@ async fn test_healthiest_node_wins_by_priority_on_tie() {
                 watchdog_failed: false,
                 node_id: None,
                 quorum_settled: None,
+                parameter_overrides: Vec::new(),
             },
             Member {
                 name: "node2".to_string(),
@@ -131,6 +134,7 @@ async fn test_healthiest_node_wins_by_priority_on_tie() {
                 watchdog_failed: false,
                 node_id: None,
                 quorum_settled: None,
+                parameter_overrides: Vec::new(),
             },
         ],
         ..Default::default()
@@ -166,6 +170,7 @@ async fn test_healthiest_node_nofailover_member_excluded() {
                 watchdog_failed: false,
                 node_id: None,
                 quorum_settled: None,
+                parameter_overrides: Vec::new(),
             },
             Member {
                 name: "node2".to_string(),
@@ -182,6 +187,7 @@ async fn test_healthiest_node_nofailover_member_excluded() {
                 watchdog_failed: false,
                 node_id: None,
                 quorum_settled: None,
+                parameter_overrides: Vec::new(),
             },
         ],
         ..Default::default()

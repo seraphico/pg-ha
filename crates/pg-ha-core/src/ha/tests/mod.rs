@@ -2,6 +2,7 @@
 mod candidate_selection_tests;
 mod failover_and_peer_tests;
 mod follow_gate_tests;
+mod insufficient_parameters_tests;
 mod lease_and_start_tests;
 mod pg_parameters_tests;
 mod promote_and_history_tests;
@@ -522,6 +523,7 @@ fn running_member(name: &str, wal: u64) -> Member {
         watchdog_failed: false,
         node_id: None,
         quorum_settled: None,
+        parameter_overrides: Vec::new(),
     }
 }
 
@@ -1015,6 +1017,17 @@ enum FakeBin {
     /// exists, never returns when `pg-ha-test.start_hangs` exists (the
     /// postmaster is up by then), otherwise writes postmaster.pid.
     PgCtlRestartable,
+    /// A standby with parameter requirements. `pg_controldata` prints
+    /// `<dir>/pg-ha-test.controldata`; `postgres -C <name>` prints
+    /// `<dir>/pg-ha-test.conf.<name>` (default 100); `pg_ctl start` fails
+    /// with PostgreSQL's insufficient-parameter FATAL for the first line
+    /// `<name> <value>` of `<dir>/pg-ha-test.need` that the command line
+    /// does not carry as `-c <name>=<value>`, or whatever the line says
+    /// when `<dir>/pg-ha-test.unsat` exists; `<dir>/pg-ha-test.other_fatal`
+    /// makes it fail with an unrelated FATAL. Every `pg_ctl` call goes to
+    /// `pg-ha-test.pg_ctl_calls`; `postgres` and `pg_rewind` calls to
+    /// `pg-ha-test.calls`.
+    ParameterStandby,
 }
 
 /// pg_rewind --target-pgdata <dir> ...: $2 is the data directory.
@@ -1023,7 +1036,7 @@ const FAKE_REWIND_OK: &str =
 const FAKE_PSQL_PRIMARY: &str = "echo f\nexit 0\n";
 
 impl FakeBin {
-    const ALL: [FakeBin; 21] = [
+    const ALL: [FakeBin; 22] = [
         FakeBin::ControldataInProduction,
         FakeBin::ControldataShutDownInRecovery,
         FakeBin::ControldataFromFile,
@@ -1045,6 +1058,7 @@ impl FakeBin {
         FakeBin::PgCtlStopSlowButAnswers,
         FakeBin::PgCtlStopAnswersNeverFinishes,
         FakeBin::PgCtlRestartable,
+        FakeBin::ParameterStandby,
     ];
 
     fn dir_name(self) -> &'static str {
@@ -1070,6 +1084,7 @@ impl FakeBin {
             FakeBin::PgCtlStopSlowButAnswers => "pg-ctl-stop-slow-but-answers",
             FakeBin::PgCtlStopAnswersNeverFinishes => "pg-ctl-stop-answers-never-finishes",
             FakeBin::PgCtlRestartable => "pg-ctl-restartable",
+            FakeBin::ParameterStandby => "parameter-standby",
         }
     }
 
@@ -1177,6 +1192,36 @@ impl FakeBin {
                    exit 0;;\n\
                  esac\nexit 1\n",
             )],
+            FakeBin::ParameterStandby => vec![
+                ("pg_controldata", "cat \"$2/pg-ha-test.controldata\"\n"),
+                (
+                    "postgres",
+                    "d=\"$4\"\necho \"postgres $*\" >> \"$d/pg-ha-test.calls\"\n\
+                     [ \"$1\" = -C ] || exit 1\n\
+                     if [ -e \"$d/pg-ha-test.conf.$2\" ]; then cat \"$d/pg-ha-test.conf.$2\"; else echo 100; fi\nexit 0\n",
+                ),
+                (
+                    "pg_rewind",
+                    "echo pg_rewind >> \"$2/pg-ha-test.calls\"\nexit 1\n",
+                ),
+                ("psql", FAKE_PSQL_PRIMARY),
+                (
+                    "pg_ctl",
+                    "d=\"$3\"\nlog=\"$5\"\n[ \"$1\" = start ] || exit 1\n\
+                     echo \"$*\" >> \"$d/pg-ha-test.pg_ctl_calls\"\n\
+                     fail() { printf '2026-01-01 00:00:00 UTC [1] FATAL:  recovery aborted because of insufficient parameter settings\\n2026-01-01 00:00:00 UTC [1] DETAIL:  %s = 100 is a lower setting than on the primary server, where its value was %s.\\n' \"$1\" \"$2\" >> \"$log\"\n\
+                       echo 'pg_ctl: could not start server' >&2; exit 1; }\n\
+                     if [ -e \"$d/pg-ha-test.need\" ]; then\n\
+                     while read -r name value; do\n\
+                       case \"$*\" in\n\
+                         *\"-c $name=$value\"*) [ -e \"$d/pg-ha-test.unsat\" ] && fail \"$name\" \"$value\";;\n\
+                         *) fail \"$name\" \"$value\";;\n\
+                       esac\n\
+                     done < \"$d/pg-ha-test.need\"\nfi\n\
+                     if [ -e \"$d/pg-ha-test.other_fatal\" ]; then echo 'FATAL:  could not map anonymous shared memory' >> \"$log\"; exit 1; fi\n\
+                     printf '%s\\n%s\\n1\\n5432\\n/tmp\\n*\\n1\\nready\\n' \"$PPID\" \"$d\" > \"$d/postmaster.pid\"\nexit 0\n",
+                ),
+            ],
             FakeBin::PgCtlStopAnswersNeverFinishes => vec![(
                 "pg_ctl",
                 "[ \"$1\" = stop ] || exit 1\necho \"$5\" >> \"$3/pg-ha-test.stop_modes\"\nprintf '%s\\n%s\\n1\\n5432\\n/tmp\\n*\\n1\\nstopping\\n' \"$PPID\" \"$3\" > \"$3/postmaster.pid\"\n[ -e \"$3/pg-ha-test.stop_works\" ] && rm -f \"$3/postmaster.pid\"\nexit 0\n",

@@ -32,6 +32,10 @@ pub struct CascadeNode {
 
     /// The configured replicatefrom tag value (None if not set or if following primary)
     pub replicatefrom: Option<String>,
+    /// Parameters this member runs with at a higher value than configured
+    /// (empty, and not serialized, when none).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parameter_overrides: Vec<crate::postgresql::ParameterOverride>,
 }
 
 /// Manages cascading replication decisions.
@@ -126,6 +130,7 @@ impl CascadeManager {
                         role: format!("{}", member.role),
                         upstream: None,
                         replicatefrom: None,
+                        parameter_overrides: member.parameter_overrides.clone(),
                     }
                 } else {
                     // Check replicatefrom tag
@@ -155,6 +160,7 @@ impl CascadeManager {
                         role: format!("{}", member.role),
                         upstream,
                         replicatefrom: replicatefrom_tag,
+                        parameter_overrides: member.parameter_overrides.clone(),
                     }
                 }
             })
@@ -199,6 +205,7 @@ mod tests {
             watchdog_failed: false,
             node_id: None,
             quorum_settled: None,
+            parameter_overrides: Vec::new(),
         }
     }
 
@@ -381,6 +388,7 @@ mod tests {
             role: "replica".to_string(),
             upstream: Some("node2".to_string()),
             replicatefrom: Some("node2".to_string()),
+            parameter_overrides: Vec::new(),
         };
 
         let json = serde_json::to_value(&node).unwrap();
@@ -398,6 +406,7 @@ mod tests {
             role: "replica".to_string(),
             upstream: Some("node1".to_string()),
             replicatefrom: None,
+            parameter_overrides: Vec::new(),
         };
 
         let json = serde_json::to_value(&node).unwrap();
@@ -405,5 +414,35 @@ mod tests {
         assert_eq!(json["upstream"], "node1");
         // replicatefrom is always present, null when not set
         assert!(json["replicatefrom"].is_null());
+    }
+    #[test]
+    fn cascade_node_carries_parameter_overrides_and_old_json_still_parses() {
+        let node = CascadeNode {
+            name: "node2".to_string(),
+            node_id: None,
+            role: "replica".to_string(),
+            upstream: Some("node1".to_string()),
+            replicatefrom: None,
+            parameter_overrides: vec![crate::postgresql::ParameterOverride {
+                name: "max_connections".into(),
+                configured: 100,
+                used: 120,
+            }],
+        };
+        let json = serde_json::to_value(&node).unwrap();
+        assert_eq!(
+            json["parameter_overrides"],
+            serde_json::json!([{"name": "max_connections", "configured": 100, "running": 120}])
+        );
+        let back: CascadeNode = serde_json::from_value(json).unwrap();
+        assert_eq!(back, node);
+        let old: CascadeNode = serde_json::from_value(serde_json::json!({
+            "name": "n", "node_id": null, "role": "replica",
+            "upstream": null, "replicatefrom": null
+        }))
+        .unwrap();
+        assert!(old.parameter_overrides.is_empty());
+        let plain = serde_json::to_value(&old).unwrap();
+        assert!(plain.get("parameter_overrides").is_none());
     }
 }
