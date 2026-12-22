@@ -1042,15 +1042,16 @@ fn test_start_paths_write_standby_config_before_start() {
 fn test_stop_call_sites_are_audited() {
     // Direct stops left in production code (plan section 2.2b):
     // follow.rs: rejoin of a non-primary, reconfigure_replica (2);
-    // commands.rs: POST /restart while holding the lock, POST /reinitialize
-    // of a non-primary;
+    // commands.rs: POST /reinitialize of a non-primary (POST /restart while
+    // holding the lock stops through `stop_bounded`: fast, then immediate,
+    // both bounded by the lease);
     // helpers.rs: stop_after_demotion_write, shutdown of a standby (fast,
     // then immediate), stop_held_postgres of a non-primary.
     let files = [
         ("mod.rs", include_str!("../mod.rs"), 0),
         ("follow.rs", include_str!("../follow.rs"), 3),
         ("election.rs", include_str!("../election.rs"), 0),
-        ("commands.rs", include_str!("../commands.rs"), 2),
+        ("commands.rs", include_str!("../commands.rs"), 1),
         ("helpers.rs", include_str!("../helpers.rs"), 4),
         ("lineage.rs", include_str!("../lineage.rs"), 0),
         ("identity.rs", include_str!("../identity.rs"), 0),

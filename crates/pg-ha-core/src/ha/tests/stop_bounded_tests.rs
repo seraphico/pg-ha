@@ -358,8 +358,10 @@ async fn an_unanswered_restart_stop_stops_renewing_the_lock() {
     assert_eq!(resp.status, CommandStatus::Error, "{}", resp.message);
     assert!(ha.stop_pending);
     assert!(ha.fenced_unconfirmed);
+    // The one renewal before the stop; none after the unanswered stop.
+    let base = renewals(&dcs);
     let _ = ha.process_healthy_cluster().await;
-    assert_eq!(renewals(&dcs), 0);
+    assert_eq!(renewals(&dcs), base);
     assert!(!ha.is_leader());
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -577,5 +579,23 @@ async fn election_fence_with_a_frozen_postmaster_returns_in_time_and_does_not_ca
     assert!(ha.stop_pending);
     assert!(dir.join("standby.signal").is_file());
     assert!(marker(&dir).is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `stop_bounded` gives up after the wait it is given once the postmaster
+/// answered, and that is not an unanswered stop.
+#[tokio::test]
+async fn stop_bounded_gives_up_after_the_answered_wait_it_is_given() {
+    let (mut ha, dir, _dcs) = frozen_holder("sb-bounded", FakeBin::PgCtlStopAnswersNeverFinishes);
+    let start = Instant::now();
+    let result = ha.postgresql.stop_bounded("fast", ACK).await;
+    assert!(result.is_err());
+    assert!(
+        start.elapsed() >= ACK && start.elapsed() < BOUND,
+        "{:?}",
+        start.elapsed()
+    );
+    assert!(!ha.postgresql.last_stop_unacknowledged());
+    assert!(pid_file_exists(&dir));
     let _ = std::fs::remove_dir_all(&dir);
 }

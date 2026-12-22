@@ -880,6 +880,18 @@ impl Postgresql {
     /// running is never turned into a failure earlier than before: once the
     /// postmaster answered, the wait lasts as long as `pg_ctl -w` did.
     pub async fn stop(&mut self, mode: &str) -> Result<()> {
+        let limits = self.stop_limits(mode);
+        self.stop_within(mode, limits).await
+    }
+    /// `stop` whose wait after the postmaster answered is at most `wait`
+    /// (never longer than the mode's own bound). The acknowledgement bound is
+    /// unchanged, so an unanswered stop is still told apart from a slow one.
+    pub(crate) async fn stop_bounded(&mut self, mode: &str, wait: Duration) -> Result<()> {
+        let mut limits = self.stop_limits(mode);
+        limits.wait = limits.wait.min(wait);
+        self.stop_within(mode, limits).await
+    }
+    fn stop_limits(&self, mode: &str) -> StopLimits {
         #[allow(unused_mut)]
         let mut limits = StopLimits::for_mode(mode);
         #[cfg(test)]
@@ -890,7 +902,7 @@ impl Postgresql {
         if let Some(wait) = self.stop_wait_override {
             limits.wait = wait;
         }
-        self.stop_within(mode, limits).await
+        limits
     }
     async fn stop_within(&mut self, mode: &str, limits: StopLimits) -> Result<()> {
         info!(mode, "Stopping PostgreSQL");

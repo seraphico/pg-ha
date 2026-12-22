@@ -175,7 +175,7 @@ Success replies are exactly `{"message": "..."}`; the `status` and `assessment` 
 | `POST /switchover` | 202 | The old primary has stopped and released the leader lock; the candidate is not promoted yet |
 | `POST /failover` | 202 | The failover request is written to the DCS |
 | `POST /reinitialize` | 202 | The data directory is removed; the clone runs on the next HA cycle |
-| `POST /restart` | 200 | PostgreSQL has been stopped and started again |
+| `POST /restart` | 200 | PostgreSQL has been stopped and started again (on the lock holder the leader lock is renewed throughout, so no failover happens) |
 | `DELETE /switchover` | 200 | Done |
 | `POST /recovery`, `DELETE /recovery` | 200 | The DCS write is done |
 
@@ -591,7 +591,7 @@ For a parameter that requires a restart, run this by hand:
 curl -u admin:secret -X POST http://localhost:8008/restart
 ```
 
-The reply (HTTP 200, `{"message": "PostgreSQL restarted"}`) is sent after PostgreSQL has stopped and started again. On the node that holds the lock, PostgreSQL restarts in its original role. On a node that does not hold the lock, pg-ha first prepares according to the startup rules (writes `standby.signal`, and writes a rewind-check marker when `pg_controldata` shows that it last ran as a primary), then stops PostgreSQL and starts it as a standby. If preparation fails, it returns the error `Not restarting PostgreSQL: standby configuration could not be written: ...` and PostgreSQL is left untouched (see [invariants.md](invariants.md) 1a "Startup rules").
+The reply (HTTP 200, `{"message": "PostgreSQL restarted"}`) is sent after PostgreSQL has stopped and started again. On the node that holds the lock, PostgreSQL restarts in place in its original role: pg-ha renews the leader lock before the stop, between the stop and the start, and after the start, so the primary, the timeline and `/history` do not change. A fast stop that does not finish within half of the leader lease (`ttl − watchdog.safety_margin`, 15 s with `ttl: 20`) is escalated once to `-m immediate` (the start then replays WAL in crash recovery). If PostgreSQL does not start within three quarters of the lease, or `pg_ctl start` fails, pg-ha fences it if it is running and releases the lock so a normal failover can follow; the reply is `500 command_failed` with the cause. If a lock renewal fails, PostgreSQL is not started as a primary: before the stop the node is fenced as at any lost renewal, and after the stop PostgreSQL stays stopped and the next cycle releases the lock. A postmaster that never answers the stop is not escalated: the lock is not renewed and expires. On a node that does not hold the lock, pg-ha first prepares according to the startup rules (writes `standby.signal`, and writes a rewind-check marker when `pg_controldata` shows that it last ran as a primary), then stops PostgreSQL and starts it as a standby. If preparation fails, it returns the error `Not restarting PostgreSQL: standby configuration could not be written: ...` and PostgreSQL is left untouched (see [invariants.md](invariants.md) 1a "Startup rules").
 
 ### HA timing-parameter constraints
 

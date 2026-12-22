@@ -10,6 +10,7 @@ mod quorum_win_tests;
 mod recampaign_tests;
 mod rejoin_and_shutdown_tests;
 mod renewal_limit_tests;
+mod restart_lease_tests;
 mod restartpoint_wiring_tests;
 mod stop_bounded_tests;
 use super::*;
@@ -71,6 +72,8 @@ struct MockDcs {
     lock_ttl: std::sync::atomic::AtomicU64,
     /// Number of `update_leader` calls (lock renewals), whatever they return.
     leader_renewals: std::sync::atomic::AtomicUsize,
+    /// `update_leader` fails from this renewal number on (1-based).
+    fail_renewals_from: std::sync::atomic::AtomicUsize,
     /// Number of `touch_member` calls.
     touch_count: std::sync::atomic::AtomicUsize,
     /// Dynamic `/config` value for `get_config_value`.
@@ -105,6 +108,7 @@ impl MockDcs {
             renewal_limits: Mutex::new(Vec::new()),
             lock_ttl: std::sync::atomic::AtomicU64::new(30),
             leader_renewals: std::sync::atomic::AtomicUsize::new(0),
+            fail_renewals_from: std::sync::atomic::AtomicUsize::new(usize::MAX),
             touch_count: std::sync::atomic::AtomicUsize::new(0),
             config_value: Mutex::new(None),
             fail_config_reads: std::sync::atomic::AtomicBool::new(false),
@@ -141,6 +145,7 @@ impl MockDcs {
             renewal_limits: Mutex::new(Vec::new()),
             lock_ttl: std::sync::atomic::AtomicU64::new(30),
             leader_renewals: std::sync::atomic::AtomicUsize::new(0),
+            fail_renewals_from: std::sync::atomic::AtomicUsize::new(usize::MAX),
             touch_count: std::sync::atomic::AtomicUsize::new(0),
             config_value: Mutex::new(None),
             fail_config_reads: std::sync::atomic::AtomicBool::new(false),
@@ -179,6 +184,12 @@ impl MockDcs {
     fn fail_timeline_writes(&self) {
         self.fail_timeline_writes
             .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Fail every lock renewal from the `n`-th (1-based) on.
+    fn fail_renewals_from(&self, n: usize) {
+        self.fail_renewals_from
+            .store(n, std::sync::atomic::Ordering::SeqCst);
     }
 
     fn fail_leader_writes(&self) {
@@ -267,8 +278,17 @@ impl DcsAdapter for MockDcs {
     }
 
     async fn update_leader(&self, leader: &Leader) -> Result<bool> {
-        self.leader_renewals
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let nth = self
+            .leader_renewals
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        if nth
+            >= self
+                .fail_renewals_from
+                .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(crate::error::Error::Dcs("injected renewal failure".into()));
+        }
         self.leader_write_latency().await;
         self.leader_writes_fail()?;
         let held = self.leader_held_by.lock().unwrap();
@@ -987,6 +1007,13 @@ enum FakeBin {
     /// `postmaster.pid`) and never finishes (until the test removes the
     /// file): a stop that is answered and stuck.
     PgCtlStopAnswersNeverFinishes,
+    /// pg_ctl for a restart: `stop -m fast` answers (`stopping`) and never
+    /// finishes unless `pg-ha-test.fast_works` exists; other stops remove
+    /// postmaster.pid. Modes recorded. `start` is recorded in
+    /// `pg-ha-test.pg_ctl_calls`; it fails when `pg-ha-test.start_fails`
+    /// exists, never returns when `pg-ha-test.start_hangs` exists (the
+    /// postmaster is up by then), otherwise writes postmaster.pid.
+    PgCtlRestartable,
 }
 
 /// pg_rewind --target-pgdata <dir> ...: $2 is the data directory.
@@ -995,7 +1022,7 @@ const FAKE_REWIND_OK: &str =
 const FAKE_PSQL_PRIMARY: &str = "echo f\nexit 0\n";
 
 impl FakeBin {
-    const ALL: [FakeBin; 20] = [
+    const ALL: [FakeBin; 21] = [
         FakeBin::ControldataInProduction,
         FakeBin::ControldataShutDownInRecovery,
         FakeBin::ControldataFromFile,
@@ -1016,6 +1043,7 @@ impl FakeBin {
         FakeBin::PgCtlStopSendHangs,
         FakeBin::PgCtlStopSlowButAnswers,
         FakeBin::PgCtlStopAnswersNeverFinishes,
+        FakeBin::PgCtlRestartable,
     ];
 
     fn dir_name(self) -> &'static str {
@@ -1040,6 +1068,7 @@ impl FakeBin {
             FakeBin::PgCtlStopSendHangs => "pg-ctl-stop-send-hangs",
             FakeBin::PgCtlStopSlowButAnswers => "pg-ctl-stop-slow-but-answers",
             FakeBin::PgCtlStopAnswersNeverFinishes => "pg-ctl-stop-answers-never-finishes",
+            FakeBin::PgCtlRestartable => "pg-ctl-restartable",
         }
     }
 
@@ -1129,6 +1158,23 @@ impl FakeBin {
             FakeBin::PgCtlStopSlowButAnswers => vec![(
                 "pg_ctl",
                 "[ \"$1\" = stop ] || exit 1\necho \"$5\" >> \"$3/pg-ha-test.stop_modes\"\nprintf '%s\\n%s\\n1\\n5432\\n/tmp\\n*\\n1\\nstopping\\n' \"$PPID\" \"$3\" > \"$3/postmaster.pid\"\n(sleep 2.5; rm -f \"$3/postmaster.pid\") >/dev/null 2>&1 &\nexit 0\n",
+            )],
+            // start -D <dir> -l <log> -w / stop -D <dir> -m <mode> -W: $3 is the
+            // data directory, $5 the stop mode.
+            FakeBin::PgCtlRestartable => vec![(
+                "pg_ctl",
+                "d=\"$3\"\n\
+                 pid() { printf '%s\\n%s\\n1\\n5432\\n/tmp\\n*\\n1\\n%s\\n' \"$PPID\" \"$d\" \"$1\" > \"$d/postmaster.pid\"; }\n\
+                 case \"$1\" in\n\
+                 stop) echo \"$5\" >> \"$d/pg-ha-test.stop_modes\"\n\
+                   if [ \"$5\" = fast ] && [ ! -e \"$d/pg-ha-test.fast_works\" ]; then pid stopping; else rm -f \"$d/postmaster.pid\"; fi\n\
+                   exit 0;;\n\
+                 start) echo start >> \"$d/pg-ha-test.pg_ctl_calls\"\n\
+                   [ -e \"$d/pg-ha-test.start_fails\" ] && exit 1\n\
+                   pid ready\n\
+                   [ -e \"$d/pg-ha-test.start_hangs\" ] && exec sleep 30\n\
+                   exit 0;;\n\
+                 esac\nexit 1\n",
             )],
             FakeBin::PgCtlStopAnswersNeverFinishes => vec![(
                 "pg_ctl",
