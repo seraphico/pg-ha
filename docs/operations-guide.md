@@ -175,7 +175,7 @@ Basic Auth 现在用常量时间比较用户名和密码。没有文档说明的
 | `POST /switchover` | 202 | 旧主库已停库并释放 leader 锁；候选还没有晋升 |
 | `POST /failover` | 202 | failover 请求已写入 DCS |
 | `POST /reinitialize` | 202 | 数据目录已删除；下一个 HA 循环再 clone |
-| `POST /restart` | 200 | PostgreSQL 已停止并重新启动 |
+| `POST /restart` | 200 | PostgreSQL 已停止并重新启动（持锁节点全程续锁，不会发生故障转移） |
 | `DELETE /switchover` | 200 | 已完成 |
 | `POST /recovery`、`DELETE /recovery` | 200 | DCS 写入已完成 |
 
@@ -590,7 +590,7 @@ curl -u admin:secret -X PUT http://localhost:8008/config \
 curl -u admin:secret -X POST http://localhost:8008/restart
 ```
 
-PostgreSQL 停止并重新启动之后才回复（HTTP 200，`{"message": "PostgreSQL restarted"}`）。在持锁的节点上，PG 按原角色重启。在不持锁的节点上，pg-ha 先按启动规则做准备（写 `standby.signal`，`pg_controldata` 显示上次以主库运行时写 rewind 检查标记），再停库、以备库启动；准备失败时返回错误 `Not restarting PostgreSQL: standby configuration could not be written: ...`，PG 不动（见 [invariants.md](invariants.md) 1a「启动规则」）。
+PostgreSQL 停止并重新启动之后才回复（HTTP 200，`{"message": "PostgreSQL restarted"}`）。在持锁的节点上，PG 原地按原角色重启：pg-ha 在停库前、停库与启动之间、启动之后各续一次 leader 锁，所以主节点、时间线和 `/history` 都不变。fast 停库在 leader 租约（`ttl − watchdog.safety_margin`，`ttl: 20` 时为 15 秒）的一半内没有结束，会升级为一次 `-m immediate`（随后启动时通过崩溃恢复重放 WAL）。PostgreSQL 在租约的四分之三内没有启动，或 `pg_ctl start` 失败，pg-ha 在它仍在运行时先围栏，再释放锁，让正常的故障转移接手；回复为 `500 command_failed` 并带上原因。续锁失败时 PostgreSQL 不会以主库启动：停库前失败按任何续锁失败的方式围栏；停库后失败则保持停库，下一轮释放锁。postmaster 对停库无应答时不升级：不再续锁，锁自然过期。在不持锁的节点上，pg-ha 先按启动规则做准备（写 `standby.signal`，`pg_controldata` 显示上次以主库运行时写 rewind 检查标记），再停库、以备库启动；准备失败时返回错误 `Not restarting PostgreSQL: standby configuration could not be written: ...`，PG 不动（见 [invariants.md](invariants.md) 1a「启动规则」）。
 
 ### HA 时间参数约束
 

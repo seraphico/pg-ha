@@ -1,7 +1,7 @@
 //! Command processing: switchover, failover, restart, and reinitialize commands
 //! received from the management API.
 
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 
 use crate::cluster::MemberRole;
 use crate::commands::{CommandResponse, ManagementCommand};
@@ -14,6 +14,19 @@ use super::identity::PgIdentity;
 /// lock is released (D6), while the other nodes defer to it.
 fn marked_candidate_message(candidate: &str) -> String {
     format!("Candidate '{candidate}' has a rewind-check marker (not yet verified with pg_rewind)")
+}
+
+/// Rewind-check marker reason written when a restarted leader cannot be started.
+const RESTART_START_FAILED_REASON: &str =
+    "restart of the leader could not start PostgreSQL in time";
+
+/// How a restart of the lock holder splits the lease that a renewal just
+/// granted: the fast stop gets half, the start three quarters (the rest is
+/// left for the fence and the lock release).
+pub(super) fn restart_budgets(
+    lease: std::time::Duration,
+) -> (std::time::Duration, std::time::Duration) {
+    (lease / 2, lease * 3 / 4)
 }
 
 impl Ha {
@@ -295,20 +308,10 @@ impl Ha {
         // D1: pg-ha starts PostgreSQL as a primary only while holding the
         // leader lock. `is_leader` is last cycle's value (commands run before
         // get_cluster), so the lock must also be ours in the current view.
-        let holding = self.is_leader && self.is_lock_owner();
-        let stopped = if holding {
-            // Keep standby.signal absent (legitimate primary restart under the
-            // lock), but stop advertising /primary before PostgreSQL may stop
-            // being writable. A failed stop sets stop_pending so later cycles
-            // keep fencing while the lock is held.
-            self.publish_not_primary().await;
-            let result = self.postgresql.stop("fast").await;
-            self.publish_not_primary().await;
-            self.stop_pending = result.is_err();
-            // A stop the postmaster did not answer must not keep the lock.
-            self.fenced_unconfirmed = result.is_err() && self.stop_left_unanswered();
-            result
-        } else {
+        if self.is_leader && self.is_lock_owner() {
+            return self.restart_lock_holder().await;
+        }
+        let stopped = {
             // Prepare the standby start before touching PostgreSQL; if that
             // fails, leave it as it is.
             if let Err(e) = self.prepare_standby_start().await {
@@ -324,11 +327,6 @@ impl Ha {
             self.stop_after_demotion_write("fast").await
         };
         if let Err(e) = stopped {
-            if holding {
-                return CommandResponse::error(format!(
-                    "Stop failed: {e}; pg-ha keeps fencing it and holds the leader lock"
-                ));
-            }
             return CommandResponse::error(format!("Stop failed: {e}"));
         }
         if let Err(e) = self.postgresql.start().await {
@@ -337,6 +335,133 @@ impl Ha {
         // Clear pending_restart flag after successful restart
         self.dynamic_config_state.clear_pending_restart();
         CommandResponse::accepted("PostgreSQL restarted")
+    }
+
+    /// POST /restart on the lock holder: PostgreSQL restarts in place, in its
+    /// original role, while the leader lock stays ours.
+    ///
+    /// The HA loop is blocked inside this command and `run_cycle_bounded`
+    /// races it against the leader lease, so the lock is renewed before the
+    /// stop, between the stop and the start, and after the start, and every
+    /// wait is bounded by the lease of the renewal made just before it. A
+    /// failed renewal never leads to PostgreSQL being started as a primary.
+    async fn restart_lock_holder(&mut self) -> CommandResponse {
+        // Before the stop: a renewal that fails here fences the node as at any
+        // lost renewal (pause mode has no lease fence: leave it untouched).
+        if !self.renew_held_lock().await {
+            if self.is_paused {
+                return CommandResponse::error(
+                    "Restart aborted: leader lock renewal failed; PostgreSQL was not touched",
+                );
+            }
+            let _ = self.fence_for_lost_lease().await;
+            return CommandResponse::error(
+                "Restart aborted: leader lock renewal failed; pg-ha keeps fencing it and holds the leader lock",
+            );
+        }
+        self.reconcile_watchdog().await;
+        let (fast_wait, _) = restart_budgets(self.lease_remaining());
+
+        // Keep standby.signal absent (legitimate primary restart under the
+        // lock), but stop advertising /primary before PostgreSQL may stop
+        // being writable. A failed stop sets stop_pending so later cycles
+        // keep fencing while the lock is held.
+        self.publish_not_primary().await;
+        let mut result = self.postgresql.stop_bounded("fast", fast_wait).await;
+        if result.is_err()
+            && self.postgresql.is_running()
+            && !self.postgresql.last_stop_unacknowledged()
+        {
+            // The postmaster answered but the fast stop does not finish (it
+            // waits for a walsender of a frozen standby). Waiting longer would
+            // let the lease expire: escalate once.
+            warn!(
+                "pg_ctl stop -m fast did not finish within {}s during restart; escalating to -m immediate",
+                fast_wait.as_secs()
+            );
+            let immediate_wait = self.lease_remaining();
+            result = self
+                .postgresql
+                .stop_bounded("immediate", immediate_wait)
+                .await;
+        }
+        self.publish_not_primary().await;
+        self.stop_pending = result.is_err();
+        // A stop the postmaster did not answer must not keep the lock.
+        self.fenced_unconfirmed = result.is_err() && self.stop_left_unanswered();
+        if let Err(e) = result {
+            return CommandResponse::error(format!(
+                "Stop failed: {e}; pg-ha keeps fencing it and holds the leader lock"
+            ));
+        }
+
+        // Between stop and start. PostgreSQL is down, so a failed renewal has
+        // nothing to fence; it must not be started as a primary. The next
+        // cycle releases the lock and starts it as a standby.
+        if !self.renew_held_lock().await {
+            self.reconcile_watchdog().await;
+            return CommandResponse::error(
+                "Restart aborted: PostgreSQL was stopped but not started because the leader lock renewal failed; the next cycle releases the lock and starts it as a standby",
+            );
+        }
+        self.reconcile_watchdog().await;
+        let (_, start_wait) = restart_budgets(self.lease_remaining());
+        if let Err(reason) = self.arm_watchdog() {
+            return self.restart_start_failed(&reason).await;
+        }
+        let started = match tokio::time::timeout(start_wait, self.postgresql.start()).await {
+            Ok(r) => r.map_err(|e| e.to_string()),
+            // The dropped `pg_ctl start` may leave a postmaster that is still
+            // coming up; the fence below stops it.
+            Err(_) => Err(format!(
+                "PostgreSQL did not start within {}s",
+                start_wait.as_secs()
+            )),
+        };
+        if let Err(e) = started {
+            return self.restart_start_failed(&e).await;
+        }
+
+        // After the start.
+        self.reconcile_watchdog().await;
+        if !self.renew_held_lock().await {
+            let _ = self.fence_for_lost_lease().await;
+            return CommandResponse::error(
+                "Restart aborted: leader lock renewal failed after the start; PostgreSQL was fenced",
+            );
+        }
+        self.reconcile_watchdog().await;
+        self.dynamic_config_state.clear_pending_restart();
+        CommandResponse::accepted("PostgreSQL restarted")
+    }
+
+    /// The restarted leader could not be started in time: never hold the lock
+    /// with no running primary. Fence a postmaster that is coming up, then
+    /// release the lock so a normal failover can happen.
+    async fn restart_start_failed(&mut self, cause: &str) -> CommandResponse {
+        error!("Restart of the leader failed to start PostgreSQL: {cause}");
+        if self.postgresql.is_running() {
+            let _ = self
+                .fence_primary("immediate", RESTART_START_FAILED_REASON, None)
+                .await;
+        }
+        if self.release_leader_lock_if_stopped().await {
+            self.set_leader_lease(None);
+            self.reconcile_watchdog().await;
+            CommandResponse::error(format!(
+                "Start failed: {cause}; the leader lock was released so another node can take over"
+            ))
+        } else {
+            CommandResponse::error(format!(
+                "Start failed: {cause}; the leader lock could not be released (it is retried next cycle or expires after its TTL)"
+            ))
+        }
+    }
+
+    /// What is left of the lease, zero without one.
+    fn lease_remaining(&self) -> std::time::Duration {
+        self.leader_lease
+            .map_or(std::time::Duration::ZERO, |l| l.remaining())
     }
 
     async fn handle_reinitialize_command(&mut self) -> CommandResponse {
