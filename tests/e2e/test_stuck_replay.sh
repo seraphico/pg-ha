@@ -4,8 +4,8 @@
 #
 # Scenario:
 #   - S is the replica with the lowest name (it would win a tie by name), H the
-#     other replica, P the primary. Default synchronous_mode is quorum, so the
-#     rows written below are acknowledged commits (STUCK_SYNC_MODE overrides).
+#     other replica, P the primary. Default synchronous_mode is async
+#     (STUCK_SYNC_MODE=quorum or sync checks the documented no-promotion case).
 #   - S's startup process is SIGSTOPped (replay freezes), rows are written on P
 #     and S receives them, then S's walreceiver is terminated. S now has
 #     receive > replay, no receiver, and replay that cannot move. Checked with
@@ -13,12 +13,12 @@
 #   - After the stuck bound (max(60 s, 3 x ttl)): S answers /replica 503
 #     `replay_stuck`, /node shows state unknown, replay_stuck true and no
 #     wal_position, /metrics shows pg_ha_replay_stuck 1, GET /wal answers 503.
-#   - P is `docker kill`ed (a real failover). Expected (fixed): H is promoted, S
-#     never becomes primary, and every acknowledged row is on H. On an image
-#     without the fix S has the same published position as H and wins the tie
-#     by name: it takes the lock (its promotion cannot finish while the startup
-#     process is frozen) or promotes at the replay point and loses rows. The
-#     script prints which node became primary.
+#   - P is `docker kill`ed (a real failover). async: H is promoted, S never
+#     becomes primary, and every row is on H. quorum or sync: S is H's only
+#     voter and refuses /vote, so nobody is promoted (documented); S never
+#     becomes primary, every row stays on H, and the cluster has a primary again
+#     once S and P return. On an image without the fix S wins the tie by name or
+#     promotes at the replay point and loses rows.
 #
 # Run against an already running 3-node dev cluster (one docker task at a
 # time), under its own compose project:
@@ -29,7 +29,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/lib.sh"
 log_section "TEST: stuck replay is not healthy and is not promoted"
 
-SYNC_MODE="${STUCK_SYNC_MODE:-quorum}"
+SYNC_MODE="${STUCK_SYNC_MODE:-async}"
 # max(60 s, 3 x ttl): the default ttl is 20.
 STUCK_BOUND="${STUCK_BOUND:-60}"
 ROWS_BASE=500
@@ -149,8 +149,13 @@ kill_primary_and_check() {
         [ -n "$new" ] && break
         sleep 2
     done
-    log_info "primary after the kill: '${new:-none}' (expected $H; $S is the stuck standby)"
-    assert_eq "$H" "$new" "$H, not the stuck $S, became primary"
+    if [ "$SYNC_MODE" = "async" ]; then
+        log_info "primary after the kill: '${new:-none}' (expected $H; $S is the stuck standby)"
+        assert_eq "$H" "$new" "$H, not the stuck $S, became primary"
+    else
+        log_info "primary after the kill: '${new:-none}' (expected none: $S is the only voter of $H)"
+        assert_eq "" "$new" "nobody is promoted while the stuck $S is the only voter of $H"
+    fi
     sleep 30
     s_primary=$(http_get_status "$(name_to_url "$S")/primary")
     TESTS_RUN=$((TESTS_RUN + 1))
@@ -174,6 +179,15 @@ recover_and_check() {
         sleep 2
     done
     assert_eq "false" "$(node_json "$S" /node | jq -r .replay_stuck)" "$S replay_stuck clears once replay moves again"
+    if [ "$SYNC_MODE" != "async" ]; then
+        local back=""
+        for i in $(seq 1 90); do
+            back=$(find_primary)
+            [ -n "$back" ] && break
+            sleep 2
+        done
+        assert_not_empty "$back" "the cluster has a primary again after $S and $P returned"
+    fi
 }
 
 if setup_scenario && freeze_replay_on_s; then
