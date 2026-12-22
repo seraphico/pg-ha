@@ -481,6 +481,11 @@ impl Ha {
         if !self.postgresql.is_running() {
             return false;
         }
+        // A standby that cannot replay must not win, even as the only
+        // candidate: promoting it ends recovery where replay stopped.
+        if self.postgresql.replay_stuck() {
+            return false;
+        }
         if self.sync_config_unresolved() {
             return false;
         }

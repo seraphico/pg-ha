@@ -92,6 +92,8 @@ sudo mkdir -p /var/lib/pg-ha/raft /var/lib/postgresql/18/data /etc/pg-ha
 sudo chown pgha:pgha /var/lib/pg-ha/raft /var/lib/postgresql/18/data
 ```
 
+把 `kernel.core_pattern` 设成 PGDATA 之外的绝对路径（或用 `LimitCORE=0` / `ulimit -c 0` 关闭 core 文件）。相对路径会把 core 文件写进数据目录，之后 `pg_basebackup` 克隆会把它一起复制。做基础备份前，先删掉 PGDATA 里残留的 `core*` 文件。
+
 ### 部署二进制
 
 从 GitHub Release（`v*` tag 触发 `.github/workflows/release.yml`）下载对应平台的 `pg-ha-*.tar.gz`，或在本机编译。

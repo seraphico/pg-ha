@@ -26,6 +26,7 @@ pub(crate) async fn get_metrics(State(state): State<RouterState>) -> impl IntoRe
         .unwrap_or_default();
     let pending_restart: u8 = if s.pending_restart { 1 } else { 0 };
     let is_paused: u8 = if s.is_paused { 1 } else { 0 };
+    let replay_stuck: u8 = if s.replay_stuck { 1 } else { 0 };
 
     let dcs_last_seen_seconds = s
         .dcs_last_seen
@@ -52,6 +53,9 @@ pg_ha_pending_restart {pending_restart}
 # HELP pg_ha_is_paused Whether the cluster is in pause mode (1 = paused)
 # TYPE pg_ha_is_paused gauge
 pg_ha_is_paused {is_paused}
+# HELP pg_ha_replay_stuck Whether replay is stuck behind received WAL (1 = stuck)
+# TYPE pg_ha_replay_stuck gauge
+pg_ha_replay_stuck {replay_stuck}
 "#
     );
 

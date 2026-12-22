@@ -97,6 +97,10 @@ fn process_block(s: &crate::state::NodeState) -> Option<&'static str> {
 fn replica_block(s: &crate::state::NodeState) -> Option<&'static str> {
     if let Some(reason) = loop_block(s) {
         Some(reason)
+    } else if s.replay_stuck {
+        // Before process_block: a stuck node is advertised `unknown`, which
+        // would otherwise read as `pg_not_ready` and hide the real reason.
+        Some("replay_stuck")
     } else if let Some(reason) = process_block(s) {
         Some(reason)
     } else if s.role != MemberRole::Replica || s.pg_in_recovery != Some(true) {
@@ -203,6 +207,7 @@ pub(crate) async fn node_status(State(state): State<RouterState>) -> impl IntoRe
         "pending_restart": s.pending_restart,
         "pg_in_recovery": s.pg_in_recovery,
         "tags": s.tags,
+        "replay_stuck": s.replay_stuck,
     }))
 }
 /// The `sync` object of `GET /cluster`, from a fresh `/sync` read.

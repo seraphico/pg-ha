@@ -933,6 +933,13 @@ impl Ha {
 
         // Query real-time WAL position and timeline from PostgreSQL
         let (wal_position, timeline, in_recovery) = if self.postgresql.is_running() {
+            // Replay that stays still behind received WAL for this long makes
+            // `wal_status` fail: the ttl factor keeps a normal failover (the
+            // lock expires after one ttl, then the election runs) inside it.
+            self.postgresql.set_replay_stuck_after(
+                std::time::Duration::from_secs(60)
+                    .max(std::time::Duration::from_secs(self.dcs.ttl()).saturating_mul(3)),
+            );
             match self.postgresql.wal_status().await {
                 Ok(status) => (
                     Some(status.wal_position),
@@ -940,7 +947,15 @@ impl Ha {
                     status.in_recovery,
                 ),
                 Err(e) => {
-                    warn!("Failed to query WAL position: {e}");
+                    if self.postgresql.replay_stuck() {
+                        warn!(
+                            "{e}; publishing no WAL position and not advertising this node as \
+                             running. Next step: POST /reinitialize, or restart this node if \
+                             replay is paused because of insufficient parameter settings"
+                        );
+                    } else {
+                        warn!("Failed to query WAL position: {e}");
+                    }
                     (None, None, false)
                 }
             }

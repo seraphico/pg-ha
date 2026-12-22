@@ -60,6 +60,7 @@ curl -s http://localhost:8008/node | jq .
   "paused": false,
   "pending_restart": false,
   "pg_in_recovery": false,
+  "replay_stuck": false,
   "tags": {
     "clonefrom": false,
     "failover_priority": 1,
@@ -156,14 +157,14 @@ Basic Auth now compares the user name and password in constant time. The undocum
 | Route | `reason` on 503 (in check order) |
 |---|---|
 | `/primary`, `/`, `/read-write` | `ha_loop_stalled`, `pg_not_running`, `pg_not_ready`, `shutting_down` (during shutdown), `not_primary` (no leader lock, role is not primary, or recovery is observed or unknown) |
-| `/replica` | `ha_loop_stalled`, `pg_not_running`, `pg_not_ready`, `not_replica`, `rewind_check_pending`, `leaderless_stuck`, `noloadbalance` (tag), `lag_exceeds_threshold` (`?lag=N` and a known lag above N) |
+| `/replica` | `ha_loop_stalled`, `replay_stuck`, `pg_not_running`, `pg_not_ready`, `not_replica`, `rewind_check_pending`, `leaderless_stuck`, `noloadbalance` (tag), `lag_exceeds_threshold` (`?lag=N` and a known lag above N) |
 | `/health` | `pg_not_running` |
 | `/liveness` | `ha_loop_stalled` (the HA loop has not run within `ttl`) |
 | `/standby-leader` | `ha_loop_stalled`, `not_standby_leader` |
-| `/sync`, `/synchronous` | `ha_loop_stalled`, `pg_not_running`, `pg_not_ready`, `not_replica`, `rewind_check_pending`, `leaderless_stuck`, `not_sync_standby` |
-| `/async`, `/asynchronous` | `ha_loop_stalled`, `pg_not_running`, `pg_not_ready`, `not_replica`, `rewind_check_pending`, `leaderless_stuck`, `is_sync_standby` |
+| `/sync`, `/synchronous` | `ha_loop_stalled`, `replay_stuck`, `pg_not_running`, `pg_not_ready`, `not_replica`, `rewind_check_pending`, `leaderless_stuck`, `not_sync_standby` |
+| `/async`, `/asynchronous` | `ha_loop_stalled`, `replay_stuck`, `pg_not_running`, `pg_not_ready`, `not_replica`, `rewind_check_pending`, `leaderless_stuck`, `is_sync_standby` |
 
-`ha_loop_stalled` means this node's HA loop has not run within `ttl`, by exactly the rule `/liveness` uses. Every role check except `/health`, `/liveness`, `/node` and `/cluster` tests it first and no longer answers 200 from the state the loop published before it stopped (a load balancer now sees 503 and stops sending traffic to a node whose PostgreSQL does not answer). `pg_not_running` means the PostgreSQL process is not running; `pg_not_ready` means the process is running but `state` is not `running` (it is starting, or pg-ha cannot vouch for it), and `/health` is still 200 then.
+`ha_loop_stalled` means this node's HA loop has not run within `ttl`, by exactly the rule `/liveness` uses. Every role check except `/health`, `/liveness`, `/node` and `/cluster` tests it first and no longer answers 200 from the state the loop published before it stopped (a load balancer now sees 503 and stops sending traffic to a node whose PostgreSQL does not answer). `replay_stuck` means this standby has received WAL it has not replayed and its replay position has not moved for the stuck bound (see "Replica check"); it is checked before `pg_not_ready` because a stuck node is advertised as `unknown`. `pg_not_running` means the PostgreSQL process is not running; `pg_not_ready` means the process is running but `state` is not `running` (it is starting, or pg-ha cannot vouch for it), and `/health` is still 200 then.
 Without a DCS handle, or when the DCS read fails, `/sync` is always 503 (`not_sync_standby`) and `/async` can still be 200 (existing behavior; `/sync` stays fail-closed).
 
 #### Management commands
@@ -267,6 +268,25 @@ curl -s http://localhost:8008/replica?lag=1048576 | jq .
 
 A new leader clears it on the next cycle (at most `loop_wait`) and `/replica` is 200 again. `/primary` and `/health` are not affected. The `election` object of `GET /cluster` gives this node's view: `stalled` (its last two votes were both refused) and `leaderless_stuck` (any of the three cases). `hint` is `pg-ha-ctl recover` while stuck and `null` otherwise; the procedure is in "Scenario 4b" of this guide (`recover` without flags only reads).
 
+**When a standby's replay is stuck**, `/replica`, `/sync` and `/async` answer 503 with `"reason": "replay_stuck"`, `/node` shows `"replay_stuck": true` and `"state": "unknown"`, `wal_position` is `null`, `pg_ha_replay_stuck` is 1, and `GET /wal` and `POST /vote` answer 503. The node publishes no WAL position in its member record, is advertised as `unknown`, cannot win an election (even as the only candidate) and is not counted as a quorum voter. Without this, a standby that stopped replaying but kept receiving WAL published `max(receive, replay)`, could win, and a promotion would end recovery where replay stopped, losing commits the old primary had acknowledged between the replay point and the received position.
+
+A standby counts as stuck when all of these hold:
+
+- the larger of `pg_last_wal_receive_lsn()` and the receiver's `flushed_lsn` is above `pg_last_wal_replay_lsn()`;
+- `pg_last_wal_replay_lsn()` has not changed for the bound, `max(60 s, 3 x ttl)`, measured on a monotonic clock, with received WAL ahead of it at every sample (the `ttl` factor keeps a normal failover, where the lock expires after one `ttl`, inside the bound);
+- `recovery_min_apply_delay` is 0.
+
+Whether a WAL receiver is present does not matter, and a paused replay (`pg_wal_replay_pause()`, or PostgreSQL 14+ pausing on insufficient parameter settings) does not excuse the node. Once set, the state holds until the replay position changes, PostgreSQL restarts, the node leaves recovery, or an apply delay is set. An idle standby (`receive == replay`), a disconnected but caught-up standby, a standby with `recovery_min_apply_delay > 0` and a standby that has just restarted are not stuck. The check is conservative: a recovery conflict that blocks replay for longer than the bound also counts, which can only make the node refuse more. Common causes:
+
+1. The local WAL does not match the primary's (a checkpoint written locally on the same timeline, a bad record, a bad CRC): the startup process stops at the bad record.
+2. Files in `pg_wal` removed, truncated or damaged under a running or restarted server.
+3. A hung or very slow startup process (blocked storage I/O, a full disk, a frozen filesystem).
+4. Replay paused by an operator, or by PostgreSQL 14+ after it replays a `PARAMETER_CHANGE` record that raises a setting above this standby's (`recovery has paused`, `hot standby is not possible because of insufficient parameter settings`).
+5. A recovery conflict with a long query (a large or `-1` `max_standby_streaming_delay`).
+6. After a primary crash, a partial record at the end of the received WAL.
+
+See "Scenario 8" for what to do.
+
 ### Synchronous / asynchronous standby checks
 
 Once synchronous replication is enabled, the following endpoints distinguish a synchronous standby from an asynchronous standby (based on the DCS `/sync` list):
@@ -326,6 +346,9 @@ pg_ha_pending_restart 0
 # HELP pg_ha_is_paused Whether the cluster is in pause mode (1 = paused)
 # TYPE pg_ha_is_paused gauge
 pg_ha_is_paused 0
+# HELP pg_ha_replay_stuck Whether replay is stuck behind received WAL (1 = stuck)
+# TYPE pg_ha_replay_stuck gauge
+pg_ha_replay_stuck 0
 ```
 
 Failsafe does not apply under pg-ha's embedded RaftDcs and has been removed, so there is no `pg_ha_failsafe_active` metric. Cases where consensus cannot be reached are handled by lease-expiry fencing (see [invariants.md](invariants.md) L5 / "Lease-expiry fencing"). See [TODO #4](TODO.md).
@@ -1900,6 +1923,32 @@ sudo -u postgres touch /var/lib/postgresql/16/data/standby.signal
 curl -s http://localhost:8008/node | jq '{state, role, pg_in_recovery}'
 ```
 
+### Scenario 8: A standby is reported `replay_stuck`
+
+A standby that has received WAL but whose replay has not moved for the stuck bound (see "Replica check") is taken out of service: `/replica` answers 503 `replay_stuck`, it publishes no WAL position, and it cannot be elected or vote. The cluster is not otherwise affected; the other standbys keep their roles. If the primary fails while a standby is stuck, a healthy standby is promoted and the stuck one is never considered.
+
+Symptoms:
+
+- `/node` shows `"replay_stuck": true`, `"state": "unknown"` and `"wal_position": null`; `pg_ha_replay_stuck` is 1
+- The log has `WARN ... replay stuck: received WAL up to X but replay has stayed at Y for at least N s`, followed by the next step
+- In `psql` on the node, `pg_last_wal_receive_lsn()` is above `pg_last_wal_replay_lsn()` and the replay position does not move
+
+What to do:
+
+```bash
+# See the two positions, and whether replay is paused
+psql -c "SELECT pg_last_wal_receive_lsn(), pg_last_wal_replay_lsn(), pg_is_wal_replay_paused()"
+# Replay paused for insufficient parameter settings (PostgreSQL 14+, "recovery has paused" in the
+# PostgreSQL log): restart this node with the parameters at least as large as the primary's
+curl -s -X POST http://localhost:8008/restart
+# Any other cause (bad or missing local WAL, corruption): rebuild the standby from the primary
+curl -s -X POST http://localhost:8008/reinitialize
+# Confirm: replay_stuck is false again and /replica answers 200
+curl -s http://localhost:8008/node | jq '{state, replay_stuck, wal_position}'
+```
+
+The state clears by itself when the replay position moves again, when PostgreSQL restarts, or when the node leaves recovery.
+
 ---
 
 ## Debugging tips
@@ -2034,6 +2083,7 @@ When it is written: after the new primary acquires the leader lock, the entry is
 | Timeline | `pg_ha_timeline` | A change means a failover happened |
 | Pending restart | `pg_ha_pending_restart` | A manual `POST /restart` is required |
 | Pause mode | `pg_ha_is_paused` | Automatic failover is disabled |
+| Stuck replay | `pg_ha_replay_stuck` | 1 means this standby cannot replay received WAL; it is excluded from elections and votes |
 
 Failsafe does not apply under the embedded RaftDcs and has been removed. There is no `pg_ha_failsafe_active` metric.
 

@@ -60,6 +60,7 @@ curl -s http://localhost:8008/node | jq .
   "paused": false,
   "pending_restart": false,
   "pg_in_recovery": false,
+  "replay_stuck": false,
   "tags": {
     "clonefrom": false,
     "failover_priority": 1,
@@ -156,14 +157,14 @@ Basic Auth 现在用常量时间比较用户名和密码。没有文档说明的
 | 路由 | 503 的 `reason`（按检查顺序） |
 |---|---|
 | `/primary`、`/`、`/read-write` | `ha_loop_stalled`、`pg_not_running`、`pg_not_ready`、`shutting_down`（关停期间）、`not_primary`（没有 leader 锁、角色不是 primary，或观测到在恢复中或未知） |
-| `/replica` | `ha_loop_stalled`、`pg_not_running`、`pg_not_ready`、`not_replica`、`rewind_check_pending`、`leaderless_stuck`、`noloadbalance`（标签）、`lag_exceeds_threshold`（`?lag=N` 且已知 lag 大于 N） |
+| `/replica` | `ha_loop_stalled`、`replay_stuck`、`pg_not_running`、`pg_not_ready`、`not_replica`、`rewind_check_pending`、`leaderless_stuck`、`noloadbalance`（标签）、`lag_exceeds_threshold`（`?lag=N` 且已知 lag 大于 N） |
 | `/health` | `pg_not_running` |
 | `/liveness` | `ha_loop_stalled`（HA 循环在 `ttl` 内没有运行） |
 | `/standby-leader` | `ha_loop_stalled`、`not_standby_leader` |
-| `/sync`、`/synchronous` | `ha_loop_stalled`、`pg_not_running`、`pg_not_ready`、`not_replica`、`rewind_check_pending`、`leaderless_stuck`、`not_sync_standby` |
-| `/async`、`/asynchronous` | `ha_loop_stalled`、`pg_not_running`、`pg_not_ready`、`not_replica`、`rewind_check_pending`、`leaderless_stuck`、`is_sync_standby` |
+| `/sync`、`/synchronous` | `ha_loop_stalled`、`replay_stuck`、`pg_not_running`、`pg_not_ready`、`not_replica`、`rewind_check_pending`、`leaderless_stuck`、`not_sync_standby` |
+| `/async`、`/asynchronous` | `ha_loop_stalled`、`replay_stuck`、`pg_not_running`、`pg_not_ready`、`not_replica`、`rewind_check_pending`、`leaderless_stuck`、`is_sync_standby` |
 
-`ha_loop_stalled` 表示这个节点的 HA 循环在 `ttl` 内没有运行，判定与 `/liveness` 完全相同；除 `/health`、`/liveness`、`/node`、`/cluster` 外的角色检查都先判这一条，不再用循环停止前发布的旧状态回答 200（负载均衡器看到 503，不再把读写请求发给一个 PostgreSQL 已经无应答的节点）。`pg_not_running` 表示 PostgreSQL 进程没有运行；`pg_not_ready` 表示进程在运行，但 `state` 不是 `running`（正在启动，或 pg-ha 无法确认它的状态），这时 `/health` 仍是 200。
+`ha_loop_stalled` 表示这个节点的 HA 循环在 `ttl` 内没有运行，判定与 `/liveness` 完全相同；除 `/health`、`/liveness`、`/node`、`/cluster` 外的角色检查都先判这一条，不再用循环停止前发布的旧状态回答 200（负载均衡器看到 503，不再把读写请求发给一个 PostgreSQL 已经无应答的节点）。`replay_stuck` 表示这个备库已收到但没有重放的 WAL，重放位置在卡住判定时限内没有前进（见「Replica 检查」）；它排在 `pg_not_ready` 之前，因为卡住的节点对外是 `unknown`。`pg_not_running` 表示 PostgreSQL 进程没有运行；`pg_not_ready` 表示进程在运行，但 `state` 不是 `running`（正在启动，或 pg-ha 无法确认它的状态），这时 `/health` 仍是 200。
 没有 DCS 句柄或读 DCS 失败时，`/sync` 总是 503（`not_sync_standby`），`/async` 仍可能是 200（现有行为，对 `/sync` 保持 fail-closed）。
 
 #### 管理命令
@@ -266,6 +267,25 @@ curl -s http://localhost:8008/replica?lag=1048576 | jq .
 
 出现新的 leader 后下一个周期（最多 `loop_wait`）就清除，`/replica` 恢复 200。`/primary` 和 `/health` 不受影响。`GET /cluster` 里的 `election` 对象给出这个节点的判断：`stalled`（本节点最近两次投票都被拒绝）、`leaderless_stuck`（上面三种情况之一），`hint` 卡住时值为 `pg-ha-ctl recover`，否则为 `null`，指向本指南「场景 4b」的恢复流程（`recover` 不带参数只读）。
 
+**备库的重放卡住时**，`/replica`、`/sync` 和 `/async` 返回 503，`"reason": "replay_stuck"`；`/node` 显示 `"replay_stuck": true` 和 `"state": "unknown"`，`wal_position` 为 `null`，`pg_ha_replay_stuck` 为 1，`GET /wal` 和 `POST /vote` 返回 503。该节点的成员记录里不再发布 WAL 位置，对外是 `unknown`，不能赢得选举（即使它是唯一候选），也不算 quorum 投票节点。没有这条规则时，一个已停止重放但仍在接收 WAL 的备库会发布 `max(receive, replay)`，可能赢得选举；提升后恢复在重放停下的位置结束，旧主库在重放点和已收到位置之间已确认的提交就丢了。
+
+备库同时满足下面三条才算卡住：
+
+- `pg_last_wal_receive_lsn()` 和接收进程的 `flushed_lsn` 中较大的一个，高于 `pg_last_wal_replay_lsn()`；
+- `pg_last_wal_replay_lsn()` 在判定时限 `max(60 s, 3 x ttl)` 内没有变化（单调时钟计时，且每次采样时已收到的 WAL 都在它前面）；`ttl` 的倍数保证一次正常 failover（锁在一个 `ttl` 后过期）不会碰到这个时限；
+- `recovery_min_apply_delay` 为 0。
+
+有没有 WAL 接收进程不影响判定；重放被暂停（`pg_wal_replay_pause()`，或 PostgreSQL 14+ 因参数不足而暂停）也不能豁免。一旦判定为卡住，状态一直保持，直到重放位置变化、PostgreSQL 重启、节点离开恢复状态，或设置了应用延迟。空闲备库（`receive == replay`）、已断开但已追平的备库、`recovery_min_apply_delay > 0` 的备库和刚重启的备库都不算卡住。判定偏保守：恢复冲突让重放停滞超过时限也算卡住，这只会让节点多拒绝。常见原因：
+
+1. 本地 WAL 与主库不一致（在同一 timeline 上本地写了 checkpoint、坏记录、CRC 错误）：startup 进程停在坏记录上。
+2. `pg_wal` 的文件在服务运行或重启时被删除、截断或损坏。
+3. startup 进程挂起或极慢（存储 I/O 阻塞、磁盘写满、文件系统冻结）。
+4. 重放被运维暂停，或 PostgreSQL 14+ 重放了把某个参数提高到超过本备库设置的 `PARAMETER_CHANGE` 记录后自己暂停（`recovery has paused`、`hot standby is not possible because of insufficient parameter settings`）。
+5. 与长查询的恢复冲突（`max_standby_streaming_delay` 很大或为 `-1`）。
+6. 主库崩溃后，已收到的 WAL 末尾有一条不完整的记录。
+
+处理办法见「场景 8」。
+
 ### 同步 / 异步备库检查
 
 启用同步复制后，可用以下端点区分同步备库与异步备库（依据 DCS `/sync` 名单）：
@@ -325,6 +345,9 @@ pg_ha_pending_restart 0
 # HELP pg_ha_is_paused Whether the cluster is in pause mode (1 = paused)
 # TYPE pg_ha_is_paused gauge
 pg_ha_is_paused 0
+# HELP pg_ha_replay_stuck Whether replay is stuck behind received WAL (1 = stuck)
+# TYPE pg_ha_replay_stuck gauge
+pg_ha_replay_stuck 0
 ```
 
 Failsafe 在 pg-ha 的内嵌 RaftDcs 下不适用，已移除，因此没有 `pg_ha_failsafe_active` 指标。无法到达共识的场景由租约到期 fencing（见 [invariants.md](invariants.md) L5 /「租约到期围栏」）处理。见 [TODO #4](TODO.md)。
@@ -1887,6 +1910,32 @@ sudo -u postgres touch /var/lib/postgresql/16/data/standby.signal
 curl -s http://localhost:8008/node | jq '{state, role, pg_in_recovery}'
 ```
 
+### 场景 8：备库被报告为 `replay_stuck`
+
+备库已收到 WAL，但重放位置在卡住判定时限内没有前进（见「Replica 检查」），就会被摘出服务：`/replica` 返回 503 `replay_stuck`，不发布 WAL 位置，不能被选举也不能投票。集群的其它部分不受影响，其它备库保持原角色。如果卡住期间主库失效，会提升一个健康的备库，卡住的那个不会被考虑。
+
+现象：
+
+- `/node` 显示 `"replay_stuck": true`、`"state": "unknown"` 和 `"wal_position": null`；`pg_ha_replay_stuck` 为 1
+- 日志里有 `WARN ... replay stuck: received WAL up to X but replay has stayed at Y for at least N s`，后面跟着下一步建议
+- 在该节点上用 `psql` 看，`pg_last_wal_receive_lsn()` 高于 `pg_last_wal_replay_lsn()`，而且重放位置不动
+
+处理：
+
+```bash
+# 看两个位置，以及重放是否被暂停
+psql -c "SELECT pg_last_wal_receive_lsn(), pg_last_wal_replay_lsn(), pg_is_wal_replay_paused()"
+# 因参数不足而暂停重放（PostgreSQL 14+，PostgreSQL 日志里有 "recovery has paused"）：
+# 用不小于主库的参数重启本节点
+curl -s -X POST http://localhost:8008/restart
+# 其它原因（本地 WAL 损坏或缺失）：从主库重建这个备库
+curl -s -X POST http://localhost:8008/reinitialize
+# 确认：replay_stuck 回到 false，/replica 返回 200
+curl -s http://localhost:8008/node | jq '{state, replay_stuck, wal_position}'
+```
+
+重放位置重新前进、PostgreSQL 重启或节点离开恢复状态时，这个状态会自行清除。
+
 ---
 
 ## 调试技巧
@@ -2021,6 +2070,7 @@ PG_HA_USERNAME=admin PG_HA_PASSWORD=secret pg-ha-ctl \
 | Timeline | `pg_ha_timeline` | 变化说明发生了 failover |
 | 待重启 | `pg_ha_pending_restart` | 需要手动 `POST /restart` |
 | 暂停模式 | `pg_ha_is_paused` | 自动 failover 已禁用 |
+| 重放卡住 | `pg_ha_replay_stuck` | 1 表示该备库无法重放已收到的 WAL，不参与选举和投票 |
 
 Failsafe 在内嵌 RaftDcs 下不适用，已移除；没有 `pg_ha_failsafe_active` 指标。
 

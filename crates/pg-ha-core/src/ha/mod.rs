@@ -102,6 +102,10 @@ pub struct ApiSnapshot {
     pub leaderless_stuck: bool,
     /// This node's last two quorum votes were both refused.
     pub election_stalled: bool,
+    /// Replay is stuck behind received WAL (`Postgresql::replay_stuck`): no
+    /// WAL position is published, the node is advertised `unknown`, and
+    /// `/replica` is 503 with reason `replay_stuck`.
+    pub replay_stuck: bool,
 }
 
 /// Hook that writes an [`ApiSnapshot`] into the REST API state. The HA engine
@@ -374,6 +378,7 @@ impl Ha {
                 std::time::Duration::from_secs(self.dcs.ttl()),
             ),
             election_stalled: self.stuck.election_stalled(),
+            replay_stuck: pg_running && self.postgresql.replay_stuck(),
         }
     }
 
@@ -661,11 +666,17 @@ impl Ha {
     /// Member state to advertise in DCS and the REST API (see
     /// [`identity::advertised_state`]).
     pub fn advertised_state(&self) -> crate::cluster::MemberState {
-        identity::advertised_state(
+        let state = identity::advertised_state(
             self.postgresql.is_running(),
             self.postgresql.state(),
             self.pg_identity(),
-        )
+        );
+        // A standby whose replay is stuck is not a node peers may elect, count
+        // or switch over to.
+        if state == crate::cluster::MemberState::Running && self.postgresql.replay_stuck() {
+            return crate::cluster::MemberState::Unknown;
+        }
+        state
     }
 
     /// Promote a standby pg-ha configured, then confirm by observation.

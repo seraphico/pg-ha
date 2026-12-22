@@ -92,6 +92,8 @@ sudo mkdir -p /var/lib/pg-ha/raft /var/lib/postgresql/18/data /etc/pg-ha
 sudo chown pgha:pgha /var/lib/pg-ha/raft /var/lib/postgresql/18/data
 ```
 
+Set `kernel.core_pattern` to an absolute path outside PGDATA (or disable core files with `LimitCORE=0` / `ulimit -c 0`). A relative pattern writes a core file into the data directory, and a `pg_basebackup` clone then copies it. Delete any stray `core*` files from PGDATA before taking a base backup.
+
 ### Deploying the Binaries
 
 Download the `pg-ha-*.tar.gz` for the platform from the GitHub Release (a `v*` tag triggers `.github/workflows/release.yml`), or compile locally.

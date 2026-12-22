@@ -261,6 +261,9 @@ pub struct Postgresql {
     /// [`ReceivedWal`]). A Mutex because `wal_status` takes `&self`; an Arc so
     /// [`Postgresql::live_wal_probe`] handles read and update the same memory.
     last_received_wal: std::sync::Arc<std::sync::Mutex<Option<ReceivedWal>>>,
+    /// Replay progress between samples (see [`replay_stuck`]). Shared with
+    /// [`Postgresql::live_wal_probe`] handles like `last_received_wal`.
+    replay_tracker: std::sync::Arc<std::sync::Mutex<ReplayTracker>>,
     /// Postmaster run (see `postmaster_run_key`) for which a restartpoint was
     /// already tried (see [`Postgresql::spawn_restartpoint_once`]).
     restartpoint_tried: std::sync::Arc<std::sync::Mutex<Option<String>>>,
@@ -424,6 +427,97 @@ pub(crate) struct ReplicaWalSample {
     /// `pg_control_recovery()`: (`min_recovery_end_timeline`,
     /// `min_recovery_end_lsn`). `None` when not read or both are zero.
     pub(crate) min_recovery_end: Option<(u64, u64)>,
+    /// `pg_is_wal_replay_paused()`. Only used in the log message: a paused
+    /// replay does not excuse a node.
+    pub(crate) replay_paused: Option<bool>,
+    /// `recovery_min_apply_delay` in milliseconds (0 when unset).
+    pub(crate) apply_delay_ms: Option<u64>,
+}
+
+/// Shortest time replay may stay still behind received WAL before the node
+/// is called stuck. The HA engine raises it to `3 x ttl`.
+pub(crate) const DEFAULT_REPLAY_STUCK_AFTER: Duration = Duration::from_secs(60);
+
+/// What `wal_status` remembers between samples to decide whether replay is
+/// stuck (see [`replay_stuck`]).
+#[derive(Debug, Clone)]
+pub(crate) struct ReplayTracker {
+    /// `pg_postmaster_start_time()` of the run the fields below belong to.
+    postmaster_start: Option<String>,
+    /// Replay LSN at the last sample.
+    replay_lsn: u64,
+    /// Monotonic time since which the replay LSN has not changed while
+    /// received WAL was ahead of it.
+    since: std::time::Instant,
+    /// Once set it stays until the replay LSN changes, the postmaster
+    /// restarts, the node leaves recovery or the apply delay is non-zero.
+    latched: bool,
+    /// How long replay may stay still.
+    bound: Duration,
+}
+
+impl ReplayTracker {
+    pub(crate) fn new() -> Self {
+        Self {
+            postmaster_start: None,
+            replay_lsn: 0,
+            since: std::time::Instant::now(),
+            latched: false,
+            bound: DEFAULT_REPLAY_STUCK_AFTER,
+        }
+    }
+
+    fn reset(&mut self, now: std::time::Instant) {
+        self.postmaster_start = None;
+        self.replay_lsn = 0;
+        self.since = now;
+        self.latched = false;
+    }
+}
+
+/// A standby is stuck when WAL it has received (or is receiving) is ahead of
+/// its replay position and the replay position has not moved for `bound`.
+///
+/// Such a node must not publish a position, win an election or vote: if it
+/// were promoted, recovery would end where replay stopped and commits the old
+/// primary acknowledged beyond that point would be lost. Whether the
+/// receiver is present does not matter (a receiver restarting at a bad record
+/// is the same defect), and replay paused does not excuse the node. A
+/// non-zero `recovery_min_apply_delay` does: replay is late on purpose and
+/// promotion skips the delay. An idle standby (`receive == replay`) is never
+/// stuck. The result latches until replay moves.
+pub(crate) fn replay_stuck(
+    sample: &ReplicaWalSample,
+    tracker: &mut ReplayTracker,
+    now: std::time::Instant,
+    bound: Duration,
+) -> bool {
+    tracker.bound = bound;
+    let replay = sample.replay_lsn.unwrap_or(0);
+    let ahead = received_lsn(sample) > replay;
+    let delayed = sample.apply_delay_ms.unwrap_or(0) > 0;
+    let same_run =
+        tracker.postmaster_start.is_some() && tracker.postmaster_start == sample.postmaster_start;
+    if !ahead || delayed || !same_run || tracker.replay_lsn != replay {
+        tracker.reset(now);
+        tracker
+            .postmaster_start
+            .clone_from(&sample.postmaster_start);
+        tracker.replay_lsn = replay;
+        return false;
+    }
+    if !tracker.latched && now.saturating_duration_since(tracker.since) >= bound {
+        tracker.latched = true;
+    }
+    tracker.latched
+}
+
+/// Highest WAL position this standby has received.
+fn received_lsn(sample: &ReplicaWalSample) -> u64 {
+    sample
+        .receive_lsn
+        .unwrap_or(0)
+        .max(sample.receiver.map_or(0, |(flushed, _)| flushed))
 }
 
 /// How a replica's published timeline relates to its published position.
@@ -645,6 +739,7 @@ impl Postgresql {
             in_recovery: None,
             starts_blocked: false,
             last_received_wal: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            replay_tracker: std::sync::Arc::new(std::sync::Mutex::new(ReplayTracker::new())),
             restartpoint_tried: std::sync::Arc::new(std::sync::Mutex::new(None)),
             #[cfg(test)]
             fake_running: false,
@@ -1526,6 +1621,23 @@ impl Postgresql {
         ))
     }
 
+    /// True while the last replica samples showed replay stuck behind
+    /// received WAL (see [`replay_stuck`]). `wal_status` returns an error
+    /// while this holds.
+    pub fn replay_stuck(&self) -> bool {
+        self.replay_tracker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .latched
+    }
+    /// How long replay may stay still behind received WAL before the node
+    /// counts as stuck.
+    pub fn set_replay_stuck_after(&self, bound: Duration) {
+        self.replay_tracker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .bound = bound;
+    }
     /// Get WAL position and timeline information
     pub async fn wal_status(&self) -> Result<WalStatus> {
         let connstr = self.connection_string();
@@ -1562,7 +1674,10 @@ impl Postgresql {
                 r.received_tli, \
                 pg_postmaster_start_time(), \
                 (SELECT min_recovery_end_timeline FROM pg_control_recovery()), \
-                (SELECT min_recovery_end_lsn - '0/0' FROM pg_control_recovery()) \
+                (SELECT min_recovery_end_lsn - '0/0' FROM pg_control_recovery()), \
+                pg_is_wal_replay_paused(), \
+                (SELECT setting::bigint FROM pg_settings \
+                    WHERE name = 'recovery_min_apply_delay') \
                 FROM (SELECT 1) AS one \
                 LEFT JOIN pg_stat_wal_receiver AS r ON true";
 
@@ -1582,9 +1697,37 @@ impl Postgresql {
                     sample.postmaster_start = row.get(5).map(str::to_owned);
                     sample.min_recovery_end =
                         num(6).zip(num(7)).filter(|&(tl, lsn)| tl > 0 && lsn > 0);
+                    // Appended columns: absent in older fixtures.
+                    let appended = |i: usize| row.try_get(i).ok().flatten();
+                    sample.replay_paused = appended(8).map(|v| v == "t");
+                    sample.apply_delay_ms = appended(9).and_then(|v| v.parse().ok());
                 }
             }
 
+            let stuck_message = {
+                let mut tracker = self
+                    .replay_tracker
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let bound = tracker.bound;
+                let stuck = replay_stuck(&sample, &mut tracker, std::time::Instant::now(), bound);
+                stuck.then(|| {
+                    format!(
+                        "replay stuck: received WAL up to {} but replay has stayed at {} for at least {} s{}",
+                        format_lsn(received_lsn(&sample)),
+                        format_lsn(sample.replay_lsn.unwrap_or(0)),
+                        bound.as_secs(),
+                        if sample.replay_paused == Some(true) {
+                            " (replay is paused)"
+                        } else {
+                            ""
+                        }
+                    )
+                })
+            };
+            if let Some(message) = stuck_message {
+                return Err(Error::Postgres(message));
+            }
             let mut last = self
                 .last_received_wal
                 .lock()
@@ -1607,6 +1750,10 @@ impl Postgresql {
                 in_recovery: true,
             })
         } else {
+            self.replay_tracker
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .reset(std::time::Instant::now());
             // Primary: current WAL position and the timeline WAL is inserted
             // on (exact; the checkpoint timeline lags a promote until the
             // first checkpoint on the new timeline completes).
@@ -1831,6 +1978,9 @@ impl Postgresql {
     pub fn live_wal_probe(&self) -> PgLiveWalProbe {
         let mut handle = Postgresql::new(self.config.clone());
         handle.last_received_wal = std::sync::Arc::clone(&self.last_received_wal);
+        handle.replay_tracker = std::sync::Arc::clone(&self.replay_tracker);
+        #[cfg(test)]
+        handle.set_fake_running(self.fake_running);
         PgLiveWalProbe {
             pg: handle,
             fence_lock: tokio::sync::Mutex::new(()),

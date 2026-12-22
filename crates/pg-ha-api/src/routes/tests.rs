@@ -3274,6 +3274,7 @@ async fn node_has_the_fixed_body_and_patroni_is_gone() {
             "cluster_id",
             "raft_role",
             "raft_removed",
+            "replay_stuck",
             "role",
             "state",
             "timeline",
@@ -4344,5 +4345,117 @@ mod member {
         assert!(json["membership"].is_null(), "{json}");
         assert_eq!(json["members"], json!([]));
         let _ = Arc::strong_count(&dcs);
+    }
+}
+
+#[tokio::test]
+async fn a_node_with_stuck_replay_is_not_a_healthy_replica() {
+    for path in ["/replica", "/sync", "/async"] {
+        let state = test_state();
+        set_replica(&state).await;
+        // What the HA engine reports for a stuck standby: advertised
+        // `unknown` and no position. The reason must be the real one, not
+        // `pg_not_ready`.
+        state
+            .update(|s| {
+                s.state = MemberState::Unknown;
+                s.wal_position = None;
+                s.replay_stuck = true;
+            })
+            .await;
+        assert_health_route(
+            &state,
+            path,
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some("replay_stuck"),
+        )
+        .await;
+    }
+    let state = test_state();
+    set_replica(&state).await;
+    state
+        .update(|s| {
+            s.state = MemberState::Unknown;
+            s.wal_position = None;
+            s.replay_stuck = true;
+        })
+        .await;
+    let (_, node) = json_of(&state, "/node").await;
+    assert_eq!(node["replay_stuck"], true);
+    assert_eq!(node["state"], "unknown");
+    assert!(node["wal_position"].is_null());
+    let (_, metrics) = body_text(state, "/metrics").await;
+    assert!(metrics.contains("# TYPE pg_ha_replay_stuck gauge"));
+    assert!(metrics.contains("\npg_ha_replay_stuck 1\n"));
+}
+
+#[tokio::test]
+async fn a_healthy_replica_reports_replay_not_stuck() {
+    let state = test_state();
+    set_replica(&state).await;
+    let (_, node) = json_of(&state, "/node").await;
+    assert_eq!(node["replay_stuck"], false);
+    let (_, metrics) = body_text(state, "/metrics").await;
+    assert!(metrics.contains("\npg_ha_replay_stuck 0\n"));
+}
+
+/// `/wal` and `/vote` answer 503 when the live read fails because replay is
+/// stuck (the probe error is the stuck-replay error).
+mod stuck_replay_probes {
+    use super::*;
+    use async_trait::async_trait;
+    use pg_ha_core::error::{Error, Result as CoreResult};
+    use pg_ha_core::{LiveWalProbe, VoteFencer, WalStatus};
+    use std::sync::Arc;
+
+    const STUCK: &str = "replay stuck: received WAL up to 0/407E000 but replay has stayed at 0/404B7D0 for at least 60 s";
+
+    struct Stuck;
+    #[async_trait]
+    impl LiveWalProbe for Stuck {
+        async fn probe(&self) -> CoreResult<WalStatus> {
+            Err(Error::Postgres(STUCK.into()))
+        }
+    }
+    #[async_trait]
+    impl VoteFencer for Stuck {
+        async fn fence_and_read(&self) -> CoreResult<WalStatus> {
+            Err(Error::Postgres(STUCK.into()))
+        }
+    }
+
+    async fn call(app: axum::Router, method: &str, uri: &str) -> (StatusCode, serde_json::Value) {
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    #[tokio::test]
+    async fn wal_and_vote_refuse_while_replay_is_stuck() {
+        let state = test_state()
+            .with_wal_probe(Arc::new(Stuck))
+            .with_vote_fencer(Arc::new(Stuck));
+        let app = build_router(state);
+        for (method, uri) in [("GET", "/wal"), ("POST", "/vote")] {
+            let (status, body) = call(app.clone(), method, uri).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{uri}");
+            assert!(
+                body["message"].as_str().unwrap().contains("replay stuck"),
+                "{body}"
+            );
+            assert!(body.get("wal_position").is_none(), "{body}");
+        }
     }
 }
