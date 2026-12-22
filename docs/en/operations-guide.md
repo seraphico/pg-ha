@@ -1925,7 +1925,7 @@ curl -s http://localhost:8008/node | jq '{state, role, pg_in_recovery}'
 
 ### Scenario 8: A standby is reported `replay_stuck`
 
-A standby that has received WAL but whose replay has not moved for the stuck bound (see "Replica check") is taken out of service: `/replica` answers 503 `replay_stuck`, it publishes no WAL position, and it cannot be elected or vote. The cluster is not otherwise affected; the other standbys keep their roles. If the primary fails while a standby is stuck, a healthy standby is promoted and the stuck one is never considered.
+A standby that has received WAL but whose replay has not moved for the stuck bound (see "Replica check") is taken out of service: `/replica` answers 503 `replay_stuck`, it publishes no WAL position, and it cannot be elected or vote. The cluster is not otherwise affected; the other standbys keep their roles. If the primary fails while a standby is stuck, the stuck one is never promoted. In async mode a healthy standby is promoted. In quorum or sync mode where the stuck node is a voter, no standby is promoted: the vote cannot count the stuck node (log `quorum vote refused: InsufficientVotes`), because commits the old primary acknowledged may sit in the WAL that node received but did not replay. The cluster stays without a primary until the stuck node recovers (restart or reinitialize it) or the old primary returns; if neither happens, follow "Scenario 4b" (`pg-ha-ctl recover`).
 
 Symptoms:
 

@@ -1912,7 +1912,7 @@ curl -s http://localhost:8008/node | jq '{state, role, pg_in_recovery}'
 
 ### 场景 8：备库被报告为 `replay_stuck`
 
-备库已收到 WAL，但重放位置在卡住判定时限内没有前进（见「Replica 检查」），就会被摘出服务：`/replica` 返回 503 `replay_stuck`，不发布 WAL 位置，不能被选举也不能投票。集群的其它部分不受影响，其它备库保持原角色。如果卡住期间主库失效，会提升一个健康的备库，卡住的那个不会被考虑。
+备库已收到 WAL，但重放位置在卡住判定时限内没有前进（见「Replica 检查」），就会被摘出服务：`/replica` 返回 503 `replay_stuck`，不发布 WAL 位置，不能被选举也不能投票。集群的其它部分不受影响，其它备库保持原角色。如果卡住期间主库失效，卡住的那个不会被提升。async 模式会提升一个健康的备库；quorum 或 sync 模式下，如果卡住的节点是 voter，则不会提升任何备库：投票无法统计卡住的节点（日志 `quorum vote refused: InsufficientVotes`），因为旧主库已确认的提交可能在该节点已收到但未重放的 WAL 里。集群会一直没有主库，直到卡住的节点恢复（重启或重新初始化）或旧主库回来；两者都不发生时，按「场景 4b」操作（`pg-ha-ctl recover`）。
 
 现象：
 
