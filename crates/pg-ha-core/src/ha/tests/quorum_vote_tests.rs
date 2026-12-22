@@ -193,7 +193,26 @@ fn build(
     local_probe: Arc<dyn LiveWalProbe>,
     peers: Option<Arc<dyn PeerWalProbe>>,
 ) -> (Ha, PathBuf) {
-    let (mut ha, dir) = identity_test_ha("test_node", label, dcs.clone(), Some(true), true);
+    build_on_port(label, setup, dcs, local_probe, peers, 1)
+}
+/// `build` with this node's PostgreSQL at 127.0.0.1:`port`.
+fn build_on_port(
+    label: &str,
+    setup: Setup,
+    dcs: &Arc<MockDcs>,
+    local_probe: Arc<dyn LiveWalProbe>,
+    peers: Option<Arc<dyn PeerWalProbe>>,
+    port: u16,
+) -> (Ha, PathBuf) {
+    let (mut ha, dir, _tx) = identity_test_ha_on_port(
+        "test_node",
+        label,
+        dcs.clone(),
+        Some(true),
+        true,
+        None,
+        port,
+    );
     ha.set_local_wal_probe(local_probe);
     if let Some(p) = peers {
         ha.set_peer_probe(p);
@@ -2371,4 +2390,151 @@ fn counted_or_unrelated_answers_add_no_note() {
     assert_eq!(note(&[pos("node3", 92, 0x57563D0)]), "");
     // A non-voter is not a voter that failed to count.
     assert_eq!(note(&[pos("node2", 91, 0x57546B0)]), "");
+}
+
+// ─────────────────── A standby whose replay is stuck ───────────────────
+
+mod stuck_replay {
+    use super::super::fake_pg::{FakePg, Reply};
+    use super::*;
+
+    /// A standby's answer to the replica WAL query: `receive` and `replay` are
+    /// LSNs in bytes, no receiver is streaming, replay is not delayed.
+    async fn standby_pg(receive: u64, replay: u64) -> FakePg {
+        FakePg::start(vec![
+            (
+                "pg_is_in_recovery",
+                Reply::Rows(vec!["pg_is_in_recovery"], vec![vec!["t".into()]]),
+            ),
+            (
+                "pg_last_wal_receive_lsn",
+                Reply::Rows(
+                    vec!["c"; 10],
+                    vec![vec![
+                        receive.to_string(),
+                        replay.to_string(),
+                        "1".into(),
+                        String::new(),
+                        String::new(),
+                        "2026-12-22 10:00:00+00".into(),
+                        String::new(),
+                        String::new(),
+                        "f".into(),
+                        "0".into(),
+                    ]],
+                ),
+            ),
+        ])
+        .await
+    }
+
+    /// Received 0/407E000, replayed only 0/404B7D0.
+    const RECEIVED: u64 = 0x407_E000;
+    const REPLAYED: u64 = 0x404_B7D0;
+
+    /// Samples the standby until its replay counts as stuck (a zero bound:
+    /// the second sample with the same replay position latches).
+    async fn make_stuck(ha: &Ha) {
+        ha.postgresql.set_replay_stuck_after(Duration::ZERO);
+        let _ = ha.postgresql.wal_status().await;
+        let err = ha.postgresql.wal_status().await.unwrap_err().to_string();
+        assert!(err.contains("replay stuck"), "{err}");
+        assert!(ha.postgresql.replay_stuck());
+    }
+
+    fn quorum_ha(label: &str, port: u16, peers: FakePeers) -> (Ha, PathBuf) {
+        let dcs = Arc::new(MockDcs::new());
+        // The own probe is the HA engine's real one, on the fake server.
+        let probe: Arc<dyn LiveWalProbe> = Arc::new(FakeLocal(Err("replaced below".into())));
+        let (mut ha, dir) = build_on_port(
+            label,
+            Setup::quorum(),
+            &dcs,
+            probe,
+            Some(Arc::new(FakePeersView(peers))),
+            port,
+        );
+        ha.set_local_wal_probe(Arc::new(ha.postgresql.live_wal_probe()));
+        (ha, dir)
+    }
+
+    #[tokio::test]
+    async fn the_own_vote_probe_refuses_while_replay_is_stuck() {
+        let pg = standby_pg(RECEIVED, REPLAYED).await;
+        let peers = FakePeers::new().ok("node2", 1, 50).ok("node3", 1, 50);
+        let (ha, dir) = quorum_ha("stuck-own-vote", pg.port, peers);
+        // Not stuck yet: the same node, same answers, gets its vote.
+        assert!(
+            !matches!(ha.quorum_vote().await, VoteGate::Refuse(ref m) if m.contains("own WAL")),
+            "a standby that has not been still for the bound is not refused"
+        );
+        make_stuck(&ha).await;
+        match ha.quorum_vote().await {
+            VoteGate::Refuse(m) => {
+                assert!(m.contains("own WAL unreadable"), "{m}");
+                assert!(m.contains("replay stuck"), "{m}");
+            }
+            _ => panic!("a stuck standby must refuse its own vote"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn the_live_probe_that_serves_wal_and_vote_fails_while_replay_is_stuck() {
+        let pg = standby_pg(RECEIVED, REPLAYED).await;
+        let (ha, dir) = quorum_ha("stuck-live-probe", pg.port, FakePeers::new());
+        let probe = ha.postgresql.live_wal_probe();
+        assert!(probe.probe().await.is_ok());
+        make_stuck(&ha).await;
+        // A handle taken before or after sees the shared state.
+        assert!(probe.probe().await.is_err());
+        assert!(ha.postgresql.live_wal_probe().probe().await.is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_stuck_peer_is_not_counted_as_a_voter() {
+        // node2 is stuck: its /vote answers 503 and its record is `unknown`.
+        // node3 is healthy but behind. q = 1 needs one answer from the others.
+        let pg = standby_pg(100, 100).await;
+        let peers = FakePeers::new()
+            .err("node2", PeerProbeError::Status(503))
+            .err("node3", PeerProbeError::Status(503));
+        let (ha, dir) = quorum_ha("stuck-peer-503", pg.port, peers);
+        match ha.quorum_vote().await {
+            VoteGate::Refuse(m) => assert!(m.contains("InsufficientVotes"), "{m}"),
+            _ => panic!("refused voters must not make the quorum"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_stuck_member_record_is_not_a_vote_target() {
+        let dcs = Arc::new(MockDcs::new());
+        let peers = Arc::new(FakePeers::new().ok("node3", 1, 50));
+        let mut setup = Setup::quorum();
+        // What a stuck node publishes: state unknown, no WAL position.
+        setup.members[1] = Member {
+            state: MemberState::Unknown,
+            wal_position: None,
+            ..member_at("node2", 0)
+        };
+        let (ha, dir) = build(
+            "stuck-record",
+            setup,
+            &dcs,
+            local(Some(1), 100),
+            Some(peers.clone()),
+        );
+        let _ = ha.quorum_vote().await;
+        let _ = std::fs::remove_dir_all(&dir);
+        let asked: Vec<String> = peers
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect();
+        assert_eq!(asked, vec!["node3".to_string()]);
+    }
 }

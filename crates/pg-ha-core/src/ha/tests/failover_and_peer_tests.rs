@@ -527,6 +527,7 @@ async fn test_replica_without_a_restartpoint_still_wins_on_lsn() {
             receiver: Some((receive, 6)),
             postmaster_start: Some(run.clone()),
             min_recovery_end: None,
+            ..Default::default()
         };
         let last = resolve_replica_wal(&streaming, None).remember;
         // The leader died: its last WAL (shutdown checkpoint) arrived

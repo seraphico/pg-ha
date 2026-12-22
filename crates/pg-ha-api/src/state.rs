@@ -84,6 +84,9 @@ pub struct NodeState {
     pub leaderless_stuck: bool,
     /// This node's last two quorum votes were both refused.
     pub election_stalled: bool,
+    /// Replay is stuck behind received WAL; `/replica` is 503 with reason
+    /// `replay_stuck`.
+    pub replay_stuck: bool,
 }
 
 impl AppState {
@@ -112,6 +115,7 @@ impl AppState {
                 quorum_n: None,
                 leaderless_stuck: false,
                 election_stalled: false,
+                replay_stuck: false,
             })),
             dcs: None,
             lease_timing: None,
@@ -155,6 +159,7 @@ impl AppState {
                 quorum_n: None,
                 leaderless_stuck: false,
                 election_stalled: false,
+                replay_stuck: false,
             })),
             dcs: Some(dcs),
             lease_timing: Some(lease_timing),
@@ -240,6 +245,7 @@ impl NodeState {
         self.quorum_n = snapshot.quorum_n;
         self.leaderless_stuck = snapshot.leaderless_stuck;
         self.election_stalled = snapshot.election_stalled;
+        self.replay_stuck = snapshot.replay_stuck;
     }
 
     /// H1: `/primary` is 200 exactly when this node holds the leader lock,
@@ -306,6 +312,7 @@ mod tests {
             quorum_n: Some(1),
             leaderless_stuck: true,
             election_stalled: true,
+            replay_stuck: true,
         }
     }
 
@@ -321,11 +328,13 @@ mod tests {
             );
             assert_eq!(s.quorum_n, Some(1));
             assert!(s.leaderless_stuck && s.election_stalled);
+            assert!(s.replay_stuck);
         }
         let mut unknown = snapshot();
         unknown.quorum_n = None;
         unknown.leaderless_stuck = false;
         unknown.election_stalled = false;
+        unknown.replay_stuck = false;
         unknown.timeline = None;
         unknown.wal_position = None;
         unknown.replication_lag = None;
@@ -337,5 +346,6 @@ mod tests {
         );
         assert_eq!(s.quorum_n, None);
         assert!(!s.leaderless_stuck && !s.election_stalled);
+        assert!(!s.replay_stuck);
     }
 }

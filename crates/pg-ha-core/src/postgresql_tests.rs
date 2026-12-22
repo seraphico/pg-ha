@@ -1542,6 +1542,7 @@ fn sample(
         receiver,
         postmaster_start: Some(RUN.to_string()),
         min_recovery_end: None,
+        ..Default::default()
     }
 }
 fn with_min(mut s: ReplicaWalSample, timeline: u64, lsn: u64) -> ReplicaWalSample {
@@ -1789,6 +1790,7 @@ fn live_wal_probe_shares_receiver_memory() {
         receiver: None,
         postmaster_start: Some("2026-01-01 00:00:00+00".to_string()),
         min_recovery_end: None,
+        ..Default::default()
     };
     let r = resolve_replica_wal(&sample, seen.as_ref());
     assert_eq!(r.timeline, Some(6));
@@ -2177,4 +2179,124 @@ fn restartpoint_attempt_is_claimed_once_per_postmaster_start() {
     assert!(pg.claim_restartpoint_attempt(), "new start");
     assert!(!pg.claim_restartpoint_attempt());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ─────────────────── Stuck replay detection ───────────────────
+
+mod stuck_replay {
+    use super::*;
+    use std::time::Instant;
+
+    const BOUND: Duration = Duration::from_secs(60);
+
+    /// Received `receive`, replayed `replay`, no receiver streaming.
+    fn behind(receive: u64, replay: u64) -> ReplicaWalSample {
+        sample(Some(receive), Some(replay), Some(1), None)
+    }
+
+    /// Feed `samples` one by one at `t0 + offset` seconds; the verdicts.
+    fn run(samples: &[(u64, ReplicaWalSample)]) -> Vec<bool> {
+        let t0 = Instant::now();
+        let mut tracker = ReplayTracker::new();
+        samples
+            .iter()
+            .map(|(secs, s)| replay_stuck(s, &mut tracker, t0 + Duration::from_secs(*secs), BOUND))
+            .collect()
+    }
+
+    #[test]
+    fn stuck_once_replay_stays_still_for_the_bound() {
+        let s = behind(200, 100);
+        assert_eq!(
+            run(&[(0, s.clone()), (59, s.clone()), (60, s.clone())]),
+            [false, false, true],
+            "equality at the bound counts as stuck"
+        );
+    }
+
+    #[test]
+    fn moving_replay_resets_the_clock() {
+        assert_eq!(
+            run(&[
+                (0, behind(200, 100)),
+                (50, behind(200, 101)),
+                (100, behind(200, 101)),
+                (109, behind(200, 101)),
+            ]),
+            [false; 4]
+        );
+    }
+
+    #[test]
+    fn an_idle_standby_is_never_stuck() {
+        let s = behind(100, 100);
+        assert_eq!(run(&[(0, s.clone()), (600, s.clone())]), [false, false]);
+    }
+
+    #[test]
+    fn a_replay_apply_delay_excuses_the_node() {
+        let mut s = behind(200, 100);
+        s.apply_delay_ms = Some(30_000);
+        assert_eq!(run(&[(0, s.clone()), (600, s.clone())]), [false, false]);
+    }
+
+    #[test]
+    fn paused_replay_does_not_excuse_the_node() {
+        let mut s = behind(200, 100);
+        s.replay_paused = Some(true);
+        assert_eq!(run(&[(0, s.clone()), (60, s.clone())]), [false, true]);
+    }
+
+    #[test]
+    fn a_streaming_receiver_does_not_excuse_the_node() {
+        let mut s = behind(200, 100);
+        s.receiver = Some((300, 1));
+        assert_eq!(run(&[(0, s.clone()), (60, s.clone())]), [false, true]);
+    }
+
+    #[test]
+    fn a_receiver_that_flaps_does_not_clear_the_latch() {
+        let without = behind(200, 100);
+        let mut with = behind(200, 100);
+        with.receiver = Some((200, 1));
+        assert_eq!(
+            run(&[
+                (0, without.clone()),
+                (60, without.clone()),
+                (61, with.clone()),
+                (62, without.clone()),
+            ]),
+            [false, true, true, true]
+        );
+    }
+
+    #[test]
+    fn a_new_postmaster_resets_the_state() {
+        let s = behind(200, 100);
+        let mut restarted = s.clone();
+        restarted.postmaster_start = Some("2026-10-27 09:00:00+00".into());
+        assert_eq!(
+            run(&[
+                (0, s.clone()),
+                (60, s.clone()),
+                (61, restarted.clone()),
+                (62, restarted.clone()),
+            ]),
+            [false, true, false, false]
+        );
+    }
+
+    #[test]
+    fn the_latch_holds_until_replay_moves() {
+        let s = behind(200, 100);
+        assert_eq!(
+            run(&[
+                (0, s.clone()),
+                (60, s.clone()),
+                (600, s.clone()),
+                (601, behind(200, 150)),
+            ]),
+            [false, true, true, false]
+        );
+    }
 }
