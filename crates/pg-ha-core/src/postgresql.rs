@@ -1256,7 +1256,19 @@ impl Postgresql {
     ///    unreadable control file the same way.)
     /// 2. A live postmaster for this data directory: error, nothing touched
     ///    (single-user mode on a running instance would corrupt it).
-    /// 3. `standby.signal` and `recovery.signal` are renamed aside, `postgres
+    /// 3. pg_controldata says `in archive recovery`: a standby that was
+    ///    stopped in the middle of recovery. Error, nothing touched. Crash
+    ///    recovery in single-user mode would end recovery locally and write an
+    ///    end-of-recovery checkpoint on the SAME timeline that the primary
+    ///    does not have; the standby's WAL would no longer be a prefix of the
+    ///    primary's, `pg_rewind` would see equal timelines and do nothing, and
+    ///    the standby could never replay past that point. PostgreSQL ends
+    ///    recovery on a standby only by promotion, and only a primary may add
+    ///    a checkpoint record, so the caller keeps the data (hold) or
+    ///    re-clones it.
+    /// 4. Any other unclean state (`in production`, `in crash recovery`,
+    ///    `shutting down`, a former primary): `standby.signal` and
+    ///    `recovery.signal` are renamed aside, `postgres
     ///    --single -F -D <pgdata> template1` runs with stdin from /dev/null
     ///    (crash recovery, end-of-recovery checkpoint on the SAME timeline, no
     ///    promotion, no new timeline), the signal files are renamed back in
@@ -1300,6 +1312,11 @@ impl Postgresql {
             return Err(Error::Postgres(format!(
                 "cannot run single-user crash recovery: a postmaster is running for {} (pg_control: '{state}')",
                 self.config.data_dir.display()
+            )));
+        }
+        if state.trim() == "in archive recovery" {
+            return Err(Error::Postgres(format!(
+                "standby in archive recovery cannot be crash-recovered locally (pg_control: '{state}'): single-user recovery would write an end-of-recovery checkpoint that the primary does not have"
             )));
         }
         info!(

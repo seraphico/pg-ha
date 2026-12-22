@@ -2,7 +2,7 @@
 use super::*;
 #[tokio::test]
 async fn test_rejoin_unclean_target_runs_single_user_then_pg_rewind() {
-    for (i, state) in ["in archive recovery", "in production"]
+    for (i, state) in ["in production", "in crash recovery"]
         .into_iter()
         .enumerate()
     {
@@ -49,17 +49,14 @@ async fn test_rejoin_unclean_target_runs_single_user_then_pg_rewind() {
 
 #[tokio::test]
 async fn test_start_fail_count_with_unclean_target_rewinds_after_single_user() {
-    // The single-user crash recovery path: PostgreSQL cannot start, the directory is not cleanly
-    // shut down, standby.signal exists.
+    // A former primary (`in production`): single-user crash recovery on its own timeline, then pg_rewind.
     let (mut ha, dir, _tx) = unclean_target_ha(
         "clean-shutdown-fail-count",
         FakeBin::UncleanTarget,
-        "in archive recovery",
+        "in production",
     );
     ha.start_fail_count = 3;
-
     let _ = ha.handle_postgres_not_running().await;
-
     assert_eq!(
         rewind_fake_calls(&dir),
         [
@@ -73,7 +70,65 @@ async fn test_start_fail_count_with_unclean_target_rewinds_after_single_user() {
     assert!(dir.join("standby.signal").is_file());
     let _ = std::fs::remove_dir_all(&dir);
 }
-
+#[tokio::test]
+async fn test_standby_in_archive_recovery_is_held_not_crash_recovered() {
+    // A standby that fails to start three times must keep its WAL a prefix of the primary's:
+    // no single-user crash recovery (it would write a checkpoint on the same timeline), no pg_rewind.
+    for via_start_failures in [false, true] {
+        let (mut ha, dir, _tx) = unclean_target_ha(
+            &format!("archive-recovery-held{via_start_failures}"),
+            FakeBin::UncleanTarget,
+            "in archive recovery",
+        );
+        std::fs::write(dir.join("recovery.signal"), "r").unwrap();
+        if via_start_failures {
+            ha.start_fail_count = 3;
+            let _ = ha.handle_postgres_not_running().await;
+        } else {
+            let result = ha.rejoin_as_replica("node1").await;
+            assert!(
+                matches!(result, CycleResult::Error(ref m) if m == HOLD_RESULT),
+                "{result}"
+            );
+        }
+        assert_eq!(rewind_fake_calls(&dir), ["controldata".to_string()]);
+        assert!(!rewind_called(&dir));
+        let hold = std::fs::read_to_string(dir.join(REWIND_HOLD_FILE)).expect("hold file");
+        assert!(
+            hold.starts_with("Clean shutdown before pg_rewind failed: ")
+                && hold.contains("in archive recovery"),
+            "{hold}"
+        );
+        assert!(ha.rewind_hold && ha.rewind_hold_persisted);
+        assert!(dir.join("PG_VERSION").exists(), "data directory kept");
+        assert!(dir.join("standby.signal").is_file());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("recovery.signal")).unwrap(),
+            "r"
+        );
+        assert_eq!(ha.postgresql().state(), PgState::Unknown, "not started");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+#[tokio::test]
+async fn test_standby_in_archive_recovery_is_recloned_when_enabled() {
+    let (mut ha, dir, _tx) = unclean_target_ha(
+        "archive-recovery-rebuild",
+        FakeBin::UncleanTarget,
+        "in archive recovery",
+    );
+    ha.config.postgresql.remove_data_directory_on_rewind_failure = true;
+    let result = ha.rejoin_as_replica("node1").await;
+    assert!(
+        is_error_starting(&result, "Rejoin failed: clean shutdown=")
+            && matches!(result, CycleResult::Error(ref m) if m.contains(", basebackup=")),
+        "{result}"
+    );
+    assert!(!dir.join("PG_VERSION").exists(), "data directory emptied");
+    assert!(!dir.join(REWIND_HOLD_FILE).exists());
+    assert!(!rewind_called(&dir), "no pg_rewind");
+    let _ = std::fs::remove_dir_all(&dir);
+}
 #[tokio::test]
 async fn test_rejoin_clean_target_skips_single_user() {
     for (i, state) in ["shut down", "shut down in recovery"]
@@ -102,7 +157,7 @@ async fn test_rejoin_single_user_failure_holds_like_a_rewind_failure() {
     let (mut ha, dir, _tx) = unclean_target_ha(
         "clean-shutdown-hold",
         FakeBin::UncleanTargetSingleUserFails,
-        "in archive recovery",
+        "in production",
     );
 
     let result = ha.rejoin_as_replica("node1").await;

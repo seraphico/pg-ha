@@ -509,7 +509,7 @@ async fn clean_states_change_nothing_and_never_run_postgres() {
 
 #[tokio::test]
 async fn unclean_state_runs_single_user_without_signals_in_order() {
-    for (i, state) in ["in archive recovery", "in production", "in crash recovery"]
+    for (i, state) in ["in production", "in crash recovery", "shutting down"]
         .into_iter()
         .enumerate()
     {
@@ -538,6 +538,33 @@ async fn unclean_state_runs_single_user_without_signals_in_order() {
     }
 }
 
+#[tokio::test]
+async fn archive_recovery_state_is_refused_without_touching_anything() {
+    for (i, state) in ["in archive recovery", " in archive recovery "]
+        .into_iter()
+        .enumerate()
+    {
+        let fx = CleanShutdownFixture::new(&format!("archive{i}"), Some(state), FAKE_SINGLE_OK);
+        fx.put("standby.signal", "");
+        fx.put("recovery.signal", "rc");
+        let err = fx
+            .pg
+            .ensure_clean_shutdown_for_rewind()
+            .await
+            .expect_err("a standby must not be crash-recovered locally");
+        assert!(
+            err.to_string().contains("in archive recovery")
+                && err.to_string().contains("checkpoint"),
+            "{err}"
+        );
+        assert_eq!(fx.calls(), ["controldata"], "no postgres --single call");
+        assert_eq!(fx.read("pg-ha-test.postgres_pid"), None);
+        assert_eq!(fx.read("standby.signal").as_deref(), Some(""));
+        assert_eq!(fx.read("recovery.signal").as_deref(), Some("rc"));
+        assert!(fx.asides().is_empty());
+        assert_eq!(fx.read("pg-ha-test.state").as_deref(), Some(state));
+    }
+}
 #[tokio::test]
 async fn absent_signal_files_stay_absent() {
     let only_recovery =
@@ -572,7 +599,7 @@ async fn absent_signal_files_stay_absent() {
 
 #[tokio::test]
 async fn single_user_failure_is_an_error_and_restores_signals() {
-    let fx = CleanShutdownFixture::new("fails", Some("in archive recovery"), FAKE_SINGLE_FAILS);
+    let fx = CleanShutdownFixture::new("fails", Some("in production"), FAKE_SINGLE_FAILS);
     fx.put("standby.signal", "");
     fx.put("recovery.signal", "rc");
     let err = fx
@@ -597,7 +624,7 @@ async fn single_user_failure_is_an_error_and_restores_signals() {
 
 #[tokio::test]
 async fn single_user_timeout_kills_the_child_and_restores_signals() {
-    let fx = CleanShutdownFixture::new("timeout", Some("in archive recovery"), FAKE_SINGLE_HANGS);
+    let fx = CleanShutdownFixture::new("timeout", Some("in production"), FAKE_SINGLE_HANGS);
     fx.put("standby.signal", "");
     fx.put("recovery.signal", "rc");
     let started = std::time::Instant::now();

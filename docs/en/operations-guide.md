@@ -1509,6 +1509,7 @@ When pg_rewind fails (for example the WAL it needs has already been recycled on 
 - Marker files in PGDATA: when pg_rewind fails, both `pg-ha.rewind_failed` and `pg-ha.rewind_check` are present. When pg_rewind succeeds but PostgreSQL then fails to start, only `pg-ha.rewind_failed` is present (`pg-ha.rewind_check` was already removed after the rewind succeeded). Neither case runs pg_basebackup automatically (the log does not contain `Running pg_basebackup`).
 - The other nodes keep serving.
 - If someone starts PostgreSQL by hand during the hold, pg-ha stops it again.
+- A standby that fails to start three times ends up here too (or is recloned when `remove_data_directory_on_rewind_failure` is `true`). pg-ha never repairs a standby with single-user crash recovery or `pg_rewind`: a standby's WAL is a prefix of the primary's, and single-user recovery would add a local end-of-recovery checkpoint on the same timeline that the primary does not have, after which the standby could never replay past that point and `pg_rewind` would see equal timelines and do nothing. The hold file then starts with `Clean shutdown before pg_rewind failed: standby in archive recovery cannot be crash-recovered locally`. Fix the cause of the start failure (see the PostgreSQL log), then delete `pg-ha.rewind_failed` or call `POST /reinitialize`. A former primary (pg_control `in production`, `in crash recovery`, `shutting down`) still gets single-user crash recovery followed by `pg_rewind`, because its checkpoint is on its own timeline.
 
 **Handling 1 (full rebuild):**
 

@@ -1502,6 +1502,7 @@ pg_rewind 失败（例如新主上已经回收了需要的 WAL），或 pg_rewin
 - PGDATA 里的标记文件：pg_rewind 失败时有 `pg-ha.rewind_failed` 和 `pg-ha.rewind_check`；pg_rewind 成功但随后 PostgreSQL 起不来时只有 `pg-ha.rewind_failed`（`pg-ha.rewind_check` 在 rewind 成功后已删除）。两种情况都没有自动 pg_basebackup（日志里没有 `Running pg_basebackup`）。
 - 其他节点正常服务。
 - 保持期间有人手工启动 PostgreSQL，pg-ha 会再把它停掉。
+- 备库连续 3 次启动失败也会到这里（`remove_data_directory_on_rewind_failure` 为 `true` 时则重建）。pg-ha 不会用单用户崩溃恢复或 `pg_rewind` 修复备库：备库的 WAL 是主库 WAL 的前缀，单用户恢复会在同一条 timeline 上本地写一个主库没有的 end-of-recovery checkpoint，之后备库再也无法回放过这一点，`pg_rewind` 看到 timeline 相同也不做任何事。此时保持文件以 `Clean shutdown before pg_rewind failed: standby in archive recovery cannot be crash-recovered locally` 开头。先根据 PostgreSQL 日志修复启动失败的原因，再删除 `pg-ha.rewind_failed` 或调用 `POST /reinitialize`。前任主库（pg_control 为 `in production`、`in crash recovery`、`shutting down`）仍然先做单用户崩溃恢复再 `pg_rewind`，因为它的 checkpoint 在自己的 timeline 上。
 
 **处理 1（全量重建）：**
 
