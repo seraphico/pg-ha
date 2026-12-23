@@ -5,6 +5,7 @@
 use pg_ha_core::cluster::{MemberRole, MemberState};
 use pg_ha_core::config::LeaseTiming;
 use pg_ha_core::dcs::DcsAdapter;
+use pg_ha_core::rolling_restart::ClusterRestart;
 use pg_ha_core::{ApiSnapshot, LiveWalProbe, VoteFencer};
 use std::sync::Arc;
 use std::time::Instant;
@@ -22,6 +23,8 @@ pub struct AppState {
     wal_probe: Option<Arc<dyn LiveWalProbe>>,
     /// What `POST /vote` does (fence the upstream, then read the WAL)
     vote_fencer: Option<Arc<dyn VoteFencer>>,
+    /// Runs `POST /cluster/restart`; None until installed
+    cluster_restart: Option<Arc<dyn ClusterRestart>>,
     /// Caps concurrent `/wal` probes: each one opens a superuser connection
     wal_permits: Arc<tokio::sync::Semaphore>,
     /// Outer bound for one `/wal` probe
@@ -132,6 +135,7 @@ impl AppState {
             dcs: None,
             lease_timing: None,
             wal_probe: None,
+            cluster_restart: None,
             vote_fencer: None,
             wal_permits: Arc::new(tokio::sync::Semaphore::new(WAL_MAX_CONCURRENT)),
             wal_timeout: WAL_ENDPOINT_TIMEOUT,
@@ -179,6 +183,7 @@ impl AppState {
             dcs: Some(dcs),
             lease_timing: Some(lease_timing),
             wal_probe: None,
+            cluster_restart: None,
             vote_fencer: None,
             wal_permits: Arc::new(tokio::sync::Semaphore::new(WAL_MAX_CONCURRENT)),
             wal_timeout: WAL_ENDPOINT_TIMEOUT,
@@ -189,6 +194,15 @@ impl AppState {
     pub fn with_wal_probe(mut self, probe: Arc<dyn LiveWalProbe>) -> Self {
         self.wal_probe = Some(probe);
         self
+    }
+    /// Install the coordinator behind `POST /cluster/restart`
+    pub fn with_cluster_restart(mut self, restart: Arc<dyn ClusterRestart>) -> Self {
+        self.cluster_restart = Some(restart);
+        self
+    }
+    /// The rolling-restart coordinator, if installed
+    pub fn cluster_restart(&self) -> Option<&Arc<dyn ClusterRestart>> {
+        self.cluster_restart.as_ref()
     }
     /// Install the voter fence that serves `POST /vote`
     pub fn with_vote_fencer(mut self, fencer: Arc<dyn VoteFencer>) -> Self {

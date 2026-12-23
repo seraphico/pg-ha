@@ -192,6 +192,11 @@ pub(crate) async fn health_async(State(state): State<RouterState>) -> impl IntoR
     let reason = replica_block(&s).or(is_sync.then_some("is_sync_standby"));
     health_response(&s, None, reason)
 }
+fn now_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
 /// What to do about a parameter that differs from the configured one, in
 /// plain words; null when nothing is pending.
 fn parameter_next_step(s: &crate::state::NodeState) -> Option<String> {
@@ -332,6 +337,10 @@ pub(crate) async fn get_cluster(State(state): State<RouterState>) -> impl IntoRe
                     "sync": sync_json(cluster.sync_state.as_ref(), s.quorum_n),
                     "election": election_json(&s),
                     "recovery": recovery_json(cluster.recovery.as_ref()),
+                    "restart_plan": cluster
+                        .restart_plan
+                        .as_ref()
+                        .map(|(plan, _)| plan.to_api_json(now_millis())),
                     "membership": membership,
                 }))
                 .into_response();
@@ -349,6 +358,7 @@ pub(crate) async fn get_cluster(State(state): State<RouterState>) -> impl IntoRe
         "sync": null,
         "election": election_json(&s),
         "recovery": null,
+        "restart_plan": null,
         "membership": null,
     }))
     .into_response()
