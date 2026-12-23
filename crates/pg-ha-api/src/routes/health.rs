@@ -235,6 +235,7 @@ pub(crate) async fn node_status(State(state): State<RouterState>) -> impl IntoRe
             "configured": o.configured,
             "running": o.used,
         })).collect::<Vec<_>>(),
+        "overrides_replayed": s.overrides_replayed,
         "insufficient_parameters": s.insufficient_parameters.as_ref().map(|p| json!({
             "name": p.name,
             "configured": p.local,

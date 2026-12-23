@@ -3276,6 +3276,7 @@ async fn node_has_the_fixed_body_and_patroni_is_gone() {
             "raft_removed",
             "replay_stuck",
             "parameter_overrides",
+            "overrides_replayed",
             "insufficient_parameters",
             "next_step",
             "role",
@@ -4472,6 +4473,10 @@ async fn a_standby_running_with_raised_parameters_stays_a_healthy_replica() {
         serde_json::json!([{"name": "max_connections", "configured": 100, "running": 120}])
     );
     assert!(node["next_step"].is_string(), "{node}");
+    assert!(node["overrides_replayed"].is_null(), "{node}");
+    state.update(|s| s.overrides_replayed = Some(true)).await;
+    let (_, node) = json_of(&state, "/node").await;
+    assert_eq!(node["overrides_replayed"], true);
     let (_, metrics) = body_text(state, "/metrics").await;
     assert!(metrics.contains("\npg_ha_parameter_overrides 1\n"));
 }

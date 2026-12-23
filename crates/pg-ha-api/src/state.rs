@@ -90,6 +90,9 @@ pub struct NodeState {
     /// Parameters the running standby was started with at a higher value than
     /// configured (PostgreSQL required more).
     pub parameter_overrides: Vec<pg_ha_core::postgresql::ParameterOverride>,
+    /// `pg_controldata` no longer requires more than configured for any
+    /// override; `None` without overrides.
+    pub overrides_replayed: Option<bool>,
     /// PostgreSQL is down because a parameter here is lower than the primary's
     /// and no start could raise it; `/replica` is 503 `insufficient_parameters`.
     pub insufficient_parameters: Option<pg_ha_core::postgresql::InsufficientParameter>,
@@ -123,6 +126,7 @@ impl AppState {
                 election_stalled: false,
                 replay_stuck: false,
                 parameter_overrides: Vec::new(),
+                overrides_replayed: None,
                 insufficient_parameters: None,
             })),
             dcs: None,
@@ -169,6 +173,7 @@ impl AppState {
                 election_stalled: false,
                 replay_stuck: false,
                 parameter_overrides: Vec::new(),
+                overrides_replayed: None,
                 insufficient_parameters: None,
             })),
             dcs: Some(dcs),
@@ -257,6 +262,7 @@ impl NodeState {
         self.election_stalled = snapshot.election_stalled;
         self.replay_stuck = snapshot.replay_stuck;
         self.parameter_overrides = snapshot.parameter_overrides.clone();
+        self.overrides_replayed = snapshot.overrides_replayed;
         self.insufficient_parameters = snapshot.insufficient_parameters.clone();
     }
 
@@ -326,6 +332,7 @@ mod tests {
             election_stalled: true,
             replay_stuck: true,
             parameter_overrides: Vec::new(),
+            overrides_replayed: None,
             insufficient_parameters: None,
         }
     }

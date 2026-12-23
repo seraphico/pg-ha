@@ -213,6 +213,20 @@ pub fn parse_controldata_required_parameters(
     }
     out
 }
+/// True when `pg_controldata` no longer requires more than the configured
+/// value for any override, so a restart now starts the standby with the
+/// configured values. A parameter missing from `required` counts as not
+/// replayed yet.
+pub fn overrides_replayed(
+    overrides: &[ParameterOverride],
+    required: &std::collections::HashMap<&'static str, u64>,
+) -> bool {
+    overrides.iter().all(|o| {
+        required
+            .get(o.name.as_str())
+            .is_some_and(|r| *r <= o.configured)
+    })
+}
 /// Refusals in a piece of PostgreSQL log: lines such as
 /// `DETAIL:  max_connections = 100 is a lower setting than on the primary
 /// server, where its value was 120.` of a `recovery aborted because of
@@ -1256,6 +1270,17 @@ impl Postgresql {
         } else {
             &[]
         }
+    }
+    /// Whether the standby has replayed the primary's new values for every
+    /// parameter it runs with an override: `None` without overrides, `Some(false)`
+    /// when `pg_controldata` cannot be read.
+    pub async fn overrides_replayed(&self) -> Option<bool> {
+        let overrides = self.parameter_overrides();
+        if overrides.is_empty() {
+            return None;
+        }
+        let required = self.controldata_required_parameters().await;
+        Some(overrides_replayed(overrides, &required))
     }
     /// The refusal that ended the last start, once: PostgreSQL needs a higher
     /// value than any start attempt could give. Not an ordinary start failure.

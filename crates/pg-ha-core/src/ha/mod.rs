@@ -109,6 +109,10 @@ pub struct ApiSnapshot {
     /// Parameters the running standby was started with at a higher value than
     /// configured (PostgreSQL required more). Empty when none.
     pub parameter_overrides: Vec<crate::postgresql::ParameterOverride>,
+    /// `pg_controldata` of this standby no longer requires more than the
+    /// configured value for any override (a restart would clear them). `None`
+    /// without overrides or before the first reading.
+    pub overrides_replayed: Option<bool>,
     /// PostgreSQL is down because this standby's parameter is lower than the
     /// primary's and no start could raise it. Not an ordinary start failure.
     pub insufficient_parameters: Option<crate::postgresql::InsufficientParameter>,
@@ -229,6 +233,8 @@ pub struct Ha {
     /// timeline). `api_snapshot` reads it, so the API values cost no extra
     /// PostgreSQL query. None: PostgreSQL not running or the query failed.
     wal_sample: std::sync::Mutex<Option<lag::WalSample>>,
+    /// `Postgresql::overrides_replayed` as `touch_member` read it last.
+    overrides_replayed: std::sync::Mutex<Option<bool>>,
     /// Reads a voter's live WAL position over the network. None until
     /// installed; a quorum-sync election then refuses (no vote).
     peer_probe: Option<Arc<dyn PeerWalProbe>>,
@@ -312,6 +318,7 @@ impl Ha {
             shutting_down: false,
             watchdog,
             wal_sample: std::sync::Mutex::new(None),
+            overrides_replayed: std::sync::Mutex::new(None),
             peer_probe: None,
             local_wal,
             quorum_exec: Default::default(),
@@ -390,6 +397,14 @@ impl Ha {
             ),
             election_stalled: self.stuck.election_stalled(),
             replay_stuck: pg_running && self.postgresql.replay_stuck(),
+            overrides_replayed: if parameter_overrides.is_empty() {
+                None
+            } else {
+                *self
+                    .overrides_replayed
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+            },
             parameter_overrides,
             insufficient_parameters: if pg_running {
                 None

@@ -1007,6 +1007,12 @@ impl Ha {
             data["quorum_settled"] = serde_json::json!(settled);
         }
         let overrides = self.postgresql.parameter_overrides();
+        // Only a standby with overrides runs pg_controldata here.
+        *self
+            .overrides_replayed
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            self.postgresql.overrides_replayed().await;
         if !overrides.is_empty() {
             data["parameter_overrides"] = serde_json::to_value(overrides)
                 .map_err(|e| crate::error::Error::Dcs(format!("Serialize overrides: {e}")))?;
