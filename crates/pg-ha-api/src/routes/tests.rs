@@ -3275,6 +3275,9 @@ async fn node_has_the_fixed_body_and_patroni_is_gone() {
             "raft_role",
             "raft_removed",
             "replay_stuck",
+            "parameter_overrides",
+            "insufficient_parameters",
+            "next_step",
             "role",
             "state",
             "timeline",
@@ -3908,7 +3911,7 @@ mod member {
         );
         assert_eq!(body["code"], "member_added");
         assert_eq!(body["role"], "learner");
-        assert_eq!(body["notices"], json!(["even_voter_count"]));
+        assert_eq!(body["notices"], serde_json::json!(["even_voter_count"]));
         let seen = dcs.member_seen.lock().unwrap();
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0].name, "node4");
@@ -4016,7 +4019,7 @@ mod member {
         assert_eq!(status, StatusCode::OK, "negative control");
         assert_eq!(body["code"], "member_promoted");
         assert_eq!(body["role"], "voter");
-        assert_eq!(body["notices"], json!(["even_voter_count"]));
+        assert_eq!(body["notices"], serde_json::json!(["even_voter_count"]));
         assert_eq!(*dcs.promote_seen.lock().unwrap(), vec![ID.to_string()]);
     }
     #[tokio::test]
@@ -4224,6 +4227,7 @@ mod member {
             role: "replica".into(),
             upstream: None,
             replicatefrom: None,
+            parameter_overrides: Vec::new(),
         };
         let topology = vec![
             node("voter", Some("00000000000000a1")),
@@ -4329,7 +4333,7 @@ mod member {
         let json = get_cluster_json(state.clone()).await;
         let m = &json["membership"];
         assert_eq!(m["raft_leader"], ID);
-        assert_eq!(m["learners"], json!(["00000000000000a2"]));
+        assert_eq!(m["learners"], serde_json::json!(["00000000000000a2"]));
         assert_eq!(m["joint"], false);
         assert!(m["change"].is_null());
         assert_eq!(m["nodes"][0]["role"], "learner");
@@ -4343,7 +4347,7 @@ mod member {
             .store(true, std::sync::atomic::Ordering::SeqCst);
         let json = get_cluster_json(state).await;
         assert!(json["membership"].is_null(), "{json}");
-        assert_eq!(json["members"], json!([]));
+        assert_eq!(json["members"], serde_json::json!([]));
         let _ = Arc::strong_count(&dcs);
     }
 }
@@ -4399,6 +4403,88 @@ async fn a_healthy_replica_reports_replay_not_stuck() {
     assert!(metrics.contains("\npg_ha_replay_stuck 0\n"));
 }
 
+fn refused_parameter() -> pg_ha_core::postgresql::InsufficientParameter {
+    pg_ha_core::postgresql::InsufficientParameter {
+        name: "max_connections".into(),
+        local: 100,
+        required: 120,
+    }
+}
+#[tokio::test]
+async fn a_standby_refused_for_parameters_says_so_ahead_of_other_reasons() {
+    for path in ["/replica", "/sync", "/async"] {
+        let state = test_state();
+        set_replica(&state).await;
+        // Down, and (stale) stuck flag set as well: the specific reason wins.
+        state
+            .update(|s| {
+                s.pg_running = false;
+                s.state = MemberState::Stopped;
+                s.replay_stuck = true;
+                s.insufficient_parameters = Some(refused_parameter());
+            })
+            .await;
+        assert_health_route(
+            &state,
+            path,
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some("insufficient_parameters"),
+        )
+        .await;
+    }
+    let state = test_state();
+    set_replica(&state).await;
+    state
+        .update(|s| {
+            s.pg_running = false;
+            s.state = MemberState::Stopped;
+            s.insufficient_parameters = Some(refused_parameter());
+        })
+        .await;
+    let (_, node) = json_of(&state, "/node").await;
+    assert_eq!(node["insufficient_parameters"]["required"], 120);
+    assert!(
+        node["next_step"]
+            .as_str()
+            .is_some_and(|t| t.contains("Restart this node after the primary")),
+        "{node}"
+    );
+}
+#[tokio::test]
+async fn a_standby_running_with_raised_parameters_stays_a_healthy_replica() {
+    let state = test_state();
+    set_replica(&state).await;
+    state
+        .update(|s| {
+            s.pending_restart = true;
+            s.parameter_overrides = vec![pg_ha_core::postgresql::ParameterOverride {
+                name: "max_connections".into(),
+                configured: 100,
+                used: 120,
+            }];
+        })
+        .await;
+    assert_health_route(&state, "/replica", StatusCode::OK, None).await;
+    let (_, node) = json_of(&state, "/node").await;
+    assert_eq!(node["pending_restart"], true);
+    assert_eq!(
+        node["parameter_overrides"],
+        serde_json::json!([{"name": "max_connections", "configured": 100, "running": 120}])
+    );
+    assert!(node["next_step"].is_string(), "{node}");
+    let (_, metrics) = body_text(state, "/metrics").await;
+    assert!(metrics.contains("\npg_ha_parameter_overrides 1\n"));
+}
+#[tokio::test]
+async fn a_standby_without_overrides_has_no_next_step() {
+    let state = test_state();
+    set_replica(&state).await;
+    let (_, node) = json_of(&state, "/node").await;
+    assert_eq!(node["parameter_overrides"], serde_json::json!([]));
+    assert!(node["next_step"].is_null());
+    let (_, metrics) = body_text(state, "/metrics").await;
+    assert!(metrics.contains("\npg_ha_parameter_overrides 0\n"));
+}
 /// `/wal` and `/vote` answer 503 when the live read fails because replay is
 /// stuck (the probe error is the stuck-replay error).
 mod stuck_replay_probes {

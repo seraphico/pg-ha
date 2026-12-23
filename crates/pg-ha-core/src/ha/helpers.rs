@@ -1006,6 +1006,11 @@ impl Ha {
         if let Some(settled) = self.quorum_settled_field() {
             data["quorum_settled"] = serde_json::json!(settled);
         }
+        let overrides = self.postgresql.parameter_overrides();
+        if !overrides.is_empty() {
+            data["parameter_overrides"] = serde_json::to_value(overrides)
+                .map_err(|e| crate::error::Error::Dcs(format!("Serialize overrides: {e}")))?;
+        }
         self.dcs.touch_member(&data).await?;
         Ok(())
     }

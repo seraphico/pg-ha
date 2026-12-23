@@ -386,6 +386,11 @@ pub struct Member {
     /// None from other members and older versions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quorum_settled: Option<bool>,
+    /// Parameters this standby runs with at a higher value than configured
+    /// because PostgreSQL required more. Empty from other members and older
+    /// versions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parameter_overrides: Vec<crate::postgresql::ParameterOverride>,
 }
 
 impl Member {
@@ -806,6 +811,7 @@ mod tests {
             watchdog_failed: false,
             node_id: None,
             quorum_settled: None,
+            parameter_overrides: Vec::new(),
         };
         assert!(member.is_nofailover());
         assert_eq!(member.failover_priority(), 0);

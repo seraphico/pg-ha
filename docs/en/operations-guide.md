@@ -61,6 +61,9 @@ curl -s http://localhost:8008/node | jq .
   "pending_restart": false,
   "pg_in_recovery": false,
   "replay_stuck": false,
+  "parameter_overrides": [],
+  "insufficient_parameters": null,
+  "next_step": null,
   "tags": {
     "clonefrom": false,
     "failover_priority": 1,
@@ -157,14 +160,14 @@ Basic Auth now compares the user name and password in constant time. The undocum
 | Route | `reason` on 503 (in check order) |
 |---|---|
 | `/primary`, `/`, `/read-write` | `ha_loop_stalled`, `pg_not_running`, `pg_not_ready`, `shutting_down` (during shutdown), `not_primary` (no leader lock, role is not primary, or recovery is observed or unknown) |
-| `/replica` | `ha_loop_stalled`, `replay_stuck`, `pg_not_running`, `pg_not_ready`, `not_replica`, `rewind_check_pending`, `leaderless_stuck`, `noloadbalance` (tag), `lag_exceeds_threshold` (`?lag=N` and a known lag above N) |
+| `/replica` | `ha_loop_stalled`, `insufficient_parameters`, `replay_stuck`, `pg_not_running`, `pg_not_ready`, `not_replica`, `rewind_check_pending`, `leaderless_stuck`, `noloadbalance` (tag), `lag_exceeds_threshold` (`?lag=N` and a known lag above N) |
 | `/health` | `pg_not_running` |
 | `/liveness` | `ha_loop_stalled` (the HA loop has not run within `ttl`) |
 | `/standby-leader` | `ha_loop_stalled`, `not_standby_leader` |
-| `/sync`, `/synchronous` | `ha_loop_stalled`, `replay_stuck`, `pg_not_running`, `pg_not_ready`, `not_replica`, `rewind_check_pending`, `leaderless_stuck`, `not_sync_standby` |
-| `/async`, `/asynchronous` | `ha_loop_stalled`, `replay_stuck`, `pg_not_running`, `pg_not_ready`, `not_replica`, `rewind_check_pending`, `leaderless_stuck`, `is_sync_standby` |
+| `/sync`, `/synchronous` | `ha_loop_stalled`, `insufficient_parameters`, `replay_stuck`, `pg_not_running`, `pg_not_ready`, `not_replica`, `rewind_check_pending`, `leaderless_stuck`, `not_sync_standby` |
+| `/async`, `/asynchronous` | `ha_loop_stalled`, `insufficient_parameters`, `replay_stuck`, `pg_not_running`, `pg_not_ready`, `not_replica`, `rewind_check_pending`, `leaderless_stuck`, `is_sync_standby` |
 
-`ha_loop_stalled` means this node's HA loop has not run within `ttl`, by exactly the rule `/liveness` uses. Every role check except `/health`, `/liveness`, `/node` and `/cluster` tests it first and no longer answers 200 from the state the loop published before it stopped (a load balancer now sees 503 and stops sending traffic to a node whose PostgreSQL does not answer). `replay_stuck` means this standby has received WAL it has not replayed and its replay position has not moved for the stuck bound (see "Replica check"); it is checked before `pg_not_ready` because a stuck node is advertised as `unknown`. `pg_not_running` means the PostgreSQL process is not running; `pg_not_ready` means the process is running but `state` is not `running` (it is starting, or pg-ha cannot vouch for it), and `/health` is still 200 then.
+`ha_loop_stalled` means this node's HA loop has not run within `ttl`, by exactly the rule `/liveness` uses. Every role check except `/health`, `/liveness`, `/node` and `/cluster` tests it first and no longer answers 200 from the state the loop published before it stopped (a load balancer now sees 503 and stops sending traffic to a node whose PostgreSQL does not answer). `insufficient_parameters` means PostgreSQL on this standby is not running because one of `max_connections`, `max_prepared_transactions`, `max_locks_per_transaction`, `max_wal_senders` or `max_worker_processes` is lower here than on the primary and no start could raise it (see "Scenario 9"); it is checked before `replay_stuck` and `pg_not_running` because it names the cause, and `/node` says what to do next. `replay_stuck` means this standby has received WAL it has not replayed and its replay position has not moved for the stuck bound (see "Replica check"); it is checked before `pg_not_ready` because a stuck node is advertised as `unknown`. `pg_not_running` means the PostgreSQL process is not running; `pg_not_ready` means the process is running but `state` is not `running` (it is starting, or pg-ha cannot vouch for it), and `/health` is still 200 then.
 Without a DCS handle, or when the DCS read fails, `/sync` is always 503 (`not_sync_standby`) and `/async` can still be 200 (existing behavior; `/sync` stays fail-closed).
 
 #### Management commands
@@ -349,6 +352,9 @@ pg_ha_is_paused 0
 # HELP pg_ha_replay_stuck Whether replay is stuck behind received WAL (1 = stuck)
 # TYPE pg_ha_replay_stuck gauge
 pg_ha_replay_stuck 0
+# HELP pg_ha_parameter_overrides Number of parameters this standby runs with above their configured value
+# TYPE pg_ha_parameter_overrides gauge
+pg_ha_parameter_overrides 0
 ```
 
 Failsafe does not apply under pg-ha's embedded RaftDcs and has been removed, so there is no `pg_ha_failsafe_active` metric. Cases where consensus cannot be reached are handled by lease-expiry fencing (see [invariants.md](invariants.md) L5 / "Lease-expiry fencing"). See [TODO #4](TODO.md).
@@ -608,6 +614,11 @@ curl -u admin:secret -X PUT http://localhost:8008/config \
 
 `postgresql.parameters` in `/config` applies to every node, each one writing its own PostgreSQL, and wins over the same name in the node's `pg-ha.yml`. A name removed from `/config` (`null`) is reset on every node, so it returns to the value in `pg-ha.yml` or the PostgreSQL default. A node whose PostgreSQL is not running applies the parameters once it runs again. PostgreSQL checks each value itself: a value it rejects is not applied and is logged as an ERROR on that node, and the other parameters are still applied. `PUT` and `PATCH /config` answer `400 pg_parameter_rejected` and write nothing when an added or changed entry is not a valid parameter name, or is a setting pg-ha manages on each node: `listen_addresses`, `port`, `hot_standby`, `primary_conninfo`, `primary_slot_name`, `synchronous_standby_names`, `data_directory`, `config_file`, `hba_file`, `ident_file`, `unix_socket_directories`. A key removed from `ttl`, `loop_wait` or `retry_timeout` returns to the value in the node's own `pg-ha.yml`.
 
+#### Restart order for parameters that need a restart
+PostgreSQL refuses to start a standby, and stops replay on a running one, when one of these parameters is lower on the standby than the value the primary ran with: `max_connections`, `max_prepared_transactions`, `max_locks_per_transaction`, `max_wal_senders`, `max_worker_processes`. The order matters:
+- **To raise** one of them: restart the standbys first, the primary last. A standby restarted with the higher value is fine while the primary still runs the lower one.
+- **To lower** one of them: restart the primary first. Restart each standby only after it has replayed the primary's change (the parameter is lower in `pg_controldata` on the standby, or `SHOW` on the primary shows the new value and the standby's replay has passed the restart).
+If a standby is restarted in the wrong order, pg-ha does not hold it. A standby start works out, from its `pg_controldata` and, if PostgreSQL still refuses, from the refusal in the PostgreSQL log (the value of a `PARAMETER_CHANGE` record met while replaying), the value PostgreSQL requires, and starts PostgreSQL with the higher of that value and the configured one (`-c name=value` on `pg_ctl start`). Nothing is written to `postgresql.auto.conf` or `/config`. pg-ha logs one WARN per parameter (`max_connections: configured 100, starting with 120 because ...`), `/node` shows `parameter_overrides` (`name`, `configured`, `running`), `pending_restart: true` and a `next_step`, `GET /cluster` members show `parameter_overrides`, and `pg_ha_parameter_overrides` counts them. The standby keeps answering `/replica` 200. When the primary has been restarted with the lower value and this standby has replayed it, restart the standby (`POST /restart`): its `pg_controldata` shows the lower value, no override is needed, and the status clears. A refusal that no start can resolve is not counted as a start failure and never leads to rejoin, `pg_rewind` or a reclone (also not with `remove_data_directory_on_rewind_failure: true`); see "Scenario 9". pg-ha does not reject `PATCH /config` or `POST /restart` for a wrong order: a standby cannot know the primary's value without asking it, and a rejection would also block restarts that are correct. A cluster-wide rolling restart is not part of pg-ha.
 For a parameter that requires a restart, run this by hand:
 
 ```bash
@@ -1948,6 +1959,26 @@ curl -s http://localhost:8008/node | jq '{state, replay_stuck, wal_position}'
 ```
 
 The state clears by itself when the replay position moves again, when PostgreSQL restarts, or when the node leaves recovery.
+### Scenario 9: A standby refused to start: insufficient parameter settings
+A standby was restarted while the primary still runs a higher `max_connections` (or `max_prepared_transactions`, `max_locks_per_transaction`, `max_wal_senders`, `max_worker_processes`). PostgreSQL refuses to start it:
+```
+FATAL:  recovery aborted because of insufficient parameter settings
+DETAIL:  max_connections = 100 is a lower setting than on the primary server, where its value was 120.
+```
+Usually pg-ha heals this by itself. It starts the standby with the higher value (WARN `max_connections: configured 100, starting with 120 because the primary ran with 120 ...`), the node replays and streams, `/replica` answers 200, and `/node` shows `parameter_overrides` and `pending_restart: true`. This also covers a requirement that only appears while replaying a `PARAMETER_CHANGE` record in the WAL, after the primary was already lowered: the start fails once, pg-ha reads the required value from the refusal and starts again with it.
+If no start can succeed (for example the higher value does not fit in the host's shared memory, or the refusal repeats with the raised value), the node stays stopped, `/replica` answers 503 `insufficient_parameters`, `/node` shows `insufficient_parameters` (`name`, `configured`, `required`) and a `next_step`, and pg-ha logs an ERROR with the same words. Each HA cycle tries again. This is not counted as a start failure: no rejoin, no `pg_rewind`, no reclone and no hold file, because none of them changes the parameter.
+What to do:
+```bash
+# See what the node reports and what pg-ha tried
+curl -s http://localhost:8008/node | jq '{state, pending_restart, parameter_overrides, insufficient_parameters, next_step}'
+# Raise the parameter on this node to at least the required value (PATCH /config, or postgresql.auto.conf)
+# or fix what stops the higher value from starting (shared memory, kernel limits), and pg-ha starts it on its next cycle.
+# To lower a parameter on purpose: restart the primary first, wait until the standby has replayed it,
+# then restart the standby, and the override ends:
+curl -s -X POST http://localhost:8008/restart
+curl -s http://localhost:8008/node | jq '{pending_restart, parameter_overrides}'
+```
+Do not use `POST /reinitialize` for this: a reclone gets the same required value back from the primary's WAL. The core file that a crashed PostgreSQL leaves in the data directory is not removed by pg-ha.
 
 ---
 
@@ -2084,6 +2115,7 @@ When it is written: after the new primary acquires the leader lock, the entry is
 | Pending restart | `pg_ha_pending_restart` | A manual `POST /restart` is required |
 | Pause mode | `pg_ha_is_paused` | Automatic failover is disabled |
 | Stuck replay | `pg_ha_replay_stuck` | 1 means this standby cannot replay received WAL; it is excluded from elections and votes |
+| Raised parameters | `pg_ha_parameter_overrides` | Above 0 means this standby runs with a higher value than configured; restart it after the primary was restarted with the lower value (see "Restart order for parameters that need a restart") |
 
 Failsafe does not apply under the embedded RaftDcs and has been removed. There is no `pg_ha_failsafe_active` metric.
 

@@ -437,6 +437,7 @@ impl World {
                     watchdog_failed: false,
                     node_id: None,
                     quorum_settled: None,
+                    parameter_overrides: Vec::new(),
                 }
             })
             .collect();
@@ -1414,6 +1415,7 @@ proptest! {
                 wal_position: Some(1), timeline: Some(1), tags, version: None,
                 rewind_check: false, lineage: None, watchdog_failed: false, node_id: None,
                 quorum_settled: None,
+                parameter_overrides: Vec::new(),
             }
         }).collect();
         let snapshot = ReplicationSnapshot {

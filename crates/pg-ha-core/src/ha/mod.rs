@@ -106,6 +106,12 @@ pub struct ApiSnapshot {
     /// WAL position is published, the node is advertised `unknown`, and
     /// `/replica` is 503 with reason `replay_stuck`.
     pub replay_stuck: bool,
+    /// Parameters the running standby was started with at a higher value than
+    /// configured (PostgreSQL required more). Empty when none.
+    pub parameter_overrides: Vec<crate::postgresql::ParameterOverride>,
+    /// PostgreSQL is down because this standby's parameter is lower than the
+    /// primary's and no start could raise it. Not an ordinary start failure.
+    pub insufficient_parameters: Option<crate::postgresql::InsufficientParameter>,
 }
 
 /// Hook that writes an [`ApiSnapshot`] into the REST API state. The HA engine
@@ -144,6 +150,9 @@ pub struct Ha {
 
     // ─── Start failure tracking ───
     start_fail_count: u32,
+    /// The last start was refused for a parameter lower than the primary's
+    /// (see `Postgresql::start`). Cleared by the next successful start.
+    insufficient_parameters: Option<crate::postgresql::InsufficientParameter>,
 
     /// Last successfully applied `synchronous_standby_names` value.
     /// Used to skip redundant ALTER SYSTEM + reload every HA cycle.
@@ -286,6 +295,7 @@ impl Ha {
             cmd_rx,
             pending_switchover: None,
             start_fail_count: 0,
+            insufficient_parameters: None,
             applied_sync_standby_names: None,
             sync_pg_list_changed_flush_lsn: None,
             stop_pending: false,
@@ -359,6 +369,7 @@ impl Ha {
                 .and_then(|m| m.wal_position)
         };
         let replication_lag = lag::replication_lag_bytes(&role, leader_wal, wal_position);
+        let parameter_overrides = self.postgresql.parameter_overrides().to_vec();
         ApiSnapshot {
             timeline: sample.and_then(|s| s.timeline),
             wal_position,
@@ -369,7 +380,7 @@ impl Ha {
             pg_in_recovery: self.postgresql.observed_in_recovery(),
             is_leader: self.is_leader,
             is_paused: self.is_paused,
-            pending_restart: self.pending_restart(),
+            pending_restart: self.pending_restart() || !parameter_overrides.is_empty(),
             shutting_down: self.shutting_down,
             rewind_check: self.has_rewind_check_marker(),
             quorum_n: self.quorum_observed_n(),
@@ -379,6 +390,12 @@ impl Ha {
             ),
             election_stalled: self.stuck.election_stalled(),
             replay_stuck: pg_running && self.postgresql.replay_stuck(),
+            parameter_overrides,
+            insufficient_parameters: if pg_running {
+                None
+            } else {
+                self.insufficient_parameters.clone()
+            },
         }
     }
 
@@ -1228,9 +1245,21 @@ impl Ha {
         match self.postgresql.start().await {
             Ok(()) => {
                 self.start_fail_count = 0;
+                self.insufficient_parameters = None;
                 CycleResult::Follower("started PostgreSQL, recovering".into())
             }
             Err(e) => {
+                // A parameter lower than the primary's is not a start failure:
+                // rejoin, rewind and reclone cannot change it. Retry next cycle.
+                if let Some(p) = self.postgresql.take_insufficient_parameters_blocked() {
+                    let msg = format!(
+                        "PostgreSQL refused: {} is {} here but the primary needs {}; restart this node after the primary was restarted with the lower value and this node has replayed the change",
+                        p.name, p.local, p.required
+                    );
+                    self.insufficient_parameters = Some(p);
+                    return CycleResult::Error(msg);
+                }
+                self.insufficient_parameters = None;
                 self.start_fail_count += 1;
                 CycleResult::Error(format!(
                     "Failed to start PostgreSQL: {e} (attempt {})",

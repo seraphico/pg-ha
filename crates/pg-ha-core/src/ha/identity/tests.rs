@@ -427,6 +427,7 @@ fn member_tl(name: &str, timeline: Option<u64>) -> crate::cluster::Member {
         watchdog_failed: false,
         node_id: None,
         quorum_settled: None,
+        parameter_overrides: Vec::new(),
     }
 }
 
