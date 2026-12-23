@@ -28,6 +28,7 @@ pub(crate) mod pg_conn;
 pub mod postgresql;
 pub mod quorum;
 pub mod restart_plan;
+pub mod restart_planning;
 pub mod standby_cluster;
 pub(crate) mod standby_config;
 pub mod sync;
