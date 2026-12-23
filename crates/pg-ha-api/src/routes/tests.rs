@@ -4487,6 +4487,63 @@ async fn a_standby_running_with_raised_parameters_stays_a_healthy_replica() {
     assert!(metrics.contains("\npg_ha_parameter_overrides 1\n"));
 }
 #[tokio::test]
+async fn a_primary_with_an_override_is_told_to_restart_the_primary_not_to_wait_for_it() {
+    let state = test_state();
+    set_primary(&state).await;
+    state
+        .update(|s| {
+            s.pending_restart = true;
+            s.parameter_overrides = vec![pg_ha_core::postgresql::ParameterOverride {
+                name: "max_connections".into(),
+                configured: 50,
+                used: 100,
+            }];
+        })
+        .await;
+    let (_, node) = json_of(&state, "/node").await;
+    let step = node["next_step"].as_str().unwrap();
+    assert!(step.starts_with("Restart this primary"), "{step}");
+    assert!(step.contains("pg-ha-ctl restart --pending"), "{step}");
+    assert!(
+        !step.contains("after the primary has been restarted"),
+        "{step}"
+    );
+    // A primary that is only pending gets the same advice; a quiet one none.
+    state.update(|s| s.parameter_overrides = Vec::new()).await;
+    let (_, node) = json_of(&state, "/node").await;
+    assert!(
+        node["next_step"]
+            .as_str()
+            .unwrap()
+            .starts_with("Restart this primary")
+    );
+    state.update(|s| s.pending_restart = false).await;
+    let (_, node) = json_of(&state, "/node").await;
+    assert!(node["next_step"].is_null());
+}
+#[tokio::test]
+async fn a_standby_next_step_names_the_command() {
+    let state = test_state();
+    set_replica(&state).await;
+    state
+        .update(|s| {
+            s.pending_restart = true;
+            s.parameter_overrides = vec![pg_ha_core::postgresql::ParameterOverride {
+                name: "max_connections".into(),
+                configured: 50,
+                used: 100,
+            }];
+        })
+        .await;
+    let (_, node) = json_of(&state, "/node").await;
+    let step = node["next_step"].as_str().unwrap();
+    assert!(
+        step.starts_with("Restart this node after the primary"),
+        "{step}"
+    );
+    assert!(step.contains("pg-ha-ctl restart --pending"), "{step}");
+}
+#[tokio::test]
 async fn a_standby_without_overrides_has_no_next_step() {
     let state = test_state();
     set_replica(&state).await;
