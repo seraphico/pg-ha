@@ -23,6 +23,7 @@ use pg_ha_core::membership::{
     AddMemberRequest, MemberOpCode, MemberOpError, MemberOpOk, MembershipNode, MembershipView,
     OUTCOME_ADDED, OUTCOME_ALREADY_MEMBER,
 };
+use pg_ha_core::restart_plan::RestartPlan;
 
 use crate::bootstrap::{Decision, JoinerVerdict, LocalView, check_joiner, decide, fmt_node_id};
 use crate::membership::{
@@ -666,6 +667,10 @@ impl RaftDcs {
     }
 
     /// Persistent cluster timeline (D6): no TTL, never lowered.
+    /// The rolling restart plan record (no TTL).
+    fn restart_plan_path(&self) -> String {
+        format!("{}restart_plan", self.base_path)
+    }
     /// Persistent cluster history (no TTL, capped by `History`).
     fn history_path(&self) -> String {
         format!("{}history", self.base_path)
@@ -1480,6 +1485,15 @@ impl DcsAdapter for RaftDcs {
             .await
             .map(|e| History::from_json(&e.value).into_entries())
             .unwrap_or_default();
+        let restart_plan = self
+            .store
+            .get(&self.restart_plan_path())
+            .await
+            .and_then(|e| {
+                serde_json::from_str::<RestartPlan>(&e.value)
+                    .ok()
+                    .map(|p| (p, e.version))
+            });
         // Every node of the Raft membership, voters and learners: each can
         // publish timeline evidence (a learner may be a PG primary).
         let dcs_nodes = Some(
@@ -1503,6 +1517,7 @@ impl DcsAdapter for RaftDcs {
             timeline,
             dcs_nodes,
             recovery,
+            restart_plan,
         })
     }
 
@@ -1740,6 +1755,28 @@ impl DcsAdapter for RaftDcs {
             Response::Ok { .. } => Ok(true),
             Response::NotChanged => {
                 debug!(?expected, "/history CAS not applied: changed since read");
+                Ok(false)
+            }
+        }
+    }
+    async fn read_restart_plan(&self) -> Result<Option<(RestartPlan, u64)>> {
+        let Some(entry) = self.store.get(&self.restart_plan_path()).await else {
+            return Ok(None);
+        };
+        let plan = serde_json::from_str(&entry.value)
+            .map_err(|e| Error::Dcs(format!("Parse /restart_plan: {e}")))?;
+        Ok(Some((plan, entry.version)))
+    }
+    async fn write_restart_plan(&self, plan: &RestartPlan, expected: Option<u64>) -> Result<bool> {
+        let request =
+            restart_plan_write_request(self.restart_plan_path(), plan, expected, current_millis())?;
+        match self.propose(request).await? {
+            Response::Ok { .. } => Ok(true),
+            Response::NotChanged => {
+                debug!(
+                    ?expected,
+                    "/restart_plan CAS not applied: changed since read"
+                );
                 Ok(false)
             }
         }
@@ -1992,6 +2029,26 @@ fn history_write_request(
     })
 }
 
+/// CAS request that writes the `/restart_plan` record (no TTL) only if the
+/// key still has version `expected`, or does not exist when `expected` is None.
+fn restart_plan_write_request(
+    key: String,
+    plan: &RestartPlan,
+    expected: Option<u64>,
+    now: u64,
+) -> Result<Request> {
+    let value = serde_json::to_string(plan)
+        .map_err(|e| Error::Dcs(format!("Serialize /restart_plan: {e}")))?;
+    Ok(Request::Set {
+        key,
+        value,
+        ttl: None,
+        prev_exist: expected.is_none().then_some(false),
+        prev_value: None,
+        prev_version: expected,
+        now,
+    })
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2129,6 +2186,48 @@ mod tests {
         assert!(matches!(sm.apply(&stale, 6), Response::NotChanged));
     }
 
+    fn sample_plan(id: &str) -> RestartPlan {
+        use pg_ha_core::restart_plan::{Phase, PlanState, PlanStep};
+        RestartPlan {
+            id: id.into(),
+            coordinator: "node1".into(),
+            state: PlanState::Running,
+            started_ms: 1,
+            updated_ms: 1,
+            finished_ms: None,
+            primary: "node1".into(),
+            timeline: Some(1),
+            steps: vec![PlanStep::pending("node2", Phase::Standby)],
+            current: None,
+            last_error: None,
+        }
+    }
+    #[test]
+    fn restart_plan_write_is_a_cas_without_ttl() {
+        let key = "/service/test/restart_plan";
+        let mut sm = KvStateMachine::new();
+        let create =
+            restart_plan_write_request(key.into(), &sample_plan("a"), None, 1_000).unwrap();
+        assert!(matches!(sm.apply(&create, 3), Response::Ok { .. }));
+        let stored = sm.get(key).unwrap();
+        assert_eq!(stored.expire_at, None, "the key has no TTL");
+        assert_eq!(
+            serde_json::from_str::<RestartPlan>(&stored.value)
+                .unwrap()
+                .id,
+            "a"
+        );
+        // A second starter that saw no record loses.
+        let again = restart_plan_write_request(key.into(), &sample_plan("b"), None, 1_000).unwrap();
+        assert!(matches!(sm.apply(&again, 4), Response::NotChanged));
+        // The writer with the current version wins; a stale one (a plan taken
+        // over by a newer run) does not.
+        let ok = restart_plan_write_request(key.into(), &sample_plan("a"), Some(3), 1_000).unwrap();
+        assert!(matches!(sm.apply(&ok, 5), Response::Ok { .. }));
+        let stale =
+            restart_plan_write_request(key.into(), &sample_plan("a"), Some(3), 1_000).unwrap();
+        assert!(matches!(sm.apply(&stale, 6), Response::NotChanged));
+    }
     #[test]
     fn write_request_is_a_cas_without_ttl() {
         let req = timeline_write_request(KEY.to_string(), &record(3), None, 7).unwrap();
@@ -2654,6 +2753,10 @@ mod tests {
         assert!(!repeat_is_harmless(&first));
         let history = history_write_request("/h".into(), &[], Some(2), 1).unwrap();
         assert!(!repeat_is_harmless(&history));
+        let plan = restart_plan_write_request("/r".into(), &sample_plan("a"), Some(2), 1).unwrap();
+        assert!(!repeat_is_harmless(&plan));
+        let first = restart_plan_write_request("/r".into(), &sample_plan("a"), None, 1).unwrap();
+        assert!(!repeat_is_harmless(&first));
         let delete = Request::Delete {
             key: "/k".into(),
             prev_value: Some("node1".into()),

@@ -8,6 +8,7 @@ use crate::history::HistoryEntry;
 use crate::membership::{
     AddMemberRequest, MemberOpCode, MemberOpError, MemberOpOk, MembershipView,
 };
+use crate::restart_plan::RestartPlan;
 
 /// This node's identity as REST shows it: hex strings (JSON numbers lose
 /// precision above 2^53).
@@ -90,6 +91,23 @@ pub trait DcsAdapter: Send + Sync {
     /// cap the entries (`history::History`); this never merges values.
     async fn write_history(&self, entries: &[HistoryEntry], expected: Option<u64>) -> Result<bool>;
 
+    /// Read the persistent `/restart_plan` key and its version. The default
+    /// is no plan, for adapters that do not store one.
+    async fn read_restart_plan(&self) -> Result<Option<(RestartPlan, u64)>> {
+        Ok(None)
+    }
+    /// Write the `/restart_plan` key (no TTL) only if it still has version
+    /// `expected` (`None`: the key must not exist). Ok(false) when it changed
+    /// since it was read.
+    async fn write_restart_plan(
+        &self,
+        _plan: &RestartPlan,
+        _expected: Option<u64>,
+    ) -> Result<bool> {
+        Err(crate::error::Error::Dcs(
+            "this DCS does not support restart plans".to_string(),
+        ))
+    }
     /// Create the one-shot `/recovery` grant (create-only, TTL = the
     /// lock ttl). Ok(false) when a live grant already exists. Adapters
     /// without it refuse.
