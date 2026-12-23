@@ -11,6 +11,7 @@
 //!
 //! Uses tokio TCP for accept/connect and bidirectional byte piping.
 
+use anyhow::Context as _;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -340,15 +341,31 @@ impl PgProxy {
         }
     }
 
-    /// Start the proxy with health checking
-    pub async fn run(&self) -> anyhow::Result<()> {
+    /// Bind the RW and RO listeners. Call this before PostgreSQL is started:
+    /// a port that is already in use must stop pg-ha at startup with an
+    /// error, not later through a shutdown that stops PostgreSQL.
+    pub async fn bind(&self) -> anyhow::Result<ProxyListeners> {
+        let rw = TcpListener::bind(self.rw_addr)
+            .await
+            .with_context(|| format!("failed to bind proxy RW listener on {}", self.rw_addr))?;
+        let ro = TcpListener::bind(self.ro_addr)
+            .await
+            .with_context(|| format!("failed to bind proxy RO listener on {}", self.ro_addr))?;
+        Ok(ProxyListeners { rw, ro })
+    }
+
+    /// Serve the bound listeners with health checking. The accept loops never
+    /// end on their own, so this only returns when a listener task stopped
+    /// (for example a panic), and that is always an error.
+    pub async fn serve(&self, listeners: ProxyListeners) -> anyhow::Result<()> {
         let upstream = self.upstream.clone();
         let health_state = self.health_state.clone();
-        let rw_addr = self.rw_addr;
-        let ro_addr = self.ro_addr;
         let health_config = self.health_config.clone();
-
-        info!(%rw_addr, %ro_addr, "Starting PostgreSQL TCP proxy with active health checks");
+        info!(
+            rw_addr = %self.rw_addr,
+            ro_addr = %self.ro_addr,
+            "Starting PostgreSQL TCP proxy with active health checks"
+        );
         info!(
             inter = ?health_config.interval,
             fall = health_config.fall,
@@ -367,48 +384,46 @@ impl PgProxy {
             run_health_checker(hc_upstream, hc_health, hc_config, hc_client).await;
         });
 
-        // Spawn RW listener
-        let rw_upstream = upstream.clone();
-        let rw_health = health_state.clone();
-        let rw_config = health_config.clone();
-        let rw_handle = tokio::spawn(async move {
-            if let Err(e) = run_listener(
-                rw_addr,
-                rw_upstream,
-                rw_health,
-                ProxyMode::ReadWrite,
-                rw_config,
-            )
-            .await
-            {
-                error!("RW proxy error: {e}");
-            }
-        });
+        let rw_handle = tokio::spawn(run_listener(
+            listeners.rw,
+            upstream.clone(),
+            health_state.clone(),
+            ProxyMode::ReadWrite,
+            health_config.clone(),
+        ));
+        let ro_handle = tokio::spawn(run_listener(
+            listeners.ro,
+            upstream,
+            health_state,
+            ProxyMode::ReadOnly,
+            health_config,
+        ));
 
-        // Spawn RO listener
-        let ro_upstream = upstream.clone();
-        let ro_health = health_state.clone();
-        let ro_config = health_config;
-        let ro_handle = tokio::spawn(async move {
-            if let Err(e) = run_listener(
-                ro_addr,
-                ro_upstream,
-                ro_health,
-                ProxyMode::ReadOnly,
-                ro_config,
-            )
-            .await
-            {
-                error!("RO proxy error: {e}");
-            }
-        });
+        let (mode, result) = tokio::select! {
+            r = rw_handle => ("RW", r),
+            r = ro_handle => ("RO", r),
+        };
+        Err(listener_end_error(mode, result))
+    }
+}
 
-        tokio::select! {
-            _ = rw_handle => {},
-            _ = ro_handle => {},
-        }
+/// Listeners bound by [`PgProxy::bind`] and handed to [`PgProxy::serve`].
+pub struct ProxyListeners {
+    rw: TcpListener,
+    ro: TcpListener,
+}
 
-        Ok(())
+/// The error for a listener task that ended. Every ending is a failure: the
+/// accept loop has no exit, so a return or a panic means the port is no
+/// longer served.
+fn listener_end_error(
+    mode: &str,
+    result: Result<anyhow::Result<()>, tokio::task::JoinError>,
+) -> anyhow::Error {
+    match result {
+        Ok(Ok(())) => anyhow::anyhow!("proxy {mode} listener stopped unexpectedly"),
+        Ok(Err(e)) => e.context(format!("proxy {mode} listener failed")),
+        Err(e) => anyhow::anyhow!("proxy {mode} listener task ended: {e}"),
     }
 }
 
@@ -638,13 +653,13 @@ enum ProxyMode {
 
 /// Run a TCP listener and proxy connections to the appropriate backend
 async fn run_listener(
-    listen_addr: SocketAddr,
+    listener: TcpListener,
     upstream: Arc<RwLock<UpstreamState>>,
     health_state: Arc<RwLock<HashMap<String, BackendHealth>>>,
     mode: ProxyMode,
     config: HealthCheckConfig,
 ) -> anyhow::Result<()> {
-    let listener = TcpListener::bind(listen_addr).await?;
+    let listen_addr = listener.local_addr()?;
     info!(?mode, %listen_addr, "Proxy listener started");
 
     let counter = AtomicUsize::new(0);
@@ -812,6 +827,73 @@ async fn handle_connection(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A port already in use fails in bind(), before the caller starts
+    /// PostgreSQL, and the error names the port.
+    #[tokio::test]
+    async fn test_bind_fails_when_rw_port_in_use() {
+        let taken = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let rw_addr = taken.local_addr().unwrap();
+        let proxy = PgProxy::new(rw_addr, "127.0.0.1:0".parse().unwrap());
+        let err = proxy
+            .bind()
+            .await
+            .err()
+            .expect("bind must fail on a used port");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("RW") && msg.contains(&rw_addr.to_string()),
+            "{msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_bind_fails_when_ro_port_in_use() {
+        let taken = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ro_addr = taken.local_addr().unwrap();
+        let proxy = PgProxy::new("127.0.0.1:0".parse().unwrap(), ro_addr);
+        let err = proxy
+            .bind()
+            .await
+            .err()
+            .expect("bind must fail on a used port");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("RO") && msg.contains(&ro_addr.to_string()),
+            "{msg}"
+        );
+    }
+
+    /// Free ports bind, and the listeners stay open for serve().
+    #[tokio::test]
+    async fn test_bind_succeeds_on_free_ports() {
+        let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let listeners = PgProxy::new(any, any).bind().await.unwrap();
+        assert_ne!(listeners.rw.local_addr().unwrap().port(), 0);
+        assert_ne!(listeners.ro.local_addr().unwrap().port(), 0);
+    }
+
+    /// Every way a listener task can end is an error, including a normal
+    /// return and a panic, so serve() never reports success.
+    #[tokio::test]
+    async fn test_listener_end_is_always_an_error() {
+        let msg = format!("{:#}", listener_end_error("RW", Ok(Ok(()))));
+        assert!(msg.contains("RW listener stopped unexpectedly"), "{msg}");
+
+        let failed = Ok(Err(anyhow::anyhow!("accept broke")));
+        let msg = format!("{:#}", listener_end_error("RO", failed));
+        assert!(
+            msg.contains("RO listener failed") && msg.contains("accept broke"),
+            "{msg}"
+        );
+
+        let join_err = tokio::spawn(async { panic!("boom") }).await.unwrap_err();
+        let msg = format!("{:#}", listener_end_error("RW", Err(join_err)));
+        assert!(
+            msg.contains("RW listener task ended") && msg.contains("panicked"),
+            "{msg}"
+        );
+    }
 
     #[test]
     fn test_probe_error_log_rate_limited() {
