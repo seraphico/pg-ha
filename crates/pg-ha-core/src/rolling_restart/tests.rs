@@ -520,3 +520,19 @@ async fn the_heartbeat_keeps_a_long_step_from_looking_interrupted() {
     assert!(beat > started, "heartbeat did not write: {started} {beat}");
     handle.unwrap().await.unwrap();
 }
+
+#[tokio::test(start_paused = true)]
+async fn the_heartbeat_keeps_a_long_wait_of_short_checks_from_looking_interrupted() {
+    // A node that does not catch up: the coordinator checks, pauses, checks
+    // again; each check and pause is shorter than the heartbeat period.
+    let w = World::new([true, true, true], false);
+    *w.stay_behind.lock().unwrap() = Some("node2".into());
+    let (_, handle) = w.coordinator().start_with_handle().await.unwrap();
+    for _ in 0..6 {
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        let record = w.record().unwrap();
+        assert_eq!(record.shown_state(w.now_ms()), "running", "{record:?}");
+    }
+    handle.unwrap().await.unwrap();
+    assert_eq!(w.record().unwrap().state, PlanState::Failed);
+}

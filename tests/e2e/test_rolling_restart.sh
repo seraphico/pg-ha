@@ -15,6 +15,8 @@
 #      command finishes the job.
 #   D. The coordinating node is killed during the plan: the plan shows
 #      interrupted after 30 s; the same command on another node finishes it.
+#   E. The same raise and lower for max_worker_processes (8 -> 12 -> 10): every
+#      node runs the value and nothing is pending.
 #   API probes (GET /cluster, GET /node on every node) before and after.
 #
 # Run against an already running, freshly created 3-node dev cluster (one
@@ -58,6 +60,11 @@ patch_mc() { # <value>
 post_restart() { # <node> <body> -> "<http status> <body>" on one line
     curl "${CURL_OPTS[@]}" "${REST_AUTH[@]}" --max-time 60 -s -w ' %{http_code}' -X POST \
         -H "Content-Type: application/json" -d "$2" "$(name_to_url "$1")/cluster/restart" 2>/dev/null || echo " 000"
+}
+ctl_restart() { # <node> <args...> -> output, then "rc=<exit code>"
+    local n="$1" out rc; shift
+    out=$(docker exec "pg-ha-$n" pg-ha-ctl -e "$SCHEME://127.0.0.1:8008" --username admin --password secret restart "$@" 2>&1); rc=$?
+    echo "$out"; echo "rc=$rc"
 }
 plan_state() { # <node>
     http_get "$(name_to_url "$1")/cluster" | jq -r '.restart_plan.state // "none"'
@@ -154,10 +161,15 @@ phase_a() {
     out=$(post_restart "$P" '{"dry_run":true}')
     assert_contains "$out" "200" "A: dry run answers 200"
     assert_eq "$BASE" "$(show_mc "$P")" "A: a dry run restarts nothing"
+    out=$(ctl_restart "$P" --pending --dry-run)
+    log_info "A: ctl dry run: $out"
+    assert_contains "$out" "rc=0" "A: ctl --dry-run exits 0"
+    all_run "$BASE" "A dry run"
+    assert_eq "none" "$(plan_state "$P")" "A: a dry run leaves no plan record"
     writer_start
-    out=$(post_restart "$P" '{}')
-    assert_contains "$out" "202" "A: the plan is accepted"
-    wait_for 600 plan_ended "$P" || true
+    out=$(ctl_restart "$P" --pending)
+    log_info "A: ctl restart: $out"
+    assert_contains "$out" "rc=0" "A: ctl restart --pending exits 0"
     assert_eq "done" "$(plan_state "$P")" "A: the plan finished"
     order=$(step_nodes "$P")
     assert_contains "$order" "$P:primary" "A: the primary is in the plan"
@@ -169,13 +181,14 @@ phase_a() {
     check_acked "A"
 }
 phase_b() {
-    local order primary_pos again
+    local order primary_pos again out
     P=$(find_primary)
     patch_mc "$LOWERED"
     wait_for 30 all_pending || { log_fail "INVALID: B: not every node is pending_restart"; return 1; }
     writer_start
-    post_restart "$P" '{}' > /dev/null
-    wait_for 900 plan_ended "$P" || true
+    out=$(ctl_restart "$P" --pending)
+    log_info "B: ctl restart: $out"
+    assert_contains "$out" "rc=0" "B: ctl restart --pending exits 0"
     assert_eq "done" "$(plan_state "$P")" "B: the plan finished"
     order=$(step_nodes "$P")
     primary_pos=$(echo "$order" | tr ' ' '\n' | grep -n "primary" | head -1 | cut -d: -f1)
@@ -198,7 +211,8 @@ phase_c() {
     wait_for 30 all_pending || { log_fail "INVALID: C: not every node is pending_restart"; return 1; }
     out=$(post_restart "$P" '{}')
     assert_contains "$out" "202" "C: the plan is accepted"
-    # Stop the node that is restarted second, while it is not running.
+    # Stop a standby a few seconds into the plan; the plan must not go on
+    # without it.
     sleep 5
     docker stop "pg-ha-$s" > /dev/null 2>&1
     wait_for 400 plan_ended "$P" || true
@@ -239,12 +253,32 @@ phase_d() {
     all_run "$LAST" "D"
     probes "after"
 }
+phase_worker() { # <label> <value>
+    local out
+    P=$(find_primary)
+    http_patch "$(name_to_url "$P")/config" "{\"postgresql\":{\"parameters\":{\"max_worker_processes\":\"$2\"}}}" > /dev/null
+    wait_for 30 all_pending || { log_fail "INVALID: $1: not every node is pending_restart"; return 1; }
+    out=$(post_restart "$P" '{}')
+    assert_contains "$out" "202" "$1: the plan is accepted"
+    wait_for 900 plan_ended "$P" || true
+    assert_eq "done" "$(plan_state "$P")" "$1: the plan finished"
+    for n in node1 node2 node3; do
+        assert_eq "$2" "$(dpsql "$n" "show max_worker_processes")" "$1: $n runs max_worker_processes=$2"
+    done
+    wait_for 30 none_pending || true
+    assert_eq "yes" "$(none_pending && echo yes || echo no)" "$1: nothing is pending_restart"
+}
+phase_e() {
+    phase_worker "E raise" 12
+    phase_worker "E lower" 10
+}
 if setup; then
     phase_0
     phase_a
     phase_b
     phase_c
     phase_d
+    phase_e
 else
     TESTS_RUN=$((TESTS_RUN + 1)); TESTS_FAILED=$((TESTS_FAILED + 1)); log_fail "INVALID: setup failed, the checks were not run"
 fi

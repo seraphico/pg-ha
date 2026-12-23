@@ -338,6 +338,7 @@ impl Coordinator {
             plan,
             version,
             expected,
+            saved_at: Instant::now(),
         };
         let handle = tokio::spawn(run.run());
         Ok((preview, Some(handle)))
@@ -362,6 +363,9 @@ struct Run {
     version: u64,
     /// Nodes that must answer at every check.
     expected: Vec<String>,
+    /// When the record was last written: the heartbeat counts from here, so
+    /// a loop of short checks and pauses keeps the record fresh as well.
+    saved_at: Instant,
 }
 
 impl Run {
@@ -422,6 +426,7 @@ impl Run {
             match self.c.store.read_plan().await {
                 Ok(Some((p, v))) if p == self.plan => {
                     self.version = v;
+                    self.saved_at = Instant::now();
                     return Ok(());
                 }
                 Ok(_) => return Err(Stop::Gone("the plan was replaced by another run".into())),
@@ -432,16 +437,15 @@ impl Run {
         Err(Stop::Gone(last))
     }
 
-    /// Await `fut` and keep the record's heartbeat going meanwhile.
+    /// Await `fut` and keep the record's heartbeat going meanwhile: write it
+    /// whenever `heartbeat` has passed since the last write.
     async fn beat<T>(&mut self, fut: impl Future<Output = T>) -> Result<T, Stop> {
         tokio::pin!(fut);
-        let period = self.c.timing.heartbeat;
-        let mut tick = tokio::time::interval_at(Instant::now() + period, period);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
+            let due = self.saved_at + self.c.timing.heartbeat;
             tokio::select! {
                 out = &mut fut => return Ok(out),
-                _ = tick.tick() => self.save().await?,
+                _ = tokio::time::sleep_until(due) => self.save().await?,
             }
         }
     }
