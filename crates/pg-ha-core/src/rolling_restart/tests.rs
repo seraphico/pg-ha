@@ -137,7 +137,7 @@ impl PlanStore for World {
                 .map(|n| member(n))
                 .collect(),
             config: self.config.lock().unwrap().clone(),
-            failover: (*self.failover.lock().unwrap()).then(|| Failover {
+            failover: (*self.failover.lock().unwrap()).then_some(Failover {
                 leader: None,
                 candidate: None,
                 scheduled_at: None,
