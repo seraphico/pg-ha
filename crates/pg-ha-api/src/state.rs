@@ -5,6 +5,7 @@
 use pg_ha_core::cluster::{MemberRole, MemberState};
 use pg_ha_core::config::LeaseTiming;
 use pg_ha_core::dcs::DcsAdapter;
+use pg_ha_core::rolling_restart::ClusterRestart;
 use pg_ha_core::{ApiSnapshot, LiveWalProbe, VoteFencer};
 use std::sync::Arc;
 use std::time::Instant;
@@ -22,6 +23,8 @@ pub struct AppState {
     wal_probe: Option<Arc<dyn LiveWalProbe>>,
     /// What `POST /vote` does (fence the upstream, then read the WAL)
     vote_fencer: Option<Arc<dyn VoteFencer>>,
+    /// Runs `POST /cluster/restart`; None until installed
+    cluster_restart: Option<Arc<dyn ClusterRestart>>,
     /// Caps concurrent `/wal` probes: each one opens a superuser connection
     wal_permits: Arc<tokio::sync::Semaphore>,
     /// Outer bound for one `/wal` probe
@@ -90,6 +93,9 @@ pub struct NodeState {
     /// Parameters the running standby was started with at a higher value than
     /// configured (PostgreSQL required more).
     pub parameter_overrides: Vec<pg_ha_core::postgresql::ParameterOverride>,
+    /// `pg_controldata` no longer requires more than configured for any
+    /// override; `None` without overrides.
+    pub overrides_replayed: Option<bool>,
     /// PostgreSQL is down because a parameter here is lower than the primary's
     /// and no start could raise it; `/replica` is 503 `insufficient_parameters`.
     pub insufficient_parameters: Option<pg_ha_core::postgresql::InsufficientParameter>,
@@ -123,11 +129,13 @@ impl AppState {
                 election_stalled: false,
                 replay_stuck: false,
                 parameter_overrides: Vec::new(),
+                overrides_replayed: None,
                 insufficient_parameters: None,
             })),
             dcs: None,
             lease_timing: None,
             wal_probe: None,
+            cluster_restart: None,
             vote_fencer: None,
             wal_permits: Arc::new(tokio::sync::Semaphore::new(WAL_MAX_CONCURRENT)),
             wal_timeout: WAL_ENDPOINT_TIMEOUT,
@@ -169,11 +177,13 @@ impl AppState {
                 election_stalled: false,
                 replay_stuck: false,
                 parameter_overrides: Vec::new(),
+                overrides_replayed: None,
                 insufficient_parameters: None,
             })),
             dcs: Some(dcs),
             lease_timing: Some(lease_timing),
             wal_probe: None,
+            cluster_restart: None,
             vote_fencer: None,
             wal_permits: Arc::new(tokio::sync::Semaphore::new(WAL_MAX_CONCURRENT)),
             wal_timeout: WAL_ENDPOINT_TIMEOUT,
@@ -184,6 +194,15 @@ impl AppState {
     pub fn with_wal_probe(mut self, probe: Arc<dyn LiveWalProbe>) -> Self {
         self.wal_probe = Some(probe);
         self
+    }
+    /// Install the coordinator behind `POST /cluster/restart`
+    pub fn with_cluster_restart(mut self, restart: Arc<dyn ClusterRestart>) -> Self {
+        self.cluster_restart = Some(restart);
+        self
+    }
+    /// The rolling-restart coordinator, if installed
+    pub fn cluster_restart(&self) -> Option<&Arc<dyn ClusterRestart>> {
+        self.cluster_restart.as_ref()
     }
     /// Install the voter fence that serves `POST /vote`
     pub fn with_vote_fencer(mut self, fencer: Arc<dyn VoteFencer>) -> Self {
@@ -257,6 +276,7 @@ impl NodeState {
         self.election_stalled = snapshot.election_stalled;
         self.replay_stuck = snapshot.replay_stuck;
         self.parameter_overrides = snapshot.parameter_overrides.clone();
+        self.overrides_replayed = snapshot.overrides_replayed;
         self.insufficient_parameters = snapshot.insufficient_parameters.clone();
     }
 
@@ -326,6 +346,7 @@ mod tests {
             election_stalled: true,
             replay_stuck: true,
             parameter_overrides: Vec::new(),
+            overrides_replayed: None,
             insufficient_parameters: None,
         }
     }

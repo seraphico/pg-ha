@@ -62,6 +62,7 @@ curl -s http://localhost:8008/node | jq .
   "pg_in_recovery": false,
   "replay_stuck": false,
   "parameter_overrides": [],
+  "overrides_replayed": null,
   "insufficient_parameters": null,
   "next_step": null,
   "tags": {
@@ -82,7 +83,7 @@ curl -s http://localhost:8008/node | jq .
 
 所有接口返回的 `role` / `state` 都是小写（多个单词用 snake_case，如 `standby_leader`），`/node`、`/cluster`、`/health` 等的响应体和 `/metrics` 标签用同一套字符串。旧版本的 `/patroni` 返回 `Primary`、`Replica`、`Running` 这类首字母大写的写法；这是破坏性变更，依赖旧写法的外部脚本需要改成小写。
 
-健康检查（`/primary`、`/replica`、`/health`、`/liveness`、`/standby-leader`、`/sync`、`/async`、`/cluster`、`/node`、`/metrics`、`/history`）和 `/wal`（quorum 投票时节点之间读取的实时 WAL 位置，见「法定人数同步复制」）不要求认证。`/switchover`（含 `DELETE`）、`/failover`、`/restart`、`/reinitialize`、`/config`、`/recovery`（`GET` / `POST` / `DELETE`，`pg-ha-ctl recover` 使用）、`POST /member`（`pg-ha-ctl member add` 使用）、`POST /member/{node_id}/promote`（`pg-ha-ctl member promote`）、`DELETE /member/{node_id}`（`pg-ha-ctl member remove`）、`DELETE /membership/change`（`pg-ha-ctl member cancel`）以及 `POST /vote`（quorum 投票请求，节点之间用本节点的 REST 凭据发送）在 YAML 里设置了 `restapi.username` 和 `restapi.password` 时要求 HTTP Basic Auth（REST 开启 mTLS 时还要求客户端证书）。`/` 和 `/read-write` 是 `/primary` 的别名。Docker 入口默认用户名 `admin`、密码 `secret`。
+健康检查（`/primary`、`/replica`、`/health`、`/liveness`、`/standby-leader`、`/sync`、`/async`、`/cluster`、`/node`、`/metrics`、`/history`）和 `/wal`（quorum 投票时节点之间读取的实时 WAL 位置，见「法定人数同步复制」）不要求认证。`/switchover`（含 `DELETE`）、`/failover`、`/restart`、`POST /cluster/restart`（`pg-ha-ctl restart --pending`）、`/reinitialize`、`/config`、`/recovery`（`GET` / `POST` / `DELETE`，`pg-ha-ctl recover` 使用）、`POST /member`（`pg-ha-ctl member add` 使用）、`POST /member/{node_id}/promote`（`pg-ha-ctl member promote`）、`DELETE /member/{node_id}`（`pg-ha-ctl member remove`）、`DELETE /membership/change`（`pg-ha-ctl member cancel`）以及 `POST /vote`（quorum 投票请求，节点之间用本节点的 REST 凭据发送）在 YAML 里设置了 `restapi.username` 和 `restapi.password` 时要求 HTTP Basic Auth（REST 开启 mTLS 时还要求客户端证书）。`/` 和 `/read-write` 是 `/primary` 的别名。Docker 入口默认用户名 `admin`、密码 `secret`。
 
 > **TLS / HTTPS**：下面的示例用 `http://`，是 REST API 的默认明文形态。配置了 `restapi.tls`（`cert` + `key`）后，REST API 改为 HTTPS，所有示例请把 `http://` 换成 `https://`，并用 `--cacert <ca.crt>` 提供信任根；开启 mTLS（`require_client_cert: true`）时还需 `--cert <client.crt> --key <client.key>`。代理探活 `/primary` 和 `/replica` 使用同一套材料：HTTPS 时信任 `ca_cert`，mTLS 时出示本节点自己的服务端证书。**Basic Auth 凭据只有在启用 TLS 后才在传输中受保护**——明文 HTTP 下凭据与管理命令都以明文传输，生产环境请为 REST API 启用 TLS（配置见部署指南的「REST API TLS / mTLS」）。
 
@@ -180,6 +181,7 @@ Basic Auth 现在用常量时间比较用户名和密码。没有文档说明的
 | `POST /failover` | 202 | failover 请求已写入 DCS |
 | `POST /reinitialize` | 202 | 数据目录已删除；下一个 HA 循环再 clone |
 | `POST /restart` | 200 | PostgreSQL 已停止并重新启动（持锁节点全程续锁，不会发生故障转移） |
+| `POST /cluster/restart` | 202 | 滚动重启的计划已写入 DCS，在后台运行；没有要重启的节点时返回 200，`dry_run` 只返回计划（见「集群级滚动重启」） |
 | `DELETE /switchover` | 200 | 已完成 |
 | `POST /recovery`、`DELETE /recovery` | 200 | DCS 写入已完成 |
 
@@ -617,7 +619,23 @@ curl -u admin:secret -X PUT http://localhost:8008/config \
 备库上这些参数低于主库运行时用过的值时，PostgreSQL 拒绝启动备库，运行中的备库也会停止重放：`max_connections`、`max_prepared_transactions`、`max_locks_per_transaction`、`max_wal_senders`、`max_worker_processes`。顺序很重要：
 - **调高**：先重启所有备库，最后重启主库。备库用较高的值重启，主库仍是较低的值，没有问题。
 - **调低**：先重启主库。每个备库要等它重放完主库的这次变更之后再重启（备库上 `pg_controldata` 里该参数已是较低的值，或主库 `SHOW` 已是新值且备库的重放已越过主库的重启点）。
-备库顺序错了，pg-ha 不会把它保持住。备库启动前，pg-ha 先从该备库的 `pg_controldata` 得到 PostgreSQL 要求的值；如果 PostgreSQL 仍然拒绝（例如重放 WAL 里的 `PARAMETER_CHANGE` 记录时才发现），就从 PostgreSQL 日志里的拒绝信息读出要求的值，再用「配置值和要求值中较高者」启动（`pg_ctl start` 带 `-c name=value`）。不写 `postgresql.auto.conf`，不改 `/config`。pg-ha 每个参数记一条 WARN（`max_connections: configured 100, starting with 120 because ...`）；`/node` 显示 `parameter_overrides`（`name`、`configured`、`running`）、`pending_restart: true` 和 `next_step`；`GET /cluster` 的成员显示 `parameter_overrides`；`pg_ha_parameter_overrides` 给出个数。该备库的 `/replica` 仍返回 200。主库用较低的值重启、且这个备库已重放之后，重启备库（`POST /restart`）：它的 `pg_controldata` 已是较低的值，不再需要调高，状态随之消失。没有任何一次启动能解决的拒绝，不算启动失败，也不会进入 rejoin、`pg_rewind` 或重建（`remove_data_directory_on_rewind_failure: true` 时同样不会），见「场景 9」。pg-ha 不会因为顺序错了而拒绝 `PATCH /config` 或 `POST /restart`：备库不问主库就不知道主库的值，拒绝还会挡住顺序正确的重启。集群级滚动重启不在 pg-ha 里。
+备库顺序错了，pg-ha 不会把它保持住。备库启动前，pg-ha 先从该备库的 `pg_controldata` 得到 PostgreSQL 要求的值；如果 PostgreSQL 仍然拒绝（例如重放 WAL 里的 `PARAMETER_CHANGE` 记录时才发现），就从 PostgreSQL 日志里的拒绝信息读出要求的值，再用「配置值和要求值中较高者」启动（`pg_ctl start` 带 `-c name=value`）。不写 `postgresql.auto.conf`，不改 `/config`。pg-ha 每个参数记一条 WARN（`max_connections: configured 100, starting with 120 because ...`）；`/node` 显示 `parameter_overrides`（`name`、`configured`、`running`）、`pending_restart: true` 和 `next_step`；`GET /cluster` 的成员显示 `parameter_overrides`；`pg_ha_parameter_overrides` 给出个数。该备库的 `/replica` 仍返回 200。主库用较低的值重启、且这个备库已重放之后，重启备库（`POST /restart`）：它的 `pg_controldata` 已是较低的值，不再需要调高，状态随之消失。没有任何一次启动能解决的拒绝，不算启动失败，也不会进入 rejoin、`pg_rewind` 或重建（`remove_data_directory_on_rewind_failure: true` 时同样不会），见「场景 9」。pg-ha 不会因为顺序错了而拒绝 `PATCH /config` 或 `POST /restart`：备库不问主库就不知道主库的值，拒绝还会挡住顺序正确的重启。集群级滚动重启见下一小节。
+
+##### 集群级滚动重启
+
+`pg-ha-ctl restart --pending` 把所有 `pending_restart: true` 的节点按 PostgreSQL 接受的顺序逐个重启，每一步之后检查集群，遇到第一个问题就停下并用一句话说明原因。`--dry-run` 只打印计划，不重启任何节点。同一个操作也可以直接调用 `POST /cluster/restart`（请求体 `{"dry_run": false}`，需要 Basic Auth；开始后返回 202 和计划，没有要重启的节点返回 200，被拒绝返回 `409 command_rejected` 并附原因）。可以向任何节点发送请求；计划在收到请求的那个节点上作为独立任务运行，通过各节点自己的 `POST /restart` 重启它们，不占用 HA 循环，所以收到请求的节点即使是主库也照常续锁。
+
+顺序由节点此刻的报告算出：（1）没有 `parameter_overrides` 的、`pending_restart` 的备库，一次一个，不在 `/sync` 里的先重启，同步备库后重启，同级按名字排序；（2）主库（如果它是 `pending_restart`），原地重启，不做 switchover，几秒钟不可写；一个在 failover 后仍带着 `parameter_overrides` 的主库也在这一步重启；（3）仍以旧值运行的备库（`parameter_overrides` 不为空）再重启一次，前提是它的 `/node` 里 `overrides_replayed` 为 `true`，即它的 `pg_controldata` 已经显示主库的新值（调低共享内存类参数时才会出现）。重启前就带着 `parameter_overrides` 的备库只在第（3）步重启，因为在主库之前重启它只会再产生同样的覆盖值。`--dry-run` 不会列出因本计划而需要的第二次重启：节点在主库重启之后才会报告它们。
+
+每一步之后，集群要连续健康约 6 秒才进入下一步，最长等 300 秒：DCS 里的 leader 仍是计划开始时的主库且 timeline 不变；主库是运行中的 primary；每个备库 `state` 为 `running`、在回放、没有 `replay_stuck` 和 `insufficient_parameters`，复制延迟已知且不超过 `maximum_lag_on_failover`（未设置时为 1048576 字节）；`/sync` 是 quorum 值时，主库的 `GET /cluster` 里 `sync.settled` 为 `true`。第（3）步最多等 600 秒让备库重放完主库的新值，超时的消息里写出节点名和参数名。主库在计划中途变了（failover）会立即停止。
+
+计划开始前被拒绝的情况：pause 模式；DCS 里有待处理的 `/failover`；`/recovery` 授权存在；没有 leader；已有计划在运行；开始时集群就不健康；有节点不可达。只在某个节点内存里的、已发给另一个节点的定时 switchover 在 DCS 里看不到，不会被检查。
+
+第一个失败的步骤（重启失败、等待超时、主库变化）使计划进入 `failed`，`last_error` 写明原因。不回滚：集群保持健康，一些节点仍是 `pending_restart`。修好原因后再次运行同一条命令，它按节点当时的状态重新计算，只处理仍需要重启的节点。进度在 `GET /cluster` 的 `restart_plan` 里（`state`、`coordinator`、`primary`、`steps`，每步有 `node`、`phase`（`standby`、`primary`、`standby_again`）和 `state`，以及 `current`、`last_error`），所有节点显示的内容相同；`pg-ha-ctl` 在命令里每 2 秒读取一次并打印每一步的变化，Ctrl-C 只结束命令，不停止计划。
+
+运行计划的节点每 5 秒更新一次记录。记录超过 30 秒没有更新，`restart_plan.state` 显示为 `interrupted`（运行计划的节点停了）；没有其他节点会接手。再次运行命令即可继续处理剩下的节点；在这 30 秒内再次运行会被拒绝，并说明还要等几秒。判断依据是节点之间的墙钟时间，需要相差不到几秒。
+
+限制：只重启 `pending_restart` 的节点，没有“全部重启”选项；主库只原地重启；没有回滚。`pending_restart` 保存在 pg-ha 进程的内存里：pg-ha 进程自己重启后，它会是 `false`，即使 PostgreSQL 仍在用旧值，这样的节点不会被计划选中。
 对于需要 restart 的参数，需手动执行：
 
 ```bash

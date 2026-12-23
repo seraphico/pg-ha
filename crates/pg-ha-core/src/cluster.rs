@@ -44,6 +44,10 @@ pub struct Cluster {
     /// TTL = lock ttl). None when absent, expired or unparsable.
     #[serde(default)]
     pub recovery: Option<Recovery>,
+    /// The record of the last or running cluster rolling restart (DCS
+    /// `/restart_plan`, no TTL) and its key version for compare-and-set.
+    #[serde(default)]
+    pub restart_plan: Option<(crate::restart_plan::RestartPlan, u64)>,
 }
 /// What a recovery grant was planned against. The grant is used only
 /// while the live `/sync` and `/timeline` still equal it.

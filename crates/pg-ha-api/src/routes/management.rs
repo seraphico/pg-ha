@@ -186,6 +186,91 @@ pub(crate) async fn post_restart(State(state): State<RouterState>) -> impl IntoR
     send_command(state, ManagementCommand::Restart, StatusCode::OK).await
 }
 
+/// `POST /cluster/restart` body. Unknown fields are refused.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ClusterRestartRequest {
+    #[serde(default)]
+    dry_run: bool,
+}
+fn plan_json(plan: &pg_ha_core::rolling_restart::PlanPreview) -> serde_json::Value {
+    json!({
+        "id": plan.id,
+        "primary": plan.primary,
+        "timeline": plan.timeline,
+        "steps": plan.steps,
+    })
+}
+/// POST /cluster/restart — restart every node with `pending_restart` in an
+/// order PostgreSQL accepts, one at a time, checking the cluster after each.
+/// The plan runs in the background on this node; progress is `restart_plan`
+/// in `GET /cluster`. `dry_run` only returns the plan.
+pub(crate) async fn post_cluster_restart(
+    State(state): State<RouterState>,
+    ApiJson(body): ApiJson<serde_json::Value>,
+) -> axum::response::Response {
+    // Unknown or mistyped fields are 400 like every other bad value.
+    let body: ClusterRestartRequest = match serde_json::from_value(body) {
+        Ok(b) => b,
+        Err(e) => return bad_request(format!("invalid body: {e}")),
+    };
+    let Some(restart) = state.app.cluster_restart().cloned() else {
+        return ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "ha_loop_unavailable",
+            "the rolling restart is not available on this node",
+        )
+        .into_response();
+    };
+    let refused = |message: String| {
+        ApiError::new(StatusCode::CONFLICT, "command_rejected", message).into_response()
+    };
+    if body.dry_run {
+        return match restart.preview().await {
+            Ok(plan) if plan.steps.is_empty() => (
+                StatusCode::OK,
+                Json(json!({
+                    "dry_run": true,
+                    "message": "Nothing to restart: no node has pending_restart.",
+                    "plan": plan_json(&plan),
+                })),
+            )
+                .into_response(),
+            Ok(plan) => (
+                StatusCode::OK,
+                Json(json!({
+                    "dry_run": true,
+                    "message": "Nothing was restarted.",
+                    "note": "Standbys that still run a lowered value after their restart are restarted once more after the primary; the nodes report that only then, so those steps are not listed yet.",
+                    "plan": plan_json(&plan),
+                })),
+            )
+                .into_response(),
+            Err(why) => refused(why),
+        };
+    }
+    match restart.start().await {
+        Ok(plan) if plan.steps.is_empty() => (
+            StatusCode::OK,
+            Json(json!({
+                "dry_run": false,
+                "message": "Nothing to restart: no node has pending_restart.",
+                "plan": plan_json(&plan),
+            })),
+        )
+            .into_response(),
+        Ok(plan) => (
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "dry_run": false,
+                "message": "Rolling restart started; follow it in GET /cluster (restart_plan).",
+                "plan": plan_json(&plan),
+            })),
+        )
+            .into_response(),
+        Err(why) => refused(why),
+    }
+}
 /// POST /reinitialize
 pub(crate) async fn post_reinitialize(State(state): State<RouterState>) -> impl IntoResponse {
     send_command(state, ManagementCommand::Reinitialize, StatusCode::ACCEPTED).await

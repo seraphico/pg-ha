@@ -24,8 +24,8 @@ use health::{
 };
 use management::{
     delete_member, delete_membership_change, delete_recovery, delete_switchover, get_recovery,
-    post_failover, post_member, post_member_promote, post_recovery, post_reinitialize,
-    post_restart, post_switchover,
+    post_cluster_restart, post_failover, post_member, post_member_promote, post_recovery,
+    post_reinitialize, post_restart, post_switchover,
 };
 use observability::{get_history, get_metrics};
 use router_state::RouterState;
@@ -87,6 +87,7 @@ pub fn build_router_with_commands(
         .route("/member/{node_id}", delete(delete_member))
         .route("/membership/change", delete(delete_membership_change))
         .route("/restart", post(post_restart))
+        .route("/cluster/restart", post(post_cluster_restart))
         .route("/reinitialize", post(post_reinitialize))
         .route(
             "/recovery",

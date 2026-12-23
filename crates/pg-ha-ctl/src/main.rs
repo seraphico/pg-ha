@@ -59,8 +59,19 @@ enum Commands {
         #[arg(long)]
         candidate: Option<String>,
     },
-    /// Restart PostgreSQL on this node
-    Restart,
+    /// Restart PostgreSQL on this node. With --pending: restart every node
+    /// that has a pending restart, one at a time in an order PostgreSQL
+    /// accepts, checking the cluster after each, and stop at the first problem.
+    /// Exit codes with --pending: 0 done or nothing to restart, 1 refused,
+    /// stopped or interrupted (run it again to continue).
+    Restart {
+        /// Restart the cluster's pending nodes instead of this node.
+        #[arg(long)]
+        pending: bool,
+        /// With --pending: print the plan and change nothing.
+        #[arg(long, requires = "pending")]
+        dry_run: bool,
+    },
     /// Reinitialize a node (wipe data and re-clone)
     Reinitialize,
     /// Pause automatic failover
@@ -144,6 +155,10 @@ enum MemberCommand {
 }
 /// How long `recover --lost` waits for the candidate to become primary.
 const RECOVER_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+/// Pause between two reads of `restart_plan` while `restart --pending` follows a plan.
+const RESTART_POLL: std::time::Duration = std::time::Duration::from_secs(2);
+/// Failed reads in a row after which `restart --pending` stops following.
+const RESTART_POLL_FAILURES: u32 = 60;
 
 /// How long `member remove --wait` keeps repeating the command.
 const REMOVE_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
@@ -611,7 +626,73 @@ async fn run() -> Result<(), i32> {
             .await?;
             println!("{line}");
         }
-        Commands::Restart => {
+        Commands::Restart {
+            pending: true,
+            dry_run,
+        } => {
+            let payload = serde_json::json!({ "dry_run": dry_run });
+            let body = send_json(
+                apply_basic_auth(
+                    client
+                        .post(format!("{}/cluster/restart", cli.endpoint))
+                        .json(&payload),
+                    creds.as_ref(),
+                ),
+                sent_auth,
+            )
+            .await?;
+            print!("{}", render_plan_start(&body));
+            let plan_id = body["plan"]["id"].as_str().map(str::to_string);
+            let (false, Some(plan_id)) = (dry_run, plan_id) else {
+                return Ok(());
+            };
+            let mut shown = std::collections::HashMap::new();
+            let mut failures = 0;
+            loop {
+                tokio::time::sleep(RESTART_POLL).await;
+                let cluster = match read_body(apply_basic_auth(
+                    client.get(format!("{}/cluster", cli.endpoint)),
+                    creds.as_ref(),
+                ))
+                .await
+                {
+                    Ok((status, cluster)) if status.is_success() => cluster,
+                    _ => {
+                        failures += 1;
+                        if failures >= RESTART_POLL_FAILURES {
+                            eprintln!(
+                                "{} cannot be read any more; the plan keeps running. Follow it with GET {}/cluster (restart_plan).",
+                                cli.endpoint, cli.endpoint
+                            );
+                            return Err(1);
+                        }
+                        continue;
+                    }
+                };
+                failures = 0;
+                let plan = &cluster["restart_plan"];
+                if plan["id"].as_str() != Some(plan_id.as_str()) {
+                    // Another run replaced the record.
+                    eprintln!("The plan was replaced by another rolling restart.");
+                    return Err(1);
+                }
+                for line in plan_changes(&mut shown, plan) {
+                    println!("{line}");
+                }
+                match plan_outcome(plan) {
+                    Some(Ok(line)) => {
+                        println!("{line}");
+                        return Ok(());
+                    }
+                    Some(Err(text)) => {
+                        eprintln!("{text}");
+                        return Err(1);
+                    }
+                    None => {}
+                }
+            }
+        }
+        Commands::Restart { .. } => {
             let line = send_line(
                 apply_basic_auth(
                     client.post(format!("{}/restart", cli.endpoint)),
@@ -790,6 +871,92 @@ async fn send_json(builder: reqwest::RequestBuilder, sent_auth: bool) -> Result<
     Ok(body)
 }
 
+/// What a step is for, in words.
+fn phase_text(phase: &str) -> &str {
+    match phase {
+        "standby" => "standby",
+        "primary" => "primary, restarted in place",
+        "standby_again" => "standby, second restart after the primary",
+        other => other,
+    }
+}
+/// The answer of `POST /cluster/restart`: the plan, one line per step.
+fn render_plan_start(body: &Value) -> String {
+    let steps = body["plan"]["steps"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    if steps.is_empty() {
+        return format!(
+            "{}\n",
+            body["message"].as_str().unwrap_or("Nothing to restart.")
+        );
+    }
+    let mut out = if body["dry_run"].as_bool() == Some(true) {
+        String::from("Plan (dry run, nothing was restarted):\n")
+    } else {
+        String::from(
+            "Rolling restart started. It runs on the cluster, so Ctrl-C ends only this command.\n",
+        )
+    };
+    for (i, s) in steps.iter().enumerate() {
+        out.push_str(&format!(
+            "  {}. {} ({})\n",
+            i + 1,
+            s["node"].as_str().unwrap_or("?"),
+            phase_text(s["phase"].as_str().unwrap_or("?"))
+        ));
+    }
+    if let Some(note) = body["note"].as_str() {
+        out.push_str(&format!("{note}\n"));
+    }
+    out
+}
+/// Lines for the steps whose state changed since the last call; `shown`
+/// keeps the last state printed per step number.
+fn plan_changes(shown: &mut std::collections::HashMap<usize, String>, plan: &Value) -> Vec<String> {
+    let mut lines = Vec::new();
+    for (i, s) in plan["steps"].as_array().into_iter().flatten().enumerate() {
+        let state = s["state"].as_str().unwrap_or("?");
+        if shown.get(&i).map(String::as_str) == Some(state) {
+            continue;
+        }
+        shown.insert(i, state.to_string());
+        let what = match state {
+            "running" => "restarting",
+            "pending" => continue,
+            other => other,
+        };
+        lines.push(format!(
+            "  {}. {} ({}): {what}",
+            i + 1,
+            s["node"].as_str().unwrap_or("?"),
+            phase_text(s["phase"].as_str().unwrap_or("?"))
+        ));
+    }
+    lines
+}
+/// The end of a plan as `Ok(line)` (done) or `Err(text)` (stopped); `None`
+/// while it runs.
+fn plan_outcome(plan: &Value) -> Option<Result<String, String>> {
+    let restarted = plan["steps"]
+        .as_array()
+        .map_or(0, |s| s.iter().filter(|s| s["state"] == "done").count());
+    match plan["state"].as_str()? {
+        "running" => None,
+        "done" => Some(Ok(format!(
+            "Rolling restart finished: {restarted} restart(s) done."
+        ))),
+        "failed" => Some(Err(format!(
+            "Rolling restart stopped: {}\nNothing was rolled back. Fix the problem and run the command again to continue with the nodes that still need it.",
+            plan["last_error"].as_str().unwrap_or("unknown error")
+        ))),
+        "interrupted" => Some(Err(format!(
+            "The rolling restart stopped without a result: the node running it ({}) has not written the plan for 30 s.\nRun the command again to continue with the nodes that still need it.",
+            plan["coordinator"].as_str().unwrap_or("?")
+        ))),
+        _ => None,
+    }
+}
 /// The `list` table, from a `GET /node` body. Values are printed as the API sends them.
 fn render_list(body: &Value) -> String {
     format!(
@@ -1131,6 +1298,134 @@ mod tests {
         let err =
             render_member_add(reqwest::StatusCode::SERVICE_UNAVAILABLE, &body, true).unwrap_err();
         assert_eq!(err, "[503] m\ncode: raft_unavailable");
+    }
+    fn restart(args: &[&str]) -> Result<Commands, clap::Error> {
+        let mut all = vec!["pg-ha-ctl", "restart"];
+        all.extend_from_slice(args);
+        Cli::try_parse_from(all).map(|c| c.command)
+    }
+    #[test]
+    fn plain_restart_is_unchanged_and_pending_is_opt_in() {
+        assert!(matches!(
+            restart(&[]).unwrap(),
+            Commands::Restart {
+                pending: false,
+                dry_run: false
+            }
+        ));
+        assert!(matches!(
+            restart(&["--pending"]).unwrap(),
+            Commands::Restart {
+                pending: true,
+                dry_run: false
+            }
+        ));
+        assert!(matches!(
+            restart(&["--pending", "--dry-run"]).unwrap(),
+            Commands::Restart {
+                pending: true,
+                dry_run: true
+            }
+        ));
+    }
+    #[test]
+    fn dry_run_without_pending_is_a_usage_error() {
+        let e = match restart(&["--dry-run"]) {
+            Err(e) => e,
+            Ok(_) => panic!("accepted"),
+        };
+        assert_eq!(e.exit_code(), 2);
+    }
+    fn plan_body(state: &str, steps: &[(&str, &str, &str)]) -> Value {
+        serde_json::json!({
+            "state": state,
+            "coordinator": "node3",
+            "last_error": "restart of node3 failed: boom",
+            "steps": steps.iter().map(|(n, p, s)| serde_json::json!({"node": n, "phase": p, "state": s})).collect::<Vec<_>>(),
+        })
+    }
+    #[test]
+    fn the_plan_is_printed_one_line_per_step() {
+        let body = serde_json::json!({
+            "dry_run": false,
+            "plan": plan_body("running", &[("node2", "standby", "pending"), ("node1", "primary", "pending")]),
+        });
+        let text = render_plan_start(&body);
+        assert!(text.starts_with("Rolling restart started."), "{text}");
+        assert!(text.contains("Ctrl-C ends only this command"), "{text}");
+        assert!(text.contains("  1. node2 (standby)\n"), "{text}");
+        assert!(
+            text.contains("  2. node1 (primary, restarted in place)\n"),
+            "{text}"
+        );
+        let dry = serde_json::json!({"dry_run": true, "note": "N", "plan": body["plan"].clone()});
+        let text = render_plan_start(&dry);
+        assert!(
+            text.starts_with("Plan (dry run, nothing was restarted):"),
+            "{text}"
+        );
+        assert!(text.ends_with("N\n"), "{text}");
+    }
+    #[test]
+    fn nothing_to_restart_prints_the_message() {
+        let body = serde_json::json!({"message": "Nothing to restart: no node has pending_restart.", "plan": {"steps": []}});
+        assert_eq!(
+            render_plan_start(&body),
+            "Nothing to restart: no node has pending_restart.\n"
+        );
+    }
+    #[test]
+    fn progress_prints_each_change_once() {
+        let mut shown = std::collections::HashMap::new();
+        let first = plan_body(
+            "running",
+            &[
+                ("node2", "standby", "running"),
+                ("node1", "primary", "pending"),
+            ],
+        );
+        assert_eq!(
+            plan_changes(&mut shown, &first),
+            ["  1. node2 (standby): restarting"]
+        );
+        assert!(plan_changes(&mut shown, &first).is_empty());
+        let next = plan_body(
+            "running",
+            &[
+                ("node2", "standby", "done"),
+                ("node1", "primary", "running"),
+            ],
+        );
+        assert_eq!(
+            plan_changes(&mut shown, &next),
+            [
+                "  1. node2 (standby): done",
+                "  2. node1 (primary, restarted in place): restarting"
+            ]
+        );
+    }
+    #[test]
+    fn the_end_of_a_plan_is_done_failed_or_interrupted() {
+        let steps = [("node2", "standby", "done"), ("node1", "primary", "done")];
+        assert!(plan_outcome(&plan_body("running", &steps)).is_none());
+        let done = plan_outcome(&plan_body("done", &steps)).unwrap().unwrap();
+        assert_eq!(done, "Rolling restart finished: 2 restart(s) done.");
+        let failed = plan_outcome(&plan_body("failed", &steps))
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            failed.contains("restart of node3 failed: boom")
+                && failed.contains("Nothing was rolled back")
+                && failed.contains("run the command again"),
+            "{failed}"
+        );
+        let cut = plan_outcome(&plan_body("interrupted", &steps))
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            cut.contains("(node3)") && cut.contains("30 s") && cut.contains("again"),
+            "{cut}"
+        );
     }
     fn recover(args: &[&str]) -> Result<Commands, clap::Error> {
         let mut all = vec!["pg-ha-ctl", "recover"];

@@ -538,6 +538,8 @@ struct ConfigDcs {
     remove_seen: std::sync::Mutex<Vec<(String, String)>>,
     /// What `membership_view` reports.
     membership: std::sync::Mutex<Option<pg_ha_core::MembershipView>>,
+    /// The rolling restart record `get_cluster` reports.
+    restart_plan: std::sync::Mutex<Option<(pg_ha_core::restart_plan::RestartPlan, u64)>>,
 }
 
 #[async_trait::async_trait]
@@ -630,6 +632,7 @@ impl pg_ha_core::dcs::DcsAdapter for ConfigDcs {
             leader: self.leader.lock().unwrap().clone(),
             recovery: self.recovery.lock().unwrap().clone(),
             members: self.members.lock().unwrap().clone(),
+            restart_plan: self.restart_plan.lock().unwrap().clone(),
             ..Default::default()
         })
     }
@@ -709,6 +712,7 @@ fn config_state(stored: &str) -> (AppState, std::sync::Arc<ConfigDcs>) {
         promote_seen: std::sync::Mutex::new(Vec::new()),
         cancel_calls: std::sync::atomic::AtomicUsize::new(0),
         membership: std::sync::Mutex::new(None),
+        restart_plan: std::sync::Mutex::new(None),
     });
     let state = AppState::with_dcs(
         "node1".into(),
@@ -3276,6 +3280,7 @@ async fn node_has_the_fixed_body_and_patroni_is_gone() {
             "raft_removed",
             "replay_stuck",
             "parameter_overrides",
+            "overrides_replayed",
             "insufficient_parameters",
             "next_step",
             "role",
@@ -3314,13 +3319,14 @@ async fn node_has_the_fixed_body_and_patroni_is_gone() {
     assert_error_object(&json, "not_found");
 }
 
-const CLUSTER_KEYS: [&str; 7] = [
+const CLUSTER_KEYS: [&str; 8] = [
     "scope",
     "cluster_id",
     "members",
     "sync",
     "election",
     "recovery",
+    "restart_plan",
     "membership",
 ];
 const MEMBER_KEYS: [&str; 6] = [
@@ -4309,6 +4315,7 @@ mod member {
                 "members",
                 "membership",
                 "recovery",
+                "restart_plan",
                 "scope",
                 "sync"
             ]
@@ -4472,8 +4479,69 @@ async fn a_standby_running_with_raised_parameters_stays_a_healthy_replica() {
         serde_json::json!([{"name": "max_connections", "configured": 100, "running": 120}])
     );
     assert!(node["next_step"].is_string(), "{node}");
+    assert!(node["overrides_replayed"].is_null(), "{node}");
+    state.update(|s| s.overrides_replayed = Some(true)).await;
+    let (_, node) = json_of(&state, "/node").await;
+    assert_eq!(node["overrides_replayed"], true);
     let (_, metrics) = body_text(state, "/metrics").await;
     assert!(metrics.contains("\npg_ha_parameter_overrides 1\n"));
+}
+#[tokio::test]
+async fn a_primary_with_an_override_is_told_to_restart_the_primary_not_to_wait_for_it() {
+    let state = test_state();
+    set_primary(&state).await;
+    state
+        .update(|s| {
+            s.pending_restart = true;
+            s.parameter_overrides = vec![pg_ha_core::postgresql::ParameterOverride {
+                name: "max_connections".into(),
+                configured: 50,
+                used: 100,
+            }];
+        })
+        .await;
+    let (_, node) = json_of(&state, "/node").await;
+    let step = node["next_step"].as_str().unwrap();
+    assert!(step.starts_with("Restart this primary"), "{step}");
+    assert!(step.contains("pg-ha-ctl restart --pending"), "{step}");
+    assert!(
+        !step.contains("after the primary has been restarted"),
+        "{step}"
+    );
+    // A primary that is only pending gets the same advice; a quiet one none.
+    state.update(|s| s.parameter_overrides = Vec::new()).await;
+    let (_, node) = json_of(&state, "/node").await;
+    assert!(
+        node["next_step"]
+            .as_str()
+            .unwrap()
+            .starts_with("Restart this primary")
+    );
+    state.update(|s| s.pending_restart = false).await;
+    let (_, node) = json_of(&state, "/node").await;
+    assert!(node["next_step"].is_null());
+}
+#[tokio::test]
+async fn a_standby_next_step_names_the_command() {
+    let state = test_state();
+    set_replica(&state).await;
+    state
+        .update(|s| {
+            s.pending_restart = true;
+            s.parameter_overrides = vec![pg_ha_core::postgresql::ParameterOverride {
+                name: "max_connections".into(),
+                configured: 50,
+                used: 100,
+            }];
+        })
+        .await;
+    let (_, node) = json_of(&state, "/node").await;
+    let step = node["next_step"].as_str().unwrap();
+    assert!(
+        step.starts_with("Restart this node after the primary"),
+        "{step}"
+    );
+    assert!(step.contains("pg-ha-ctl restart --pending"), "{step}");
 }
 #[tokio::test]
 async fn a_standby_without_overrides_has_no_next_step() {
@@ -4543,5 +4611,240 @@ mod stuck_replay_probes {
             );
             assert!(body.get("wal_position").is_none(), "{body}");
         }
+    }
+}
+
+/// `POST /cluster/restart` and `restart_plan` in `GET /cluster`.
+mod cluster_restart {
+    use super::*;
+    use pg_ha_core::restart_plan::{Phase, PlanState, PlanStep, RestartPlan};
+    use pg_ha_core::rolling_restart::{ClusterRestart, PlanPreview};
+    use std::sync::{Arc, Mutex};
+
+    /// Answers with a fixed result and counts the calls.
+    struct Fake {
+        reply: Result<PlanPreview, String>,
+        previews: Mutex<usize>,
+        starts: Mutex<usize>,
+    }
+
+    #[async_trait::async_trait]
+    impl ClusterRestart for Fake {
+        async fn preview(&self) -> Result<PlanPreview, String> {
+            *self.previews.lock().unwrap() += 1;
+            self.reply.clone()
+        }
+        async fn start(&self) -> Result<PlanPreview, String> {
+            *self.starts.lock().unwrap() += 1;
+            self.reply.clone()
+        }
+    }
+
+    fn preview(steps: &[(&str, Phase)]) -> PlanPreview {
+        PlanPreview {
+            id: Some("p1".into()),
+            primary: "node1".into(),
+            timeline: Some(2),
+            steps: steps
+                .iter()
+                .map(|(n, p)| PlanStep::pending(n, *p))
+                .collect(),
+        }
+    }
+
+    fn fake(reply: Result<PlanPreview, String>) -> Arc<Fake> {
+        Arc::new(Fake {
+            reply,
+            previews: Mutex::new(0),
+            starts: Mutex::new(0),
+        })
+    }
+
+    fn app(fake: Arc<Fake>, auth: bool) -> axum::Router {
+        let auth = AuthConfig {
+            username: auth.then(|| "u".to_string()),
+            password: auth.then(|| "p".to_string()),
+        };
+        build_router_with_commands(test_state().with_cluster_restart(fake), None, auth)
+    }
+
+    async fn post(
+        app: axum::Router,
+        body: &str,
+        authorization: Option<&str>,
+    ) -> (StatusCode, serde_json::Value) {
+        let mut req = Request::builder()
+            .method("POST")
+            .uri("/cluster/restart")
+            .header("content-type", "application/json");
+        if let Some(a) = authorization {
+            req = req.header("authorization", a);
+        }
+        let resp = app
+            .oneshot(req.body(Body::from(body.to_string())).unwrap())
+            .await
+            .unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    #[tokio::test]
+    async fn needs_the_management_credentials() {
+        let f = fake(Ok(preview(&[("node1", Phase::Primary)])));
+        let (status, body) = post(app(f.clone(), true), "{}", None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_error_object(&body, "unauthorized");
+        assert_eq!(*f.starts.lock().unwrap(), 0);
+        // "u:p" in Basic form.
+        let (status, _) = post(app(f.clone(), true), "{}", Some("Basic dTpw")).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+    }
+
+    #[tokio::test]
+    async fn an_unknown_field_is_a_bad_request() {
+        let f = fake(Ok(preview(&[])));
+        for body in [r#"{"pending_only":true}"#, r#"{"dry_run":"yes"}"#, "nope"] {
+            let (status, json) = post(app(f.clone(), false), body, None).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert_error_object(&json, "invalid_request");
+        }
+        assert_eq!(*f.starts.lock().unwrap() + *f.previews.lock().unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_start_is_accepted_and_returns_the_plan() {
+        let f = fake(Ok(preview(&[
+            ("node2", Phase::Standby),
+            ("node1", Phase::Primary),
+        ])));
+        let (status, body) = post(app(f.clone(), false), "{}", None).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(body["plan"]["primary"], "node1");
+        assert_eq!(body["plan"]["id"], "p1");
+        assert_eq!(body["plan"]["steps"][0]["node"], "node2");
+        assert_eq!(body["plan"]["steps"][1]["phase"], "primary");
+        assert_eq!(body["plan"]["steps"][0]["state"], "pending");
+        assert_eq!(
+            (*f.starts.lock().unwrap(), *f.previews.lock().unwrap()),
+            (1, 0)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_dry_run_only_previews() {
+        let f = fake(Ok(preview(&[("node1", Phase::Primary)])));
+        let (status, body) = post(app(f.clone(), false), r#"{"dry_run":true}"#, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["dry_run"], true);
+        assert!(
+            body["note"].as_str().unwrap().contains("once more"),
+            "{body}"
+        );
+        assert_eq!(
+            (*f.starts.lock().unwrap(), *f.previews.lock().unwrap()),
+            (0, 1)
+        );
+    }
+
+    #[tokio::test]
+    async fn nothing_to_restart_is_ok_with_no_steps() {
+        let f = fake(Ok(preview(&[])));
+        for body in ["{}", r#"{"dry_run":true}"#] {
+            let (status, json) = post(app(f.clone(), false), body, None).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(json["plan"]["steps"], serde_json::json!([]));
+            assert!(
+                json["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Nothing to restart")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refusal_is_409_with_the_message() {
+        let f = fake(Err("The cluster is in pause mode.".into()));
+        for body in ["{}", r#"{"dry_run":true}"#] {
+            let (status, json) = post(app(f.clone(), false), body, None).await;
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert_error_object(&json, "command_rejected");
+            assert_eq!(json["message"], "The cluster is in pause mode.");
+        }
+    }
+
+    #[tokio::test]
+    async fn without_a_coordinator_it_is_503() {
+        let app = build_router_with_commands(
+            test_state(),
+            None,
+            AuthConfig {
+                username: None,
+                password: None,
+            },
+        );
+        let (status, json) = post(app, "{}", None).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_error_object(&json, "ha_loop_unavailable");
+    }
+
+    fn record(state: PlanState, updated_ms: u64) -> RestartPlan {
+        RestartPlan {
+            id: "p1".into(),
+            coordinator: "node3".into(),
+            state,
+            started_ms: 1,
+            updated_ms,
+            finished_ms: None,
+            primary: "node1".into(),
+            timeline: Some(2),
+            steps: vec![PlanStep::pending("node2", Phase::Standby)],
+            current: Some(0),
+            last_error: Some("restart of node2 failed: boom".into()),
+        }
+    }
+
+    #[tokio::test]
+    async fn cluster_shows_the_plan_and_derives_interrupted() {
+        let (state, dcs) = config_state("{}");
+        assert!(get_cluster_json(state.clone()).await["restart_plan"].is_null());
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        *dcs.restart_plan.lock().unwrap() = Some((record(PlanState::Running, now), 3));
+        let json = get_cluster_json(state.clone()).await;
+        assert_eq!(json["restart_plan"]["state"], "running");
+        assert_eq!(json["restart_plan"]["coordinator"], "node3");
+        assert_eq!(json["restart_plan"]["steps"][0]["node"], "node2");
+        assert_eq!(
+            json["restart_plan"]["last_error"],
+            "restart of node2 failed: boom"
+        );
+        *dcs.restart_plan.lock().unwrap() = Some((record(PlanState::Running, now - 60_000), 4));
+        let json = get_cluster_json(state.clone()).await;
+        assert_eq!(json["restart_plan"]["state"], "interrupted");
+        *dcs.restart_plan.lock().unwrap() = Some((record(PlanState::Failed, now - 60_000), 5));
+        let json = get_cluster_json(state).await;
+        assert_eq!(json["restart_plan"]["state"], "failed");
+    }
+
+    async fn get_cluster_json(state: AppState) -> serde_json::Value {
+        let resp = build_router(state)
+            .oneshot(
+                Request::builder()
+                    .uri("/cluster")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&body).unwrap()
     }
 }

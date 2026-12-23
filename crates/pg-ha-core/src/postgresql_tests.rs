@@ -2303,10 +2303,39 @@ mod stuck_replay {
 
 mod standby_parameters {
     use crate::postgresql::{
-        ParameterOverride, merge_overrides, parse_controldata_required_parameters,
-        parse_insufficient_parameters,
+        ParameterOverride, merge_overrides, overrides_replayed,
+        parse_controldata_required_parameters, parse_insufficient_parameters,
     };
     use std::collections::HashMap;
+    fn over(name: &str, configured: u64, used: u64) -> ParameterOverride {
+        ParameterOverride {
+            name: name.into(),
+            configured,
+            used,
+        }
+    }
+    #[test]
+    fn overrides_are_replayed_once_controldata_requires_no_more_than_configured() {
+        let overrides = [over("max_connections", 50, 100)];
+        let still_old: HashMap<&str, u64> = [("max_connections", 100)].into();
+        let replayed: HashMap<&str, u64> = [("max_connections", 50)].into();
+        let lower: HashMap<&str, u64> = [("max_connections", 40)].into();
+        assert!(!overrides_replayed(&overrides, &still_old));
+        assert!(overrides_replayed(&overrides, &replayed));
+        assert!(overrides_replayed(&overrides, &lower));
+    }
+    #[test]
+    fn overrides_are_not_replayed_when_controldata_is_unreadable_or_one_is_missing() {
+        let overrides = [
+            over("max_connections", 50, 100),
+            over("max_wal_senders", 5, 10),
+        ];
+        assert!(!overrides_replayed(&overrides, &HashMap::new()));
+        let one: HashMap<&str, u64> = [("max_connections", 50)].into();
+        assert!(!overrides_replayed(&overrides, &one));
+        let both: HashMap<&str, u64> = [("max_connections", 50), ("max_wal_senders", 5)].into();
+        assert!(overrides_replayed(&overrides, &both));
+    }
     const REAL_LOG: &str = "\
 2026-12-23 08:00:01.000 UTC [30] LOG:  entering standby mode
 2026-12-23 08:00:01.100 UTC [30] FATAL:  recovery aborted because of insufficient parameter settings

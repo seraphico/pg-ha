@@ -192,17 +192,30 @@ pub(crate) async fn health_async(State(state): State<RouterState>) -> impl IntoR
     let reason = replica_block(&s).or(is_sync.then_some("is_sync_standby"));
     health_response(&s, None, reason)
 }
+fn now_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
 /// What to do about a parameter that differs from the configured one, in
 /// plain words; null when nothing is pending.
 fn parameter_next_step(s: &crate::state::NodeState) -> Option<String> {
+    if s.role == pg_ha_core::cluster::MemberRole::Primary
+        && (s.pending_restart || !s.parameter_overrides.is_empty())
+    {
+        return Some(
+            "Restart this primary to apply the changed parameters. `pg-ha-ctl restart --pending` restarts every node that needs it, the standbys first and this primary after them."
+                .to_string(),
+        );
+    }
     if let Some(p) = &s.insufficient_parameters {
         Some(format!(
-            "PostgreSQL cannot start: {} is {} here but the primary needs {}. Restart this node after the primary has been restarted with the lower value and this node has replayed the change.",
+            "PostgreSQL cannot start: {} is {} here but the primary needs {}. Restart this node after the primary has been restarted with the lower value and this node has replayed the change. `pg-ha-ctl restart --pending` does this in order.",
             p.name, p.local, p.required
         ))
     } else if !s.parameter_overrides.is_empty() {
         Some(
-            "Restart this node after the primary has been restarted with the lower value and this node has replayed the change."
+            "Restart this node after the primary has been restarted with the lower value and this node has replayed the change. `pg-ha-ctl restart --pending` does this in order."
                 .to_string(),
         )
     } else {
@@ -235,6 +248,7 @@ pub(crate) async fn node_status(State(state): State<RouterState>) -> impl IntoRe
             "configured": o.configured,
             "running": o.used,
         })).collect::<Vec<_>>(),
+        "overrides_replayed": s.overrides_replayed,
         "insufficient_parameters": s.insufficient_parameters.as_ref().map(|p| json!({
             "name": p.name,
             "configured": p.local,
@@ -331,6 +345,10 @@ pub(crate) async fn get_cluster(State(state): State<RouterState>) -> impl IntoRe
                     "sync": sync_json(cluster.sync_state.as_ref(), s.quorum_n),
                     "election": election_json(&s),
                     "recovery": recovery_json(cluster.recovery.as_ref()),
+                    "restart_plan": cluster
+                        .restart_plan
+                        .as_ref()
+                        .map(|(plan, _)| plan.to_api_json(now_millis())),
                     "membership": membership,
                 }))
                 .into_response();
@@ -348,6 +366,7 @@ pub(crate) async fn get_cluster(State(state): State<RouterState>) -> impl IntoRe
         "sync": null,
         "election": election_json(&s),
         "recovery": null,
+        "restart_plan": null,
         "membership": null,
     }))
     .into_response()

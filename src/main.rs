@@ -256,6 +256,18 @@ async fn main() -> anyhow::Result<()> {
     ha.set_upstream_reader(Arc::new(pg_ha_core::peer_http::ReqwestPeerWalReader::new(
         config.restapi.tls.as_ref(),
     )?));
+    let restart_peers = pg_ha_core::peer_http::ReqwestRestartPeers::new(
+        config.restapi.tls.as_ref(),
+        match (&config.restapi.username, &config.restapi.password) {
+            (Some(u), Some(p)) => Some((u.clone(), p.clone())),
+            _ => None,
+        },
+    )?;
+    let cluster_restart = pg_ha_core::rolling_restart::Coordinator::new(
+        dcs.clone(),
+        Arc::new(restart_peers),
+        config.name.clone(),
+    );
 
     // ─── Initialize REST API ───
     let app_state = AppState::with_dcs(
@@ -266,7 +278,8 @@ async fn main() -> anyhow::Result<()> {
         config.lease_timing(),
     )
     .with_wal_probe(wal_probe)
-    .with_vote_fencer(vote_fencer);
+    .with_vote_fencer(vote_fencer)
+    .with_cluster_restart(Arc::new(cluster_restart));
     app_state.update(|s| s.set_own_tags(&config.tags)).await;
     let auth_config = AuthConfig {
         username: config.restapi.username.clone(),

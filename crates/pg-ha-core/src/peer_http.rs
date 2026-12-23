@@ -241,6 +241,94 @@ impl PeerWalProbe for ReqwestPeerWalReader {
     }
 }
 
+/// A peer restarts PostgreSQL before it answers `POST /restart`; a stop that
+/// waits for a slow connection can take minutes.
+const RESTART_REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
+/// Reads of `GET /node` and `GET /cluster`.
+const STATUS_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// The calls of the rolling-restart coordinator on a peer's REST API:
+/// `GET /node` and `GET /cluster` need no credentials, `POST /restart` does.
+pub struct ReqwestRestartPeers {
+    client: reqwest::Client,
+    https: bool,
+    basic_auth: Option<(String, String)>,
+}
+impl ReqwestRestartPeers {
+    /// `tls` and `basic_auth` are this node's own REST settings (peers share them).
+    pub fn new(
+        tls: Option<&RestApiTlsConfig>,
+        basic_auth: Option<(String, String)>,
+    ) -> anyhow::Result<Self> {
+        Ok(Self {
+            client: build_peer_client(tls, RESTART_REQUEST_TIMEOUT, "restart client")?,
+            https: tls.is_some(),
+            basic_auth,
+        })
+    }
+    fn url(&self, member: &crate::cluster::Member, path: &str) -> String {
+        format!(
+            "{}{path}",
+            align_api_scheme(&member.api_url, self.https).trim_end_matches('/')
+        )
+    }
+    async fn get_json(
+        &self,
+        member: &crate::cluster::Member,
+        path: &str,
+    ) -> Result<serde_json::Value, String> {
+        let response = self
+            .client
+            .get(self.url(member, path))
+            .timeout(STATUS_REQUEST_TIMEOUT)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(format!("GET {path} answered HTTP {}", status.as_u16()));
+        }
+        response.json().await.map_err(|e| e.to_string())
+    }
+}
+#[async_trait]
+impl crate::rolling_restart::RestartPeers for ReqwestRestartPeers {
+    async fn observe(
+        &self,
+        member: &crate::cluster::Member,
+    ) -> Result<crate::restart_planning::NodeView, String> {
+        let body = self.get_json(member, "/node").await?;
+        crate::restart_planning::NodeView::from_node_json(&body)
+    }
+    async fn sync_settled(&self, member: &crate::cluster::Member) -> Option<bool> {
+        self.get_json(member, "/cluster")
+            .await
+            .ok()?
+            .get("sync")?
+            .get("settled")?
+            .as_bool()
+    }
+    async fn restart(&self, member: &crate::cluster::Member) -> Result<(), String> {
+        let mut request = self.client.post(self.url(member, "/restart"));
+        if let Some((user, pass)) = &self.basic_auth {
+            request = request.basic_auth(user, Some(pass));
+        }
+        let response = request.send().await.map_err(|e| e.to_string())?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(());
+        }
+        let body = response.text().await.unwrap_or_default();
+        let detail = serde_json::from_str::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| {
+                v.get("message")
+                    .or_else(|| v.get("error"))
+                    .and_then(|m| m.as_str().map(str::to_string))
+            })
+            .unwrap_or_else(|| body.trim().to_string());
+        Err(format!("HTTP {}: {detail}", status.as_u16()))
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -568,5 +656,66 @@ mod tests {
             err.contains("failed to read REST certificate /nonexistent/pg-ha-test/server.crt"),
             "{err}"
         );
+    }
+
+    fn peer(api_url: String) -> crate::cluster::Member {
+        crate::cluster::Member {
+            name: "node2".into(),
+            conn_url: String::new(),
+            api_url,
+            state: crate::cluster::MemberState::Running,
+            role: crate::cluster::MemberRole::Replica,
+            wal_position: None,
+            timeline: None,
+            tags: Default::default(),
+            version: None,
+            rewind_check: false,
+            lineage: None,
+            watchdog_failed: false,
+            node_id: None,
+            quorum_settled: None,
+            parameter_overrides: Vec::new(),
+        }
+    }
+    #[tokio::test]
+    async fn restart_peers_parse_a_node_body_and_read_sync_settled() {
+        use crate::rolling_restart::RestartPeers;
+        let node = r#"{"name":"node2","role":"replica","state":"running","pending_restart":true,"pg_in_recovery":true,"replication_lag_bytes":0,"timeline":2,"parameter_overrides":[{"name":"max_connections","configured":50,"running":100}],"overrides_replayed":false,"insufficient_parameters":null}"#;
+        let api_url = serve_once(http("200 OK", node)).await;
+        let peers = ReqwestRestartPeers::new(None, None).unwrap();
+        let view = peers.observe(&peer(api_url)).await.unwrap();
+        assert_eq!((view.name.as_str(), view.pending_restart), ("node2", true));
+        assert_eq!(view.overrides_replayed, Some(false));
+        let cluster = r#"{"sync":{"kind":"quorum","settled":true}}"#;
+        let api_url = serve_once(http("200 OK", cluster)).await;
+        assert_eq!(peers.sync_settled(&peer(api_url)).await, Some(true));
+        let api_url = serve_once(http("200 OK", r#"{"sync":null}"#)).await;
+        assert_eq!(peers.sync_settled(&peer(api_url)).await, None);
+    }
+    #[tokio::test]
+    async fn restart_peers_send_credentials_and_report_a_refusal() {
+        use crate::rolling_restart::RestartPeers;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let n = sock.read(&mut buf).await.unwrap();
+            let body = r#"{"error":"command_rejected","message":"Restart refused"}"#;
+            let _ = sock.write_all(http("409 Conflict", body).as_bytes()).await;
+            let _ = sock.shutdown().await;
+            String::from_utf8_lossy(&buf[..n]).to_lowercase()
+        });
+        let peers =
+            ReqwestRestartPeers::new(None, Some(("admin".into(), "secret".into()))).unwrap();
+        let err = peers
+            .restart(&peer(format!("https://{addr}")))
+            .await
+            .unwrap_err();
+        assert_eq!(err, "HTTP 409: Restart refused");
+        let request = seen.await.unwrap();
+        assert!(request.starts_with("post /restart "), "{request}");
+        assert!(request.contains("authorization: basic "), "{request}");
     }
 }
