@@ -308,6 +308,9 @@ async fn main() -> anyhow::Result<()> {
         pg_ha_proxy::HealthCheckConfig::default(),
         health_client,
     ));
+    // Bind the proxy ports before the HA loop can start PostgreSQL: a port in
+    // use ends pg-ha here with a non-zero exit and PostgreSQL untouched.
+    let proxy_listeners = proxy.bind().await?;
 
     // ─── Initialize Raft RPC server ───
     // (Already started above before bootstrap)
@@ -394,6 +397,10 @@ async fn main() -> anyhow::Result<()> {
 
     let mut signals = ShutdownSignals::new()?;
 
+    // Set when the proxy stopped serving. The shutdown still runs (it hands
+    // the leader lock to another node), then pg-ha exits non-zero so the
+    // service manager restarts it.
+    let mut proxy_failure: Option<anyhow::Error> = None;
     tokio::select! {
         // HA Loop
         _ = async {
@@ -405,8 +412,12 @@ async fn main() -> anyhow::Result<()> {
             }
         } => {}
 
-        // TCP Proxy
-        _ = proxy.run() => {}
+        // TCP Proxy: serve() only returns on a failure
+        result = proxy.serve(proxy_listeners) => {
+            let e = result.err().unwrap_or_else(|| anyhow::anyhow!("TCP proxy stopped"));
+            error!("TCP proxy failed, shutting down: {e:#}");
+            proxy_failure = Some(e);
+        }
 
         // Signal handling (SIGINT and SIGTERM)
         sig = signals.recv() => {
@@ -415,7 +426,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // ─── Graceful Shutdown Sequence ───
-    // The proxy listeners are tasks spawned inside proxy.run(), so dropping
+    // The proxy listeners are tasks spawned inside proxy.serve(), so dropping
     // the select does not close them; the REST API keeps serving. Further
     // signals never make pg-ha exit while PostgreSQL may be writable: they
     // only make a stuck shutdown retry the stop at once.
@@ -438,7 +449,10 @@ async fn main() -> anyhow::Result<()> {
             keep_running_until_stopped(&mut ha, &app_state_clone, &members_tx, &retry_now).await;
     }
     info!("Graceful shutdown complete: {outcome}");
-    Ok(())
+    match proxy_failure {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
 }
 
 /// SIGTERM and SIGINT, registered once for the whole process lifetime, so no

@@ -13,4 +13,6 @@
 
 pub mod proxy;
 
-pub use proxy::{HealthCheckConfig, PgBackend, PgProxy, UpstreamState, build_health_client};
+pub use proxy::{
+    HealthCheckConfig, PgBackend, PgProxy, ProxyListeners, UpstreamState, build_health_client,
+};
