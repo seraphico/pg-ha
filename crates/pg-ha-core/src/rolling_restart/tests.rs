@@ -228,9 +228,11 @@ fn names(steps: &[PlanStep]) -> Vec<(&str, Phase, StepState)> {
 }
 
 async fn run_to_end(w: &Arc<World>) -> RestartPlan {
-    let (_, handle) = w.coordinator().start_with_handle().await.unwrap();
+    let (preview, handle) = w.coordinator().start_with_handle().await.unwrap();
     handle.unwrap().await.unwrap();
-    w.record().unwrap()
+    let record = w.record().unwrap();
+    assert_eq!(preview.id.as_deref(), Some(record.id.as_str()));
+    record
 }
 
 #[tokio::test(start_paused = true)]
@@ -463,6 +465,7 @@ async fn a_preview_changes_nothing() {
     let w = World::new([true, false, true], false);
     let preview = w.coordinator().preview().await.unwrap();
     assert_eq!(preview.primary, "node1");
+    assert_eq!(preview.id, None);
     assert_eq!(preview.timeline, Some(2));
     assert_eq!(
         names(&preview.steps),

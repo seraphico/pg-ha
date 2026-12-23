@@ -195,6 +195,7 @@ pub(crate) struct ClusterRestartRequest {
 }
 fn plan_json(plan: &pg_ha_core::rolling_restart::PlanPreview) -> serde_json::Value {
     json!({
+        "id": plan.id,
         "primary": plan.primary,
         "timeline": plan.timeline,
         "steps": plan.steps,

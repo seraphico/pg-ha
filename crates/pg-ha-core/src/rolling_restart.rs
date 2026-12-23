@@ -81,6 +81,8 @@ pub trait ClusterRestart: Send + Sync {
 /// A plan before or at its start.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlanPreview {
+    /// Id of the stored plan; None for a preview and for an empty plan.
+    pub id: Option<String>,
     pub primary: String,
     pub timeline: Option<u64>,
     pub steps: Vec<PlanStep>,
@@ -279,6 +281,7 @@ impl Coordinator {
         Ok((
             cluster,
             PlanPreview {
+                id: None,
                 primary,
                 timeline,
                 steps,
@@ -292,7 +295,7 @@ impl Coordinator {
     pub async fn start_with_handle(
         &self,
     ) -> Result<(PlanPreview, Option<tokio::task::JoinHandle<()>>), String> {
-        let (cluster, preview, expected) = self.compute().await?;
+        let (cluster, mut preview, expected) = self.compute().await?;
         if preview.steps.is_empty() {
             return Ok((preview, None));
         }
@@ -320,6 +323,7 @@ impl Coordinator {
             Some((p, v)) if p == plan => v,
             _ => return Err("Another rolling restart was started at the same moment.".into()),
         };
+        preview.id = Some(plan.id.clone());
         info!(
             plan = %plan.id,
             steps = plan.steps.len(),

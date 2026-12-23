@@ -4585,6 +4585,7 @@ mod cluster_restart {
 
     fn preview(steps: &[(&str, Phase)]) -> PlanPreview {
         PlanPreview {
+            id: Some("p1".into()),
             primary: "node1".into(),
             timeline: Some(2),
             steps: steps
@@ -4665,6 +4666,7 @@ mod cluster_restart {
         let (status, body) = post(app(f.clone(), false), "{}", None).await;
         assert_eq!(status, StatusCode::ACCEPTED);
         assert_eq!(body["plan"]["primary"], "node1");
+        assert_eq!(body["plan"]["id"], "p1");
         assert_eq!(body["plan"]["steps"][0]["node"], "node2");
         assert_eq!(body["plan"]["steps"][1]["phase"], "primary");
         assert_eq!(body["plan"]["steps"][0]["state"], "pending");
