@@ -290,20 +290,15 @@ async fn verify(
             "this node has Raft state but no cluster id; it cannot adopt cluster ".to_string()
                 + &fmt_cluster_id(offered),
         )),
+        Err(AdoptError::Cancelled) => Err(Refusal::Conflict(
+            "this node is shutting down; the cluster id was not recorded".to_string(),
+        )),
         Err(e @ AdoptError::Io(_)) => {
             // A failed append may leave partial bytes in the WAL; the node
             // must not go on and append after them.
             error!(
                 "cannot record cluster_id {}: {e}; exiting",
                 fmt_cluster_id(offered)
-            );
-            // A test binary exits here without libtest's captured output, so
-            // name the cause on raw stderr.
-            #[cfg(test)]
-            eprintln!(
-                "EXIT cannot record cluster_id {}: {e} (node {})",
-                fmt_cluster_id(offered),
-                fmt_node_id(state.store.identity().node_id)
             );
             std::process::exit(1);
         }

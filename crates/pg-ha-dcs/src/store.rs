@@ -276,6 +276,9 @@ pub enum AdoptError {
     /// The `Identity` record could not be written. The WAL may hold partial
     /// bytes, so the process must not continue.
     Io(std::io::Error),
+    /// The runtime shut down before the write task started. Tokio cancels only
+    /// a blocking task that never ran, so nothing was written.
+    Cancelled,
 }
 
 impl fmt::Display for AdoptError {
@@ -289,6 +292,7 @@ impl fmt::Display for AdoptError {
                 write!(f, "this node already has Raft state but no cluster id")
             }
             Self::Io(e) => write!(f, "cannot record the cluster id: {e}"),
+            Self::Cancelled => write!(f, "the node is shutting down"),
         }
     }
 }
@@ -573,6 +577,7 @@ impl MemStore {
         match result {
             Ok(Ok(())) => Ok(()),
             Ok(Err(e)) => Err(AdoptError::Io(e)),
+            Err(e) if e.is_cancelled() => Err(AdoptError::Cancelled),
             Err(e) => Err(AdoptError::Io(std::io::Error::other(format!(
                 "adopt_cluster_id task panicked: {e}"
             )))),
