@@ -154,6 +154,57 @@ fn is_clean_shutdown_state(state: &str) -> bool {
     matches!(state.trim(), "shut down" | "shut down in recovery")
 }
 
+/// `Database cluster state` from `pg_controldata` output.
+fn parse_controldata_state(stdout: &str) -> Option<String> {
+    stdout.lines().find_map(|l| {
+        l.strip_prefix("Database cluster state")
+            .and_then(|rest| rest.strip_prefix(':'))
+            .map(|v| v.trim().to_owned())
+    })
+}
+
+/// The answer of the primary's timeline query: `<timeline as 8 hex digits>
+/// <history file as hex>` (no history file: nothing after the space).
+/// Timeline 1 has no history file; any other timeline must have one whose
+/// last line names a lower parent.
+fn parse_source_timeline_history(
+    answer: &str,
+) -> std::result::Result<(u64, Vec<crate::timeline_files::HistoryLine>), String> {
+    let answer = answer.trim();
+    let (tli, hex) = answer.split_once(' ').unwrap_or((answer, ""));
+    let timeline = (tli.len() == 8)
+        .then(|| u64::from_str_radix(tli, 16).ok())
+        .flatten()
+        .filter(|t| *t > 0)
+        .ok_or_else(|| format!("unexpected answer about the primary's timeline: '{answer}'"))?;
+    if timeline == 1 {
+        return Ok((1, Vec::new()));
+    }
+    if hex.is_empty() {
+        return Err(format!(
+            "the primary has no history file for timeline {timeline}"
+        ));
+    }
+    let bytes = (hex.len() % 2 == 0)
+        .then(|| {
+            (0..hex.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok())
+                .collect::<Option<Vec<u8>>>()
+        })
+        .flatten()
+        .ok_or("the primary's history file is not valid hex")?;
+    let text = String::from_utf8(bytes).map_err(|_| "the primary's history file is not text")?;
+    let lines = crate::timeline_files::parse_history(&text)
+        .map_err(|e| format!("the primary's history file of timeline {timeline}: {e}"))?;
+    match lines.last() {
+        Some(last) if last.parent < timeline => Ok((timeline, lines)),
+        _ => Err(format!(
+            "the primary's history file of timeline {timeline} does not end below it"
+        )),
+    }
+}
+
 /// The shared-memory parameters PostgreSQL refuses to start a standby with
 /// when they are lower than on the primary, in the order they are reported.
 pub const STANDBY_MIN_PARAMETERS: [&str; 5] = [
@@ -1636,27 +1687,23 @@ impl Postgresql {
 
     /// Get the database cluster state from pg_controldata
     pub async fn controldata_state(&self) -> Result<String> {
+        let stdout = self.controldata_output().await?;
+        parse_controldata_state(&stdout).ok_or_else(|| {
+            Error::Postgres("Could not find cluster state in pg_controldata output".into())
+        })
+    }
+
+    /// The whole `pg_controldata` output of this data directory.
+    async fn controldata_output(&self) -> Result<String> {
         let output = Command::new(self.pg_controldata_bin())
             .args(["-D", self.data_dir_str()])
             .output()
             .await?;
-
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(Error::Postgres(format!("pg_controldata failed: {stderr}")));
         }
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        for line in stdout.lines() {
-            if line.contains("Database cluster state")
-                && let Some(val) = line.split(':').nth(1)
-            {
-                return Ok(val.trim().to_string());
-            }
-        }
-        Err(Error::Postgres(
-            "Could not find cluster state in pg_controldata output".into(),
-        ))
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
 
     /// Make the (stopped) target of a `pg_rewind` cleanly shut down.
@@ -1675,15 +1722,22 @@ impl Postgresql {
     /// 2. A live postmaster for this data directory: error, nothing touched
     ///    (single-user mode on a running instance would corrupt it).
     /// 3. pg_controldata says `in archive recovery`: a standby that was
-    ///    stopped in the middle of recovery. Error, nothing touched. Crash
-    ///    recovery in single-user mode would end recovery locally and write an
-    ///    end-of-recovery checkpoint on the SAME timeline that the primary
-    ///    does not have; the standby's WAL would no longer be a prefix of the
-    ///    primary's, `pg_rewind` would see equal timelines and do nothing, and
-    ///    the standby could never replay past that point. PostgreSQL ends
-    ///    recovery on a standby only by promotion, and only a primary may add
-    ///    a checkpoint record, so the caller keeps the data (hold) or
-    ///    re-clones it.
+    ///    stopped in the middle of recovery. Crash recovery in single-user
+    ///    mode ends recovery locally and writes an end-of-recovery checkpoint
+    ///    on the standby's own timeline. That is safe only when `pg_rewind`
+    ///    will see the divergence: the primary is on a newer timeline whose
+    ///    history (read from the primary) forked off the standby's timeline at
+    ///    a switchpoint below the standby's replayed WAL (pg_control's minimum
+    ///    recovery point, or a higher WAL segment timeline). Then the new
+    ///    checkpoint lies past the fork, `pg_rewind` rewinds to the last
+    ///    common checkpoint and the checkpoint is discarded. On the SAME
+    ///    timeline, or when the standby is not past the switchpoint, the
+    ///    checkpoint sits where the primary has other WAL, `pg_rewind` sees
+    ///    equal histories and does nothing, and the standby could never
+    ///    replay past that point. Anything not proven (primary unreachable,
+    ///    history missing or unusable, no minimum recovery point) is an
+    ///    error, nothing touched: PostgreSQL ends recovery on a standby only
+    ///    by promotion, so the caller keeps the data (hold) or re-clones it.
     /// 4. Any other unclean state (`in production`, `in crash recovery`,
     ///    `shutting down`, a former primary): `standby.signal` and
     ///    `recovery.signal` are renamed aside, `postgres
@@ -1716,16 +1770,22 @@ impl Postgresql {
     async fn ensure_clean_shutdown_with_timeout(
         &self,
         timeout: Duration,
-        _source_connstr: &str,
+        source_connstr: &str,
     ) -> Result<()> {
-        let state = match self.controldata_state().await {
-            Ok(state) => state,
+        let controldata = match self.controldata_output().await {
+            Ok(text) => text,
             Err(e) => {
                 warn!(
                     "Could not read the cluster state from pg_controldata ({e}); leaving the clean-shutdown check to pg_rewind"
                 );
                 return Ok(());
             }
+        };
+        let Some(state) = parse_controldata_state(&controldata) else {
+            warn!(
+                "Could not find the cluster state in the pg_controldata output; leaving the clean-shutdown check to pg_rewind"
+            );
+            return Ok(());
         };
         if is_clean_shutdown_state(&state) {
             return Ok(());
@@ -1737,9 +1797,19 @@ impl Postgresql {
             )));
         }
         if state.trim() == "in archive recovery" {
-            return Err(Error::Postgres(format!(
-                "standby in archive recovery cannot be crash-recovered locally (pg_control: '{state}'): single-user recovery would write an end-of-recovery checkpoint that the primary does not have"
-            )));
+            match self
+                .fork_before_local_wal(&controldata, source_connstr)
+                .await
+            {
+                Ok(fork) => info!(
+                    "Standby in archive recovery is past the point where the primary's timeline forked off ({fork}); pg_rewind sees the divergence, so a local end-of-recovery checkpoint is safe"
+                ),
+                Err(why) => {
+                    return Err(Error::Postgres(format!(
+                        "standby in archive recovery cannot be crash-recovered locally (pg_control: '{state}'): single-user recovery would write an end-of-recovery checkpoint that the primary does not have, and it is not proven that the primary's timeline forked off before this standby's WAL ({why})"
+                    )));
+                }
+            }
         }
         info!(
             "pg_control reports '{state}': running single-user crash recovery before pg_rewind (without standby.signal / recovery.signal)"
@@ -1769,6 +1839,74 @@ impl Postgresql {
         }
         info!("Single-user crash recovery finished; pg_control reports '{after}'");
         Ok(())
+    }
+
+    /// Is the primary's timeline proven to have forked off before the end of
+    /// this standby's replayed WAL? Only then does `pg_rewind` see the
+    /// divergence that a local end-of-recovery checkpoint creates (it
+    /// compares the target's WAL end with the switchpoint of the source's
+    /// history). On the same timeline, or when the standby is not past the
+    /// switchpoint, that checkpoint sits where the primary has other WAL and
+    /// `pg_rewind` reports "no rewind required". Anything not proven is an
+    /// `Err` naming what is missing.
+    async fn fork_before_local_wal(
+        &self,
+        controldata: &str,
+        source_connstr: &str,
+    ) -> std::result::Result<crate::timeline_files::ForkedOff, String> {
+        let Some((control_timeline, replay_lsn)) = parse_controldata_replay_bound(controldata)
+        else {
+            return Err("pg_control has no minimum recovery point".into());
+        };
+        let dir = self.config.data_dir.clone();
+        let local =
+            tokio::task::spawn_blocking(move || crate::timeline_files::local_timelines(&dir))
+                .await
+                .map_err(|e| e.to_string())??;
+        // As in `local_fork`: the highest segment timeline is exact when the
+        // control file's bound is lower.
+        let replay_timeline = control_timeline.max(local.highest_segment);
+        let (source_timeline, ancestors) = self.source_timeline_history(source_connstr).await?;
+        crate::timeline_files::forked_off(replay_timeline, replay_lsn, source_timeline, &ancestors)
+            .ok_or_else(|| {
+                format!(
+                    "primary on timeline {source_timeline}, this standby replayed timeline {replay_timeline} up to {}",
+                    format_lsn(replay_lsn)
+                )
+            })
+    }
+
+    /// The timeline the primary writes on and the content of that
+    /// timeline's history file, read with one `psql` call (superuser, like
+    /// `pg_rewind` itself). An error when the primary cannot be asked, or its
+    /// answer or history is not usable.
+    async fn source_timeline_history(
+        &self,
+        conn_url: &str,
+    ) -> std::result::Result<(u64, Vec<crate::timeline_files::HistoryLine>), String> {
+        const QUERY: &str = "SELECT substr(pg_walfile_name(pg_current_wal_lsn()), 1, 8) || ' ' || \
+            coalesce(encode(pg_read_binary_file('pg_wal/' || substr(pg_walfile_name(pg_current_wal_lsn()), 1, 8) || '.history', 0, 1048576, true), 'hex'), '')";
+        let mut command = Command::new(self.psql_bin());
+        command
+            .args(["-X", "-tAq", "-w", "-d", conn_url, "-c", QUERY])
+            .env("PGCONNECT_TIMEOUT", "5")
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true);
+        if let Some(pw) = self.superuser_pgpassword() {
+            command.env("PGPASSWORD", pw);
+        }
+        let output = tokio::time::timeout(SOURCE_PROBE_TIMEOUT, command.output())
+            .await
+            .map_err(|_| format!("no answer from the primary within {SOURCE_PROBE_TIMEOUT:?}"))?
+            .map_err(|e| format!("could not run psql: {e}"))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(format!(
+                "reading the primary's timeline failed: {}",
+                stderr.lines().next().unwrap_or("").trim()
+            ));
+        }
+        parse_source_timeline_history(&String::from_utf8_lossy(&output.stdout))
     }
 
     /// `postgres --single -F -D <pgdata> template1` with stdin from /dev/null

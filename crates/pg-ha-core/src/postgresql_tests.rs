@@ -452,6 +452,7 @@ impl CleanShutdownFixture {
     }
     /// What `pg_controldata` of this standby says besides its state.
     fn set_local_wal(&self, checkpoint_tli: u64, min_recovery: &str, min_recovery_tli: u64) {
+        std::fs::create_dir_all(self.data.join("pg_wal")).unwrap();
         self.put(
             "pg-ha-test.controldata_extra",
             &format!(
