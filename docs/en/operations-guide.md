@@ -111,7 +111,7 @@ Health checks (`/primary`, `/replica`, `/health`, `/liveness`, `/standby-leader`
 | `command_rejected` | 409 | The HA loop refused the command (ineligible candidate, a switchover that names the current leader as the candidate, no leader, `POST /recovery` state changed, and so on). A refused `POST /recovery` has the recovery assessment (the `GET /recovery` shape) in `details` |
 | `command_failed` | 500 | The HA loop ran the command and it failed (for example a stop that did not complete) |
 | `leader_lock_held` | 409 | `POST /vote` while the leader lock is held |
-| `write_conflict` | 409 | The DCS did not take the `/config` write |
+| `write_conflict` | 409 | `PUT` / `PATCH /config`: another request changed `/config` after this one read it, and 5 attempts (about 0.4 s in total) of re-reading and retrying on the server all conflicted; nothing was written. Send the same request again |
 | `dcs_unavailable` | 503 | No DCS handle, or a DCS read or write failed (status changed from 500 for `/config`) |
 | `ha_loop_unavailable` | 503 | The command channel is missing, closed or gave no reply (status changed from 500 when the channel is closed) |
 | `busy` | 503 | `GET /wal` or `POST /vote`: too many concurrent calls |
@@ -530,6 +530,8 @@ curl -u admin:secret http://localhost:8008/config | jq .
 ```
 
 ### Partial update (PATCH)
+
+`PUT` and `PATCH /config` write against the document version they read. When another request changed `/config` between the read and the write, the server merges and validates again on the new document and retries (up to 5 attempts), so concurrent `PATCH` requests that change different keys all take effect. Only when all 5 attempts conflict does it answer `409 write_conflict`; nothing was written and the same request can be sent again.
 
 ```bash
 # Change loop_wait and ttl (the result must satisfy "HA timing-parameter constraints" below; otherwise 400 is returned and nothing is written)

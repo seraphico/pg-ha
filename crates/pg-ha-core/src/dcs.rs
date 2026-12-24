@@ -10,6 +10,19 @@ use crate::membership::{
 };
 use crate::restart_plan::RestartPlan;
 
+/// How often a read-merge-write of `/config` (`PATCH /config`, `PUT /config`,
+/// cascade promote) re-reads and retries after losing the version check.
+/// A conflict means another writer changed the document within the last few
+/// milliseconds, or this node's copy lags a write that already committed;
+/// both clear within a few attempts, and the pauses add up to under 0.4 s.
+pub const CONFIG_CAS_ATTEMPTS: u32 = 5;
+
+/// Pause before attempt `attempt + 1` (`attempt` counts from 1): 25, 50, 100,
+/// 200 ms. It gives a lagging local copy time to apply the write that beat us.
+pub fn config_cas_pause(attempt: u32) -> std::time::Duration {
+    std::time::Duration::from_millis(25 << (attempt - 1).min(6))
+}
+
 /// This node's identity as REST shows it: hex strings (JSON numbers lose
 /// precision above 2^53).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,6 +83,22 @@ pub trait DcsAdapter: Send + Sync {
     /// Read the dynamic configuration value from the DCS /config key.
     /// Returns None if the key does not exist.
     async fn get_config_value(&self) -> Result<Option<String>>;
+    /// Read the `/config` document together with its key version, for
+    /// `write_config`. `None` when the key does not exist. The default reads
+    /// the value with version 0, for adapters without versions; those cannot
+    /// `write_config` either.
+    async fn read_config(&self) -> Result<Option<(String, u64)>> {
+        Ok(self.get_config_value().await?.map(|v| (v, 0)))
+    }
+    /// Write the `/config` document only if the key still has version
+    /// `expected` (`None`: the key must not exist). Ok(true) when written,
+    /// Ok(false) when the key changed since `read_config`. Callers re-read,
+    /// merge again and retry (`CONFIG_CAS_ATTEMPTS`); this never merges.
+    async fn write_config(&self, _value: &str, _expected: Option<u64>) -> Result<bool> {
+        Err(crate::error::Error::Dcs(
+            "this DCS does not support versioned /config writes".to_string(),
+        ))
+    }
     /// D6: write the persistent `/timeline` key (no TTL) only if it still has
     /// version `expected` (`None`: the key must not exist). Ok(true) when
     /// written, Ok(false) when the key changed since it was read; the caller

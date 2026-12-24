@@ -1584,9 +1584,7 @@ impl Ha {
         }
 
         let current_config = self.dynamic_config_state.last_config.clone();
-        match StandbyCluster::cascade_promote(&self.dcs, &mut self.postgresql, &current_config)
-            .await
-        {
+        match StandbyCluster::cascade_promote(&self.dcs, &mut self.postgresql).await {
             Ok(()) => {
                 // Update local dynamic config state to reflect removal
                 let mut new_config = current_config;

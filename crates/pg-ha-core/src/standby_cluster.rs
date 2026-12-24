@@ -14,7 +14,7 @@ use std::sync::Arc;
 use tracing::{info, warn};
 
 use crate::cluster::MemberRole;
-use crate::dcs::DcsAdapter;
+use crate::dcs::{CONFIG_CAS_ATTEMPTS, DcsAdapter, config_cas_pause};
 use crate::dynamic_config::GlobalConfig;
 use crate::error::Result;
 use crate::postgresql::Postgresql;
@@ -154,6 +154,35 @@ impl StandbyCluster {
         }
     }
 
+    /// Remove `standby_cluster` from the stored dynamic config. The document
+    /// is read together with its version, changed, and written only if that
+    /// version is still current, so a change another writer made meanwhile is
+    /// kept: on a lost race it reads again (at most `CONFIG_CAS_ATTEMPTS`
+    /// times, then an error).
+    async fn remove_standby_cluster_from_dcs(dcs: &Arc<dyn DcsAdapter>) -> Result<()> {
+        for attempt in 1..=CONFIG_CAS_ATTEMPTS {
+            if attempt > 1 {
+                tokio::time::sleep(config_cas_pause(attempt - 1)).await;
+            }
+            let Some((stored, version)) = dcs.read_config().await? else {
+                return Ok(());
+            };
+            let mut config: GlobalConfig = serde_json::from_str(&stored)
+                .map_err(|e| crate::Error::Config(format!("stored /config is invalid ({e})")))?;
+            if config.standby_cluster.take().is_none() {
+                return Ok(());
+            }
+            let value = serde_json::to_string(&config)
+                .map_err(|e| crate::Error::Config(format!("Failed to serialize config: {e}")))?;
+            if dcs.write_config(&value, Some(version)).await? {
+                return Ok(());
+            }
+        }
+        Err(crate::Error::Dcs(format!(
+            "/config was changed by another writer {CONFIG_CAS_ATTEMPTS} times in a row; standby_cluster was not removed"
+        )))
+    }
+
     /// Perform a cascade promote: remove the standby_cluster configuration
     /// from DCS and promote the standby leader to a full primary.
     ///
@@ -164,20 +193,12 @@ impl StandbyCluster {
     pub async fn cascade_promote(
         dcs: &Arc<dyn DcsAdapter>,
         postgresql: &mut Postgresql,
-        current_config: &GlobalConfig,
     ) -> Result<()> {
         info!(
             "Initiating cascade promote: removing standby_cluster config and promoting to primary"
         );
-
         // Step 1: Remove standby_cluster from dynamic config
-        let mut new_config = current_config.clone();
-        new_config.standby_cluster = None;
-
-        let config_json = serde_json::to_string(&new_config)
-            .map_err(|e| crate::Error::Config(format!("Failed to serialize config: {e}")))?;
-        dcs.set_config_value(&config_json).await?;
-
+        Self::remove_standby_cluster_from_dcs(dcs).await?;
         info!("Standby cluster configuration removed from DCS");
 
         // Step 2: Promote PostgreSQL
