@@ -1,5 +1,6 @@
 //! Shared fixtures for the `Ha` unit tests, and the themed test modules.
 mod candidate_selection_tests;
+mod cascade_promote_tests;
 mod failover_and_peer_tests;
 mod follow_gate_tests;
 mod insufficient_parameters_tests;
@@ -80,6 +81,9 @@ struct MockDcs {
     touch_count: std::sync::atomic::AtomicUsize,
     /// Dynamic `/config` value for `get_config_value`.
     config_value: Mutex<Option<String>>,
+    /// A document another writer stores right after the next read of `/config`:
+    /// the race between a caller's read and its write.
+    config_after_read: Mutex<Option<String>>,
     /// When set, `get_config_value` returns Err (a transient DCS read error).
     fail_config_reads: std::sync::atomic::AtomicBool,
     /// When set, `get_cluster` returns Err.
@@ -113,6 +117,7 @@ impl MockDcs {
             fail_renewals_from: std::sync::atomic::AtomicUsize::new(usize::MAX),
             touch_count: std::sync::atomic::AtomicUsize::new(0),
             config_value: Mutex::new(None),
+            config_after_read: Mutex::new(None),
             fail_config_reads: std::sync::atomic::AtomicBool::new(false),
             fail_cluster_reads: std::sync::atomic::AtomicBool::new(false),
             cluster_reads: std::sync::atomic::AtomicUsize::new(0),
@@ -150,6 +155,7 @@ impl MockDcs {
             fail_renewals_from: std::sync::atomic::AtomicUsize::new(usize::MAX),
             touch_count: std::sync::atomic::AtomicUsize::new(0),
             config_value: Mutex::new(None),
+            config_after_read: Mutex::new(None),
             fail_config_reads: std::sync::atomic::AtomicBool::new(false),
             fail_cluster_reads: std::sync::atomic::AtomicBool::new(false),
             cluster_reads: std::sync::atomic::AtomicUsize::new(0),
@@ -376,7 +382,11 @@ impl DcsAdapter for MockDcs {
         {
             return Err(crate::error::Error::Dcs("config read failed (mock)".into()));
         }
-        Ok(self.config_value.lock().unwrap().clone())
+        let read = self.config_value.lock().unwrap().clone();
+        if let Some(doc) = self.config_after_read.lock().unwrap().take() {
+            *self.config_value.lock().unwrap() = Some(doc);
+        }
+        Ok(read)
     }
 
     async fn read_history(&self) -> Result<(Vec<crate::history::HistoryEntry>, Option<u64>)> {

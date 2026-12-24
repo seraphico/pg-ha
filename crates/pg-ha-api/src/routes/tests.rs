@@ -507,6 +507,11 @@ async fn test_history_reads_the_dcs() {
 /// DCS stub that only stores the /config value.
 struct ConfigDcs {
     config: std::sync::Mutex<Option<String>>,
+    /// Documents another writer stores right after each read of `/config`
+    /// (one per read, in order): the race between a handler's read and its write.
+    after_read: std::sync::Mutex<std::collections::VecDeque<String>>,
+    /// When set, another writer changes `/config` after every read.
+    change_after_every_read: std::sync::atomic::AtomicBool,
     history: std::sync::Mutex<Vec<pg_ha_core::history::HistoryEntry>>,
     /// Number of `set_config_value` calls.
     writes: std::sync::atomic::AtomicUsize,
@@ -676,7 +681,9 @@ impl pg_ha_core::dcs::DcsAdapter for ConfigDcs {
         Ok(true)
     }
     async fn get_config_value(&self) -> pg_ha_core::Result<Option<String>> {
-        Ok(self.config.lock().unwrap().clone())
+        let read = self.config.lock().unwrap().clone();
+        self.concurrent_writer();
+        Ok(read)
     }
     async fn write_cluster_timeline(
         &self,
@@ -705,10 +712,30 @@ impl pg_ha_core::dcs::DcsAdapter for ConfigDcs {
     }
 }
 
+impl ConfigDcs {
+    /// What another writer does between a handler's read and its write.
+    fn concurrent_writer(&self) {
+        if let Some(doc) = self.after_read.lock().unwrap().pop_front() {
+            *self.config.lock().unwrap() = Some(doc);
+        } else if self
+            .change_after_every_read
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            let mut config = self.config.lock().unwrap();
+            let mut doc: serde_json::Value =
+                serde_json::from_str(config.as_deref().unwrap()).unwrap();
+            let next = doc["maximum_lag_on_failover"].as_u64().unwrap_or(0) + 1;
+            doc["maximum_lag_on_failover"] = next.into();
+            *config = Some(doc.to_string());
+        }
+    }
+}
 /// Docker cluster values: ttl 15, loop_wait 5, retry_timeout 5, margin 5.
 fn config_state(stored: &str) -> (AppState, std::sync::Arc<ConfigDcs>) {
     let dcs = std::sync::Arc::new(ConfigDcs {
         config: std::sync::Mutex::new(Some(stored.to_string())),
+        after_read: std::sync::Mutex::new(std::collections::VecDeque::new()),
+        change_after_every_read: std::sync::atomic::AtomicBool::new(false),
         history: std::sync::Mutex::new(Vec::new()),
         writes: std::sync::atomic::AtomicUsize::new(0),
         sync: std::sync::Mutex::new(None),
@@ -926,6 +953,89 @@ async fn test_patch_config_refuses_an_invalid_stored_document() {
     assert_eq!(config_writes(&dcs), 1);
 }
 
+/// Two PATCH requests based on the same stored document: the second writer
+/// lands between the first one's read and write. Both changes must survive.
+#[tokio::test]
+#[ignore = "reproduces the lost update; enabled by the fix"]
+async fn test_patch_config_keeps_a_change_made_between_read_and_write() {
+    let (state, dcs) = config_state(r#"{"loop_wait":5,"ttl":15,"pause":false}"#);
+    dcs.after_read.lock().unwrap().push_back(
+        r#"{"loop_wait":5,"ttl":15,"pause":false,"maximum_lag_on_failover":777}"#.into(),
+    );
+    let (status, resp) = send_config(state, "PATCH", r#"{"pause":true}"#).await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    let stored = stored_config(&dcs);
+    assert_eq!(stored["pause"], true, "{stored}");
+    assert_eq!(stored["maximum_lag_on_failover"], 777, "{stored}");
+    let body: serde_json::Value = serde_json::from_str(&resp).unwrap();
+    assert_eq!(
+        body["maximum_lag_on_failover"], 777,
+        "the answer shows what was stored"
+    );
+}
+/// Two conflicts in a row are retried; the third attempt lands.
+#[tokio::test]
+#[ignore = "reproduces the lost update; enabled by the fix"]
+async fn test_patch_config_retries_after_repeated_conflicts() {
+    let (state, dcs) = config_state(r#"{"loop_wait":5,"ttl":15,"pause":false}"#);
+    for lag in [100, 200] {
+        dcs.after_read.lock().unwrap().push_back(format!(
+            r#"{{"loop_wait":5,"ttl":15,"pause":false,"maximum_lag_on_failover":{lag}}}"#
+        ));
+    }
+    let (status, resp) = send_config(state, "PATCH", r#"{"pause":true}"#).await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    let stored = stored_config(&dcs);
+    assert_eq!(stored["pause"], true, "{stored}");
+    assert_eq!(stored["maximum_lag_on_failover"], 200, "{stored}");
+}
+/// A document that changes after every read exhausts the retries: 409 with
+/// the standard error object, and the patch is not written.
+#[tokio::test]
+#[ignore = "reproduces the lost update; enabled by the fix"]
+async fn test_patch_config_answers_409_when_the_retries_are_exhausted() {
+    let (state, dcs) = config_state(r#"{"loop_wait":5,"ttl":15,"pause":false}"#);
+    dcs.change_after_every_read
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (status, resp) = send_config(state, "PATCH", r#"{"pause":true}"#).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{resp}");
+    let body: serde_json::Value = serde_json::from_str(&resp).unwrap();
+    assert_eq!(body["code"], "write_conflict", "{resp}");
+    assert!(
+        body["message"].is_string() && body.get("details").is_some(),
+        "{resp}"
+    );
+    assert_eq!(
+        stored_config(&dcs)["pause"],
+        false,
+        "the patch was not written"
+    );
+}
+/// PUT is validated against the document it replaces. The body repeats a
+/// parameter the validation only tolerates because it is already stored; the
+/// parameter is removed between the read and the write, so the write must
+/// not go through unchecked.
+#[tokio::test]
+#[ignore = "reproduces the stale validation; enabled by the fix"]
+async fn test_put_config_is_validated_against_the_version_it_replaces() {
+    let stored = r#"{"loop_wait":5,"ttl":15,"postgresql":{"parameters":{"bad-name":"1"}}}"#;
+    let (state, dcs) = config_state(stored);
+    dcs.after_read
+        .lock()
+        .unwrap()
+        .push_back(r#"{"loop_wait":5,"ttl":15}"#.into());
+    let (status, resp) = send_config(state, "PUT", stored).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{resp}");
+    assert!(resp.contains("pg_parameter_rejected"), "{resp}");
+    assert!(
+        !dcs.config
+            .lock()
+            .unwrap()
+            .as_deref()
+            .unwrap()
+            .contains("bad-name")
+    );
+}
 async fn body_text(state: AppState, uri: &str) -> (StatusCode, String) {
     let resp = build_router(state)
         .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
