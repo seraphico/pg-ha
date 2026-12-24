@@ -290,6 +290,9 @@ async fn verify(
             "this node has Raft state but no cluster id; it cannot adopt cluster ".to_string()
                 + &fmt_cluster_id(offered),
         )),
+        Err(AdoptError::Cancelled) => Err(Refusal::Conflict(
+            "this node is shutting down; the cluster id was not recorded".to_string(),
+        )),
         Err(e @ AdoptError::Io(_)) => {
             // A failed append may leave partial bytes in the WAL; the node
             // must not go on and append after them.
