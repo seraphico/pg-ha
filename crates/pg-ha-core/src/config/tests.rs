@@ -411,3 +411,21 @@ fn test_tags_block_rendered_by_entrypoint_parses_and_maps_to_member_tags() {
     assert_eq!(map["sync_priority"], serde_json::json!(3));
     assert_eq!(map["replicatefrom"], serde_json::json!("node2"));
 }
+
+/// A half-set Basic Auth pair used to leave the management routes open
+/// (auth needs both), so startup refuses it.
+#[test]
+fn test_validation_rejects_half_set_restapi_credentials() {
+    const PLAIN_RESTAPI: &str = "restapi:\n  listen: \"0.0.0.0\"\n  port: 8008\n";
+    for extra in ["  username: admin\n", "  password: secret\n"] {
+        let yaml = MINIMAL_YAML.replace(PLAIN_RESTAPI, &format!("{PLAIN_RESTAPI}{extra}"));
+        let err = Config::from_yaml(&yaml).unwrap_err().to_string();
+        assert!(
+            err.contains("restapi.username and restapi.password"),
+            "{err}"
+        );
+    }
+    let both = format!("{PLAIN_RESTAPI}  username: admin\n  password: secret\n");
+    assert!(Config::from_yaml(&MINIMAL_YAML.replace(PLAIN_RESTAPI, &both)).is_ok());
+    assert!(Config::from_yaml(MINIMAL_YAML).is_ok());
+}

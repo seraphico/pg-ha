@@ -202,11 +202,11 @@ pub struct RestApiConfig {
     #[serde(default = "default_api_port")]
     pub port: u16,
 
-    /// HTTP Basic Auth username (optional, if set enables auth)
+    /// HTTP Basic Auth username (optional; must be set together with `password`)
     #[serde(default)]
     pub username: Option<String>,
 
-    /// HTTP Basic Auth password
+    /// HTTP Basic Auth password (optional; must be set together with `username`)
     #[serde(default)]
     pub password: Option<String>,
 
@@ -629,6 +629,14 @@ impl Config {
             )));
         }
         self.lease_timing().check()?;
+        if self.restapi.username.is_some() != self.restapi.password.is_some() {
+            return Err(crate::Error::Config(
+                "restapi.username and restapi.password must be set together: with only one of \
+                 them the REST API would run without authentication. Set both, or neither to \
+                 leave the API open"
+                    .into(),
+            ));
+        }
         if let Some(bootstrap) = &self.bootstrap {
             if !bootstrap.post_init.is_empty() {
                 return Err(crate::Error::Config(

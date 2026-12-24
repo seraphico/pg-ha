@@ -306,8 +306,8 @@ postgresql:
 restapi:
   listen: <string>                 # API listen address (default: "0.0.0.0")
   port: <u16>                      # API port (default: 8008)
-  username: <string>               # Basic Auth username (optional; once set, management endpoints require authentication)
-  password: <string>               # Basic Auth password (optional)
+  username: <string>               # Basic Auth username (optional; set together with password, then management endpoints require authentication)
+  password: <string>               # Basic Auth password (optional; set together with username, setting only one is refused at startup)
   tls:                             # optional. Omit it and the REST API is plaintext HTTP (same as before)
     cert: <path>                   # server certificate PEM (HTTPS is enabled when set together with key)
     key: <path>                    # server private key PEM
@@ -755,7 +755,7 @@ More parameters: `SOAK_FAULT_MIN` / `SOAK_FAULT_MAX` (seconds of quiet between t
 | Port | Protocol | Direction | Purpose |
 |------|----------|-----------|---------|
 | 5432 | TCP | Inbound | PostgreSQL client connections (direct) |
-| 8008 | HTTP or HTTPS | Inbound | REST API (health checks and the read-only `GET /wal` require no authentication; management endpoints, including the quorum vote `POST /vote`, require Basic Auth when `restapi.username` is set). `restapi.tls` can be set to enable HTTPS / mTLS; when unset, the API is plaintext HTTP |
+| 8008 | HTTP or HTTPS | Inbound | REST API (health checks and the read-only `GET /wal` require no authentication; management endpoints, including the quorum vote `POST /vote`, require Basic Auth when `restapi.username` and `restapi.password` are set). `restapi.tls` can be set to enable HTTPS / mTLS; when unset, the API is plaintext HTTP |
 | 2380 | HTTPS (mTLS) | Between nodes | Raft RPC. Always mTLS; only certificates whose SAN matches a cluster member host are accepted. Falls back to plaintext HTTP only with `allow_insecure_raft: true` (development only) |
 | 6432 | TCP | Inbound | Proxy RW (routes to the Primary) |
 | 6433 | TCP | Inbound | Proxy RO (load-balances to Replicas) |

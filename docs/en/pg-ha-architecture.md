@@ -447,7 +447,7 @@ flowchart LR
 
 **Authentication mechanism:**
 
-- **Basic Auth**: enabled automatically once `restapi.username` and `restapi.password` are configured
+- **Basic Auth**: enabled automatically once `restapi.username` and `restapi.password` are configured. Setting only one of the two is refused at startup (non-zero exit)
 - When authentication is not configured, all endpoints are open (for a fully isolated internal network)
 - Health-check endpoints are always open, for load balancers and TCP Proxy health probes
 - Management endpoints (switchover, failover, config changes, and so on) are protected by Basic Auth
@@ -457,7 +457,7 @@ flowchart LR
 restapi:
   listen: 0.0.0.0
   port: 8008
-  username: admin      # Basic Auth is enabled once this is set
+  username: admin      # Basic Auth is enabled when username and password are both set
   password: s3cr3t     # Management endpoints require this credential
 ```
 

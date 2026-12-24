@@ -447,7 +447,7 @@ flowchart LR
 
 **认证机制：**
 
-- **Basic Auth**：配置 `restapi.username` 和 `restapi.password` 后自动启用
+- **Basic Auth**：配置 `restapi.username` 和 `restapi.password` 后自动启用。只设置其中一个时启动被拒绝（非零退出）
 - 认证未配置时，所有端点开放（适用于完全隔离的内网环境）
 - 健康检查端点始终开放，供负载均衡器和 TCP Proxy 健康探测使用
 - 管理端点（switchover、failover、config 变更等）受 Basic Auth 保护
@@ -457,7 +457,7 @@ flowchart LR
 restapi:
   listen: 0.0.0.0
   port: 8008
-  username: admin      # 设置后启用 Basic Auth
+  username: admin      # 与 password 一起设置后启用 Basic Auth
   password: s3cr3t     # 管理端点需要此凭证
 ```
 

@@ -17,7 +17,8 @@ pub struct AuthConfig {
 }
 
 impl AuthConfig {
-    /// Returns true if authentication is enabled (both username and password are set)
+    /// Returns true if authentication is enabled (both username and password are set; the
+    /// config validation refuses a half-set pair at startup)
     pub fn is_enabled(&self) -> bool {
         self.username.is_some() && self.password.is_some()
     }
