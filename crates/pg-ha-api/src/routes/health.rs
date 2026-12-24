@@ -353,8 +353,9 @@ pub(crate) async fn get_cluster(State(state): State<RouterState>) -> impl IntoRe
                 }))
                 .into_response();
             }
-            Err(_) => {
-                // Fall through to empty response
+            Err(e) => {
+                return ApiError::dcs_unavailable(format!("cannot read the cluster: {e}"))
+                    .into_response();
             }
         }
     }

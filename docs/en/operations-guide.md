@@ -28,7 +28,7 @@ The response comes from `CascadeManager::build_cascade_topology`. Roles are lowe
 }
 ```
 
-`/cluster` also has three more fields: `sync` (every request reads DCS `/sync` again), `election` (see "Replica check") and `recovery` (an unexpired quorum recovery grant, see `pg-ha-ctl recover`; `null` when there is none). When the DCS read fails, `members` is an empty array, `sync` is `null` and there is no `recovery` field. An example of `sync`:
+`/cluster` also has three more fields: `sync` (every request reads DCS `/sync` again), `election` (see "Replica check") and `recovery` (an unexpired quorum recovery grant, see `pg-ha-ctl recover`; `null` when there is none). When the DCS read fails, `/cluster` answers 503 with the error object (`code` `dcs_unavailable`) instead of a cluster body, so a client can tell an unreadable DCS from an empty cluster. Without a DCS handle (not a normal deployment) it still answers 200 with `members: []`. An example of `sync`:
 ```json
 "sync": {"kind": "quorum", "voters": ["node2", "node3"], "quorum": 2, "n": 1, "settled": false}
 ```
@@ -141,7 +141,7 @@ Basic Auth now compares the user name and password in constant time. The undocum
 - LSNs are strings in the PostgreSQL `pg_lsn` form (`%X/%X`, upper-case hexadecimal, for example `"0/3039"`), and `null` when unknown. This applies to `wal_position` on `/node` and in the health checks, to `lsn` on `/history`, and to `wal_position` and `timeline_history[].switchpoint` on `/wal` and `/vote`.
 - **The node-to-node protocol (`GET /wal`, `POST /vote`) changes too.** Their `200` answers have one fixed shape (see "`GET /wal`" below). `wal_position` and `switchpoint` change from numbers to LSN strings, `/vote` gains `pg_ha_version` and `timeline_history`, and `/wal` gains `fenced` (`false`). Readers accept only the new shape and do not read numbers and strings both: an answer with a number or an invalid LSN is a bad answer and counts as no vote (fail closed). **A mixed-version cluster therefore cannot hold quorum elections**: a v0.2.0 candidate cannot read an older node's answer, and an older candidate cannot read a v0.2.0 answer. Every node must run the same version, stopped and started together; there is no rolling upgrade.
 - `timestamp` on `/history` is an RFC 3339 UTC string (for example `2026-11-26T06:20:29Z`), no longer Unix seconds. The history format stored in the DCS is unchanged.
-- `recovery.expires_in_s` on `/cluster` is now `expires_in_ms`, in milliseconds; `GET /recovery` reports the same grant as `expires_in_ms` too. Every `/cluster` member always has `replicatefrom`, `election` always has `hint`, and `recovery` is present (`null`) when the DCS read fails.
+- `recovery.expires_in_s` on `/cluster` is now `expires_in_ms`, in milliseconds; `GET /recovery` reports the same grant as `expires_in_ms` too. Every `/cluster` member always has `replicatefrom`, `election` always has `hint`, and `recovery` is always present (`null` when there is no grant).
 - The 11 health checks (`/primary`, `/`, `/read-write`, `/replica`, `/health`, `/liveness`, `/standby-leader`, `/sync`, `/synchronous`, `/async`, `/asynchronous`) return the same body, with the same shape for 200 and 503:
 ```json
 {

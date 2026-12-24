@@ -3350,16 +3350,15 @@ async fn cluster_has_the_same_keys_on_every_branch() {
     assert!(json["recovery"].is_null());
     assert_keys(&json["election"], &["stalled", "leaderless_stuck", "hint"]);
 
-    // DCS read failure.
+    // DCS read failure: an error object, not an empty cluster.
     let (state, dcs) = config_state("{}");
     dcs.fail_get_cluster
         .store(true, std::sync::atomic::Ordering::SeqCst);
     let (status, json) = json_of(&state, "/cluster").await;
-    assert_eq!(status, StatusCode::OK);
-    assert_keys(&json, &CLUSTER_KEYS);
-    assert_eq!(json["members"], serde_json::json!([]));
-    assert!(json["recovery"].is_null());
-    assert_keys(&json["election"], &["stalled", "leaderless_stuck", "hint"]);
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_keys(&json, &["code", "message", "details"]);
+    assert_eq!(json["code"], "dcs_unavailable");
+    assert!(json["message"].as_str().unwrap().contains("read failed"));
 
     // DCS ok, no grant.
     dcs.fail_get_cluster
@@ -3712,12 +3711,12 @@ async fn node_and_cluster_show_the_identity_as_hex_strings() {
     }
     assert!(is_lower_hex(&cl["members"][0]["node_id"], 16));
     assert!(cl["members"][1]["node_id"].is_null());
-    // The DCS read failure branch still reports the cluster id.
+    // The DCS read failure branch is an error object.
     dcs.fail_get_cluster
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    let (_, cl) = json_of(&state, "/cluster").await;
-    assert_keys(&cl, &CLUSTER_KEYS);
-    assert_eq!(cl["cluster_id"], CLUSTER_HEX);
+    let (status, cl) = json_of(&state, "/cluster").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(cl["code"], "dcs_unavailable");
 }
 
 /// A stale HA loop (never ran, or last ran longer than the TTL ago) fails
@@ -4349,12 +4348,12 @@ mod member {
         assert!(m["nodes"][0]["lag_entries"].is_null());
         assert_eq!(json["scope"], "test-cluster");
 
-        // A failed DCS read still answers with the key.
+        // A failed DCS read is an error object, not a cluster without members.
         dcs.fail_get_cluster
             .store(true, std::sync::atomic::Ordering::SeqCst);
         let json = get_cluster_json(state).await;
-        assert!(json["membership"].is_null(), "{json}");
-        assert_eq!(json["members"], serde_json::json!([]));
+        assert_eq!(json["code"], "dcs_unavailable", "{json}");
+        assert!(json.get("members").is_none(), "{json}");
         let _ = Arc::strong_count(&dcs);
     }
 }
