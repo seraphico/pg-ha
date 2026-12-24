@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::mpsc;
 
-use super::error::{ApiError, ApiJson};
+use super::error::{ApiError, ApiJson, ApiQuery};
 use super::fmt::lsn_opt;
 use super::router_state::RouterState;
 use pg_ha_core::AddMemberRequest;
@@ -424,7 +424,7 @@ pub(crate) struct RemoveQuery {
 pub(crate) async fn delete_member(
     State(state): State<RouterState>,
     Path(node_id): Path<String>,
-    axum::extract::Query(query): axum::extract::Query<RemoveQuery>,
+    ApiQuery(query): ApiQuery<RemoveQuery>,
 ) -> Result<(StatusCode, Json<pg_ha_core::MemberOpOk>), ApiError> {
     if pg_ha_core::membership::parse_node_id_hex(&node_id).is_none() {
         return Err(member_error(pg_ha_core::MemberOpError::new(

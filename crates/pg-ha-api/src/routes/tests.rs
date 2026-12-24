@@ -4187,6 +4187,25 @@ mod member {
             vec![(ID.to_string(), "node4".to_string())]
         );
     }
+    /// A repeated `name` key cannot be parsed into the query struct: the
+    /// answer is the error object, not axum's plain-text 400.
+    #[tokio::test]
+    async fn remove_with_a_repeated_name_is_the_error_object() {
+        let (state, dcs) = config_state("{}");
+        *dcs.member_reply.lock().unwrap() = Some(Ok(remove_reply("member_removed")));
+        let app = auth_router(state, false);
+        let uri = format!("/member/{ID}?name=a&name=b");
+        let (status, body) = send(app, "DELETE", &uri, None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_error_shape(&body, "invalid_request");
+        assert!(
+            body["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("invalid query")
+        );
+        assert!(dcs.remove_seen.lock().unwrap().is_empty());
+    }
     #[tokio::test]
     async fn remove_answers_200_for_done_and_202_for_draining() {
         for (code, expected) in [
