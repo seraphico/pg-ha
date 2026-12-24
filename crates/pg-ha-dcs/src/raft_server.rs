@@ -297,6 +297,14 @@ async fn verify(
                 "cannot record cluster_id {}: {e}; exiting",
                 fmt_cluster_id(offered)
             );
+            // A test binary exits here without libtest's captured output, so
+            // name the cause on raw stderr.
+            #[cfg(test)]
+            eprintln!(
+                "EXIT cannot record cluster_id {}: {e} (node {})",
+                fmt_cluster_id(offered),
+                fmt_node_id(state.store.identity().node_id)
+            );
             std::process::exit(1);
         }
     }

@@ -1248,3 +1248,58 @@ fn waiting_node_log_text_has_the_member_add_command() {
     assert!(!text.contains("not available"), "{text}");
     assert!(!text.contains("version yet"), "{text}");
 }
+
+/// Reproduction, run by hand: a pristine node's runtime shuts down (as at the
+/// end of a `#[tokio::test]`) while Raft RPCs that offer a cluster id are in
+/// the identity check. Ends the test process with exit status 1 when the
+/// adoption fails; `PG_HA_REPRO_ROUNDS` sets the number of rounds.
+#[test]
+#[ignore = "reproduction; ends the test process when it hits"]
+fn repro_runtime_shutdown_during_cluster_id_adoption() {
+    let rounds: usize = std::env::var("PG_HA_REPRO_ROUNDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(200);
+    let clients = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let http = reqwest::Client::new();
+    for round in 0..rounds {
+        let base = test_dir(&format!("repro-shutdown-{round}"));
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .unwrap();
+        let node = rt.block_on(async {
+            let addr = free_addrs(1).await.remove(0);
+            TestNode::start("a", &base.join("a"), &addr, vec![addr.clone()]).await
+        });
+        let url = format!("http://{}/raft/vote", node.addr);
+        let own = hex_node(&node);
+        let cluster = format!("{:032x}", 0x5eed_0000u128 + round as u128);
+        let mut sent = Vec::new();
+        for _ in 0..16 {
+            let req = http
+                .post(&url)
+                .header(crate::network::TARGET_ID_HEADER, &own)
+                .header(crate::network::CLUSTER_ID_HEADER, &cluster)
+                .body("{}");
+            sent.push(clients.spawn(async move { req.send().await.map(|r| r.status()) }));
+        }
+        std::thread::sleep(Duration::from_micros(100 * (round % 20) as u64));
+        drop(rt);
+        clients.block_on(async {
+            for s in sent {
+                let _ = s.await;
+            }
+        });
+        drop(node);
+        let _ = std::fs::remove_dir_all(&base);
+        if round % 50 == 0 {
+            eprintln!("round {round}");
+        }
+    }
+}
