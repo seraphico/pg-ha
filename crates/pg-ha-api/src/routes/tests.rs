@@ -507,6 +507,9 @@ async fn test_history_reads_the_dcs() {
 /// DCS stub that only stores the /config value.
 struct ConfigDcs {
     config: std::sync::Mutex<Option<String>>,
+    /// Version of `config`: every write, by a handler or by the simulated
+    /// concurrent writer, bumps it.
+    config_version: std::sync::atomic::AtomicU64,
     /// Documents another writer stores right after each read of `/config`
     /// (one per read, in order): the race between a handler's read and its write.
     after_read: std::sync::Mutex<std::collections::VecDeque<String>>,
@@ -678,12 +681,41 @@ impl pg_ha_core::dcs::DcsAdapter for ConfigDcs {
         self.writes
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         *self.config.lock().unwrap() = Some(value.to_string());
+        self.config_version
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(true)
     }
     async fn get_config_value(&self) -> pg_ha_core::Result<Option<String>> {
         let read = self.config.lock().unwrap().clone();
         self.concurrent_writer();
         Ok(read)
+    }
+    async fn read_config(&self) -> pg_ha_core::Result<Option<(String, u64)>> {
+        let read = self.config.lock().unwrap().clone().map(|doc| {
+            (
+                doc,
+                self.config_version
+                    .load(std::sync::atomic::Ordering::SeqCst),
+            )
+        });
+        self.concurrent_writer();
+        Ok(read)
+    }
+    async fn write_config(&self, value: &str, expected: Option<u64>) -> pg_ha_core::Result<bool> {
+        let mut config = self.config.lock().unwrap();
+        let version = self
+            .config_version
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let current = config.as_ref().map(|_| version);
+        if current != expected {
+            return Ok(false);
+        }
+        self.writes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        *config = Some(value.to_string());
+        self.config_version
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(true)
     }
     async fn write_cluster_timeline(
         &self,
@@ -717,6 +749,8 @@ impl ConfigDcs {
     fn concurrent_writer(&self) {
         if let Some(doc) = self.after_read.lock().unwrap().pop_front() {
             *self.config.lock().unwrap() = Some(doc);
+            self.config_version
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         } else if self
             .change_after_every_read
             .load(std::sync::atomic::Ordering::SeqCst)
@@ -727,6 +761,8 @@ impl ConfigDcs {
             let next = doc["maximum_lag_on_failover"].as_u64().unwrap_or(0) + 1;
             doc["maximum_lag_on_failover"] = next.into();
             *config = Some(doc.to_string());
+            self.config_version
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
     }
 }
@@ -734,6 +770,7 @@ impl ConfigDcs {
 fn config_state(stored: &str) -> (AppState, std::sync::Arc<ConfigDcs>) {
     let dcs = std::sync::Arc::new(ConfigDcs {
         config: std::sync::Mutex::new(Some(stored.to_string())),
+        config_version: std::sync::atomic::AtomicU64::new(1),
         after_read: std::sync::Mutex::new(std::collections::VecDeque::new()),
         change_after_every_read: std::sync::atomic::AtomicBool::new(false),
         history: std::sync::Mutex::new(Vec::new()),
@@ -956,7 +993,6 @@ async fn test_patch_config_refuses_an_invalid_stored_document() {
 /// Two PATCH requests based on the same stored document: the second writer
 /// lands between the first one's read and write. Both changes must survive.
 #[tokio::test]
-#[ignore = "reproduces the lost update; enabled by the fix"]
 async fn test_patch_config_keeps_a_change_made_between_read_and_write() {
     let (state, dcs) = config_state(r#"{"loop_wait":5,"ttl":15,"pause":false}"#);
     dcs.after_read.lock().unwrap().push_back(
@@ -975,7 +1011,6 @@ async fn test_patch_config_keeps_a_change_made_between_read_and_write() {
 }
 /// Two conflicts in a row are retried; the third attempt lands.
 #[tokio::test]
-#[ignore = "reproduces the lost update; enabled by the fix"]
 async fn test_patch_config_retries_after_repeated_conflicts() {
     let (state, dcs) = config_state(r#"{"loop_wait":5,"ttl":15,"pause":false}"#);
     for lag in [100, 200] {
@@ -992,7 +1027,6 @@ async fn test_patch_config_retries_after_repeated_conflicts() {
 /// A document that changes after every read exhausts the retries: 409 with
 /// the standard error object, and the patch is not written.
 #[tokio::test]
-#[ignore = "reproduces the lost update; enabled by the fix"]
 async fn test_patch_config_answers_409_when_the_retries_are_exhausted() {
     let (state, dcs) = config_state(r#"{"loop_wait":5,"ttl":15,"pause":false}"#);
     dcs.change_after_every_read
@@ -1016,7 +1050,6 @@ async fn test_patch_config_answers_409_when_the_retries_are_exhausted() {
 /// parameter is removed between the read and the write, so the write must
 /// not go through unchecked.
 #[tokio::test]
-#[ignore = "reproduces the stale validation; enabled by the fix"]
 async fn test_put_config_is_validated_against_the_version_it_replaces() {
     let stored = r#"{"loop_wait":5,"ttl":15,"postgresql":{"parameters":{"bad-name":"1"}}}"#;
     let (state, dcs) = config_state(stored);

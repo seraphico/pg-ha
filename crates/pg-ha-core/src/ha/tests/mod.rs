@@ -81,6 +81,9 @@ struct MockDcs {
     touch_count: std::sync::atomic::AtomicUsize,
     /// Dynamic `/config` value for `get_config_value`.
     config_value: Mutex<Option<String>>,
+    /// Version of `config_value`, bumped by `set_config_value`, `write_config`
+    /// and the `config_after_read` writer.
+    config_version: std::sync::atomic::AtomicU64,
     /// A document another writer stores right after the next read of `/config`:
     /// the race between a caller's read and its write.
     config_after_read: Mutex<Option<String>>,
@@ -118,6 +121,7 @@ impl MockDcs {
             touch_count: std::sync::atomic::AtomicUsize::new(0),
             config_value: Mutex::new(None),
             config_after_read: Mutex::new(None),
+            config_version: std::sync::atomic::AtomicU64::new(1),
             fail_config_reads: std::sync::atomic::AtomicBool::new(false),
             fail_cluster_reads: std::sync::atomic::AtomicBool::new(false),
             cluster_reads: std::sync::atomic::AtomicUsize::new(0),
@@ -156,6 +160,7 @@ impl MockDcs {
             touch_count: std::sync::atomic::AtomicUsize::new(0),
             config_value: Mutex::new(None),
             config_after_read: Mutex::new(None),
+            config_version: std::sync::atomic::AtomicU64::new(1),
             fail_config_reads: std::sync::atomic::AtomicBool::new(false),
             fail_cluster_reads: std::sync::atomic::AtomicBool::new(false),
             cluster_reads: std::sync::atomic::AtomicUsize::new(0),
@@ -163,6 +168,14 @@ impl MockDcs {
         }
     }
 
+    /// Store the `config_after_read` document, if any, as another writer would.
+    fn apply_config_after_read(&self) {
+        if let Some(doc) = self.config_after_read.lock().unwrap().take() {
+            *self.config_value.lock().unwrap() = Some(doc);
+            self.config_version
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
     fn set_cluster(&self, cluster: Cluster) {
         *self.cluster.lock().unwrap() = cluster;
     }
@@ -372,6 +385,40 @@ impl DcsAdapter for MockDcs {
 
     async fn set_config_value(&self, value: &str) -> Result<bool> {
         *self.config_value.lock().unwrap() = Some(value.to_string());
+        self.config_version
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(true)
+    }
+    async fn read_config(&self) -> Result<Option<(String, u64)>> {
+        if self
+            .fail_config_reads
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(crate::error::Error::Dcs("config read failed (mock)".into()));
+        }
+        let version = self
+            .config_version
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let read = self
+            .config_value
+            .lock()
+            .unwrap()
+            .clone()
+            .map(|v| (v, version));
+        self.apply_config_after_read();
+        Ok(read)
+    }
+    async fn write_config(&self, value: &str, expected: Option<u64>) -> Result<bool> {
+        let mut config = self.config_value.lock().unwrap();
+        let version = self
+            .config_version
+            .load(std::sync::atomic::Ordering::SeqCst);
+        if config.as_ref().map(|_| version) != expected {
+            return Ok(false);
+        }
+        *config = Some(value.to_string());
+        self.config_version
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(true)
     }
 
@@ -383,9 +430,7 @@ impl DcsAdapter for MockDcs {
             return Err(crate::error::Error::Dcs("config read failed (mock)".into()));
         }
         let read = self.config_value.lock().unwrap().clone();
-        if let Some(doc) = self.config_after_read.lock().unwrap().take() {
-            *self.config_value.lock().unwrap() = Some(doc);
-        }
+        self.apply_config_after_read();
         Ok(read)
     }
 

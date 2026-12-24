@@ -5,6 +5,7 @@ use serde_json::json;
 
 use super::error::{ApiError, ApiJson};
 use super::router_state::RouterState;
+use pg_ha_core::dcs::{CONFIG_CAS_ATTEMPTS, config_cas_pause};
 use pg_ha_core::dynamic_config::{
     GlobalConfig, check_lease_timing_change, patch_config, pg_parameter_rejection,
 };
@@ -65,7 +66,24 @@ fn config_body(c: &GlobalConfig) -> serde_json::Value {
     })
 }
 
-/// PUT /config — Full replacement of dynamic configuration
+/// 409 `write_conflict` once every attempt lost the version check.
+fn write_conflict() -> axum::response::Response {
+    ApiError::new(
+        StatusCode::CONFLICT,
+        "write_conflict",
+        format!(
+            "/config was changed by another request {CONFIG_CAS_ATTEMPTS} times in a row; nothing was written, retry the request"
+        ),
+    )
+    .into_response()
+}
+
+/// PUT /config — Full replacement of dynamic configuration.
+///
+/// The validations compare the new document with the stored one, so the
+/// write only lands if the stored document still has the version they were
+/// run against; otherwise the request is validated again against the new
+/// document (at most `CONFIG_CAS_ATTEMPTS` times, then 409 `write_conflict`).
 pub(crate) async fn put_config(
     State(state): State<RouterState>,
     ApiJson(body): ApiJson<serde_json::Value>,
@@ -76,7 +94,6 @@ pub(crate) async fn put_config(
             return ApiError::dcs_unavailable("DCS not available").into_response();
         }
     };
-
     // Validate that the body can be parsed as a GlobalConfig
     let config: GlobalConfig = match serde_json::from_value(body.clone()) {
         Ok(c) => c,
@@ -89,41 +106,51 @@ pub(crate) async fn put_config(
             .into_response();
         }
     };
-
-    // PUT replaces the whole document, so a stored document that does not
-    // parse is no obstacle (it is how an operator repairs one). It only
-    // serves as the "current" side of the lease timing check, where the
-    // default configuration is the right stand-in.
-    let current_config: GlobalConfig = match dcs.get_config_value().await {
-        Ok(Some(value)) => serde_json::from_str(&value).unwrap_or_default(),
-        Ok(None) => GlobalConfig::default(),
-        Err(e) => {
-            return ApiError::dcs_unavailable(format!("Failed to read current config: {e}"))
-                .into_response();
-        }
-    };
-    if let Some(rejected) = reject_lease_timing(&state, &current_config, &config) {
-        return rejected;
-    }
-    if let Some(rejected) = reject_pg_parameters(&current_config, &config) {
-        return rejected;
-    }
-    // Serialize and write to DCS
     let value = serde_json::to_string(&config).unwrap_or_default();
-    match dcs.set_config_value(&value).await {
-        Ok(true) => (StatusCode::OK, Json(config_body(&config))).into_response(),
-        Ok(false) => ApiError::new(
-            StatusCode::CONFLICT,
-            "write_conflict",
-            "Failed to write config to DCS",
-        )
-        .into_response(),
-        Err(e) => ApiError::dcs_unavailable(format!("DCS write failed: {e}")).into_response(),
+    for attempt in 1..=CONFIG_CAS_ATTEMPTS {
+        if attempt > 1 {
+            tokio::time::sleep(config_cas_pause(attempt - 1)).await;
+        }
+        // PUT replaces the whole document, so a stored document that does not
+        // parse is no obstacle (it is how an operator repairs one). It only
+        // serves as the "current" side of the lease timing check, where the
+        // default configuration is the right stand-in.
+        let (current_config, version) = match dcs.read_config().await {
+            Ok(Some((stored, version))) => (
+                serde_json::from_str(&stored).unwrap_or_default(),
+                Some(version),
+            ),
+            Ok(None) => (GlobalConfig::default(), None),
+            Err(e) => {
+                return ApiError::dcs_unavailable(format!("Failed to read current config: {e}"))
+                    .into_response();
+            }
+        };
+        if let Some(rejected) = reject_lease_timing(&state, &current_config, &config) {
+            return rejected;
+        }
+        if let Some(rejected) = reject_pg_parameters(&current_config, &config) {
+            return rejected;
+        }
+        match dcs.write_config(&value, version).await {
+            Ok(true) => return (StatusCode::OK, Json(config_body(&config))).into_response(),
+            Ok(false) => continue,
+            Err(e) => {
+                return ApiError::dcs_unavailable(format!("DCS write failed: {e}")).into_response();
+            }
+        }
     }
+    write_conflict()
 }
 
 /// PATCH /config — Partial update of dynamic configuration.
 /// Keys set to null are removed from the configuration.
+///
+/// Read, merge, validate and write form one compare-and-set on the version
+/// that was read. When another request changed the document in between, the
+/// patch is merged again into the new document (at most `CONFIG_CAS_ATTEMPTS`
+/// times, then 409 `write_conflict`), so concurrent patches of different keys
+/// all land.
 pub(crate) async fn patch_config_endpoint(
     State(state): State<RouterState>,
     ApiJson(body): ApiJson<serde_json::Value>,
@@ -134,62 +161,63 @@ pub(crate) async fn patch_config_endpoint(
             return ApiError::dcs_unavailable("DCS not available").into_response();
         }
     };
-
-    // Read current config from DCS. A stored document that does not parse is
-    // NOT replaced by the defaults: patching on top of them would drop every
-    // other stored key and silently switch synchronous replication off. The
-    // operator repairs it with PUT /config.
-    let current_config: GlobalConfig = match dcs.get_config_value().await {
-        Ok(Some(value)) => match serde_json::from_str(&value) {
+    for attempt in 1..=CONFIG_CAS_ATTEMPTS {
+        if attempt > 1 {
+            tokio::time::sleep(config_cas_pause(attempt - 1)).await;
+        }
+        // Read current config from DCS. A stored document that does not parse
+        // is NOT replaced by the defaults: patching on top of them would drop
+        // every other stored key and silently switch synchronous replication
+        // off. The operator repairs it with PUT /config.
+        let (current_config, version): (GlobalConfig, Option<u64>) = match dcs.read_config().await {
+            Ok(Some((stored, version))) => match serde_json::from_str(&stored) {
+                Ok(c) => (c, Some(version)),
+                Err(e) => {
+                    return ApiError::new(
+                        StatusCode::CONFLICT,
+                        "stored_config_invalid",
+                        format!("stored /config is invalid ({e}); fix it with PUT /config"),
+                    )
+                    .into_response();
+                }
+            },
+            Ok(None) => (GlobalConfig::default(), None),
+            Err(e) => {
+                return ApiError::dcs_unavailable(format!("Failed to read current config: {e}"))
+                    .into_response();
+            }
+        };
+        // Apply patch
+        let patched = match patch_config(&current_config, &body) {
             Ok(c) => c,
             Err(e) => {
                 return ApiError::new(
-                    StatusCode::CONFLICT,
-                    "stored_config_invalid",
-                    format!("stored /config is invalid ({e}); fix it with PUT /config"),
+                    StatusCode::BAD_REQUEST,
+                    "invalid_config",
+                    format!("Invalid patch: {e}"),
                 )
                 .into_response();
             }
-        },
-        Ok(None) => GlobalConfig::default(),
-        Err(e) => {
-            return ApiError::dcs_unavailable(format!("Failed to read current config: {e}"))
-                .into_response();
+        };
+        if let Some(rejected) = reject_lease_timing(&state, &current_config, &patched) {
+            return rejected;
         }
-    };
-
-    // Apply patch
-    let patched = match patch_config(&current_config, &body) {
-        Ok(c) => c,
-        Err(e) => {
-            return ApiError::new(
-                StatusCode::BAD_REQUEST,
-                "invalid_config",
-                format!("Invalid patch: {e}"),
-            )
-            .into_response();
+        if let Some(rejected) = reject_pg_parameters(&current_config, &patched) {
+            return rejected;
         }
-    };
-
-    if let Some(rejected) = reject_lease_timing(&state, &current_config, &patched) {
-        return rejected;
+        // Write back to DCS, only if nobody changed the document meanwhile
+        let value = serde_json::to_string(&patched).unwrap_or_default();
+        match dcs.write_config(&value, version).await {
+            Ok(true) => return (StatusCode::OK, Json(config_body(&patched))).into_response(),
+            Ok(false) => continue,
+            Err(e) => {
+                return ApiError::dcs_unavailable(format!("DCS write failed: {e}")).into_response();
+            }
+        }
     }
-    if let Some(rejected) = reject_pg_parameters(&current_config, &patched) {
-        return rejected;
-    }
-    // Write back to DCS
-    let value = serde_json::to_string(&patched).unwrap_or_default();
-    match dcs.set_config_value(&value).await {
-        Ok(true) => (StatusCode::OK, Json(config_body(&patched))).into_response(),
-        Ok(false) => ApiError::new(
-            StatusCode::CONFLICT,
-            "write_conflict",
-            "Failed to write config to DCS",
-        )
-        .into_response(),
-        Err(e) => ApiError::dcs_unavailable(format!("DCS write failed: {e}")).into_response(),
-    }
+    write_conflict()
 }
+
 /// 400 when the update adds or changes a `postgresql.parameters` entry that
 /// pg-ha cannot apply (a name that is not a PostgreSQL setting name, or a
 /// setting pg-ha manages itself). The update is not written.

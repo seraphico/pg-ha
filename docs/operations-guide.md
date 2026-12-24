@@ -111,7 +111,7 @@ curl -s http://localhost:8008/node | jq .
 | `command_rejected` | 409 | HA 循环拒绝了命令（候选不合格、switchover 把当前 leader 指定为候选、没有 leader、`POST /recovery` 时状态已变等）。被拒绝的 `POST /recovery` 在 `details` 里带恢复评估（与 `GET /recovery` 同形状） |
 | `command_failed` | 500 | HA 循环执行了命令但失败（例如停库没有完成） |
 | `leader_lock_held` | 409 | leader 锁被持有时调用 `POST /vote` |
-| `write_conflict` | 409 | DCS 没有接受 `/config` 的写入 |
+| `write_conflict` | 409 | `PUT` / `PATCH /config`：`/config` 在请求读取之后又被别的请求改过，服务端重读并重试 5 次（共约 0.4 秒）仍然冲突，什么也没写；重新发送同一个请求即可 |
 | `dcs_unavailable` | 503 | 没有 DCS，或 DCS 读写失败（`/config` 的状态码从 500 改为 503） |
 | `ha_loop_unavailable` | 503 | 命令通道不存在、已关闭或没有回复（通道已关闭时状态码从 500 改为 503） |
 | `busy` | 503 | `GET /wal` 或 `POST /vote`：并发调用过多 |
@@ -529,6 +529,8 @@ curl -u admin:secret http://localhost:8008/config | jq .
 ```
 
 ### 部分更新 (PATCH)
+
+`PUT` 和 `PATCH /config` 按读到的文档版本写入。别的请求在读写之间改了 `/config` 时，服务端基于新文档重新合并、重新校验后再写（最多 5 次），所以并发的 `PATCH` 改不同的键都会生效；5 次都冲突才返回 `409 write_conflict`，此时什么也没写，重发即可。
 
 ```bash
 # 修改 loop_wait 和 ttl（结果须满足下文「HA 时间参数约束」，否则返回 400 且不写入）

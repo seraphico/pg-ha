@@ -1714,6 +1714,23 @@ impl DcsAdapter for RaftDcs {
             .map(|e| e.value.clone()))
     }
 
+    async fn read_config(&self) -> Result<Option<(String, u64)>> {
+        Ok(self
+            .store
+            .get(&self.config_path())
+            .await
+            .map(|e| (e.value.clone(), e.version)))
+    }
+    async fn write_config(&self, value: &str, expected: Option<u64>) -> Result<bool> {
+        let request = config_write_request(self.config_path(), value, expected, current_millis());
+        match self.propose(request).await? {
+            Response::Ok { .. } => Ok(true),
+            Response::NotChanged => {
+                debug!(?expected, "/config CAS not applied: changed since read");
+                Ok(false)
+            }
+        }
+    }
     async fn write_cluster_timeline(
         &self,
         record: &TimelineRecord,
@@ -2029,6 +2046,19 @@ fn history_write_request(
     })
 }
 
+/// CAS request that writes the `/config` document (no TTL) only if the key
+/// still has version `expected`, or does not exist when `expected` is None.
+fn config_write_request(key: String, value: &str, expected: Option<u64>, now: u64) -> Request {
+    Request::Set {
+        key,
+        value: value.to_string(),
+        ttl: None,
+        prev_exist: expected.is_none().then_some(false),
+        prev_value: None,
+        prev_version: expected,
+        now,
+    }
+}
 /// CAS request that writes the `/restart_plan` record (no TTL) only if the
 /// key still has version `expected`, or does not exist when `expected` is None.
 fn restart_plan_write_request(
@@ -2186,6 +2216,37 @@ mod tests {
         assert!(matches!(sm.apply(&stale, 6), Response::NotChanged));
     }
 
+    #[test]
+    fn config_write_is_a_cas_without_ttl() {
+        let key = "/service/test/config";
+        let mut sm = KvStateMachine::new();
+        // Unconditional bootstrap write, then a reader takes version 3.
+        let create = config_write_request(key.into(), r#"{"ttl":30}"#, None, 1_000);
+        assert!(matches!(sm.apply(&create, 3), Response::Ok { .. }));
+        let stored = sm.get(key).unwrap();
+        assert_eq!(stored.expire_at, None, "the key has no TTL");
+        assert_eq!(stored.version, 3);
+        // A writer that saw no document loses.
+        let again = config_write_request(key.into(), r#"{"ttl":31}"#, None, 1_000);
+        assert!(matches!(sm.apply(&again, 4), Response::NotChanged));
+        // The request carries the version it was based on.
+        let ok = config_write_request(key.into(), r#"{"ttl":32}"#, Some(3), 1_000);
+        assert!(matches!(
+            &ok,
+            Request::Set {
+                prev_version: Some(3),
+                prev_exist: None,
+                ..
+            }
+        ));
+        assert!(matches!(sm.apply(&ok, 5), Response::Ok { .. }));
+        // A second writer based on version 3 is not applied and changes nothing.
+        let stale = config_write_request(key.into(), r#"{"ttl":33}"#, Some(3), 1_000);
+        assert!(matches!(sm.apply(&stale, 6), Response::NotChanged));
+        assert_eq!(sm.get(key).unwrap().value, r#"{"ttl":32}"#);
+        assert!(!repeat_is_harmless(&stale));
+        assert!(!repeat_is_harmless(&again));
+    }
     fn sample_plan(id: &str) -> RestartPlan {
         use pg_ha_core::restart_plan::{Phase, PlanState, PlanStep};
         RestartPlan {
