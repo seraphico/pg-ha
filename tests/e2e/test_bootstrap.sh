@@ -108,6 +108,8 @@ test_cluster_endpoint() {
     local cluster_json
     cluster_json=$(http_get "$primary_url/cluster")
     assert_not_empty "$cluster_json" "/cluster endpoint returns data"
+    # A DCS read error is a 503 error object, so a 200 means the DCS was read.
+    assert_eq "200" "$(http_get_status "$primary_url/cluster")" "/cluster answers 200"
 
     local member_count
     member_count=$(echo "$cluster_json" | jq '.members | length' 2>/dev/null || echo "0")

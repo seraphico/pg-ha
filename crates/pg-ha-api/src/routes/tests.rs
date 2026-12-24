@@ -520,6 +520,11 @@ struct ConfigDcs {
     members: std::sync::Mutex<Vec<pg_ha_core::cluster::Member>>,
     /// Makes `get_cluster` fail (a DCS read error).
     fail_get_cluster: std::sync::atomic::AtomicBool,
+    /// Makes `get_cluster` wait: it signals `get_cluster_entered`, then waits
+    /// for `get_cluster_release`.
+    block_get_cluster: std::sync::atomic::AtomicBool,
+    get_cluster_entered: tokio::sync::Notify,
+    get_cluster_release: tokio::sync::Notify,
     /// The identity `node_identity` reports (None: an adapter without one).
     identity: std::sync::Mutex<Option<pg_ha_core::dcs::NodeIdentityInfo>>,
     /// The role `raft_role_name` reports.
@@ -622,6 +627,13 @@ impl pg_ha_core::dcs::DcsAdapter for ConfigDcs {
     }
     async fn get_cluster(&self) -> pg_ha_core::Result<pg_ha_core::cluster::Cluster> {
         if self
+            .block_get_cluster
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            self.get_cluster_entered.notify_one();
+            self.get_cluster_release.notified().await;
+        }
+        if self
             .fail_get_cluster
             .load(std::sync::atomic::Ordering::SeqCst)
         {
@@ -704,6 +716,9 @@ fn config_state(stored: &str) -> (AppState, std::sync::Arc<ConfigDcs>) {
         recovery: std::sync::Mutex::new(None),
         members: std::sync::Mutex::new(Vec::new()),
         fail_get_cluster: std::sync::atomic::AtomicBool::new(false),
+        block_get_cluster: std::sync::atomic::AtomicBool::new(false),
+        get_cluster_entered: tokio::sync::Notify::new(),
+        get_cluster_release: tokio::sync::Notify::new(),
         identity: std::sync::Mutex::new(None),
         raft_role: std::sync::Mutex::new(None),
         member_reply: std::sync::Mutex::new(None),
@@ -3350,16 +3365,15 @@ async fn cluster_has_the_same_keys_on_every_branch() {
     assert!(json["recovery"].is_null());
     assert_keys(&json["election"], &["stalled", "leaderless_stuck", "hint"]);
 
-    // DCS read failure.
+    // DCS read failure: an error object, not an empty cluster.
     let (state, dcs) = config_state("{}");
     dcs.fail_get_cluster
         .store(true, std::sync::atomic::Ordering::SeqCst);
     let (status, json) = json_of(&state, "/cluster").await;
-    assert_eq!(status, StatusCode::OK);
-    assert_keys(&json, &CLUSTER_KEYS);
-    assert_eq!(json["members"], serde_json::json!([]));
-    assert!(json["recovery"].is_null());
-    assert_keys(&json["election"], &["stalled", "leaderless_stuck", "hint"]);
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_keys(&json, &["code", "message", "details"]);
+    assert_eq!(json["code"], "dcs_unavailable");
+    assert!(json["message"].as_str().unwrap().contains("read failed"));
 
     // DCS ok, no grant.
     dcs.fail_get_cluster
@@ -3376,6 +3390,34 @@ async fn cluster_has_the_same_keys_on_every_branch() {
         assert!(m["replicatefrom"].is_null());
     }
     assert!(json["members"][0]["upstream"].is_null());
+}
+
+/// `GET /cluster` must not hold the AppState read lock while it waits for the
+/// DCS: a writer (the HA loop's `update`) has to get the lock meanwhile.
+#[tokio::test]
+async fn cluster_does_not_hold_the_state_lock_across_the_dcs_read() {
+    use std::time::Duration;
+    let (state, dcs) = config_state("{}");
+    dcs.block_get_cluster
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let request = tokio::spawn({
+        let state = state.clone();
+        async move { json_of(&state, "/cluster").await }
+    });
+    // The handler is now inside the DCS read.
+    tokio::time::timeout(Duration::from_secs(5), dcs.get_cluster_entered.notified())
+        .await
+        .expect("the handler never reached the DCS");
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        state.update(|s| s.quorum_n = Some(2)),
+    )
+    .await
+    .expect("a writer could not take the state lock while /cluster waited for the DCS");
+    dcs.get_cluster_release.notify_one();
+    let (status, json) = request.await.unwrap();
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json["scope"], "test-cluster");
 }
 
 #[tokio::test]
@@ -3712,12 +3754,12 @@ async fn node_and_cluster_show_the_identity_as_hex_strings() {
     }
     assert!(is_lower_hex(&cl["members"][0]["node_id"], 16));
     assert!(cl["members"][1]["node_id"].is_null());
-    // The DCS read failure branch still reports the cluster id.
+    // The DCS read failure branch is an error object.
     dcs.fail_get_cluster
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    let (_, cl) = json_of(&state, "/cluster").await;
-    assert_keys(&cl, &CLUSTER_KEYS);
-    assert_eq!(cl["cluster_id"], CLUSTER_HEX);
+    let (status, cl) = json_of(&state, "/cluster").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(cl["code"], "dcs_unavailable");
 }
 
 /// A stale HA loop (never ran, or last ran longer than the TTL ago) fails
@@ -4145,6 +4187,25 @@ mod member {
             vec![(ID.to_string(), "node4".to_string())]
         );
     }
+    /// A repeated `name` key cannot be parsed into the query struct: the
+    /// answer is the error object, not axum's plain-text 400.
+    #[tokio::test]
+    async fn remove_with_a_repeated_name_is_the_error_object() {
+        let (state, dcs) = config_state("{}");
+        *dcs.member_reply.lock().unwrap() = Some(Ok(remove_reply("member_removed")));
+        let app = auth_router(state, false);
+        let uri = format!("/member/{ID}?name=a&name=b");
+        let (status, body) = send(app, "DELETE", &uri, None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_error_shape(&body, "invalid_request");
+        assert!(
+            body["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("invalid query")
+        );
+        assert!(dcs.remove_seen.lock().unwrap().is_empty());
+    }
     #[tokio::test]
     async fn remove_answers_200_for_done_and_202_for_draining() {
         for (code, expected) in [
@@ -4349,12 +4410,12 @@ mod member {
         assert!(m["nodes"][0]["lag_entries"].is_null());
         assert_eq!(json["scope"], "test-cluster");
 
-        // A failed DCS read still answers with the key.
+        // A failed DCS read is an error object, not a cluster without members.
         dcs.fail_get_cluster
             .store(true, std::sync::atomic::Ordering::SeqCst);
         let json = get_cluster_json(state).await;
-        assert!(json["membership"].is_null(), "{json}");
-        assert_eq!(json["members"], serde_json::json!([]));
+        assert_eq!(json["code"], "dcs_unavailable", "{json}");
+        assert!(json.get("members").is_none(), "{json}");
         let _ = Arc::strong_count(&dcs);
     }
 }

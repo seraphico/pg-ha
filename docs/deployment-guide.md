@@ -306,8 +306,8 @@ postgresql:
 restapi:
   listen: <string>                 # API 监听地址 (默认: "0.0.0.0")
   port: <u16>                      # API 端口 (默认: 8008)
-  username: <string>               # Basic Auth 用户名 (可选, 设置后管理端点要求认证)
-  password: <string>               # Basic Auth 密码 (可选)
+  username: <string>               # Basic Auth 用户名 (可选; 与 password 一起设置，设置后管理端点要求认证)
+  password: <string>               # Basic Auth 密码 (可选; 与 username 一起设置，只设置其中一个时启动被拒绝)
   tls:                             # 可选。省略则 REST API 为明文 HTTP（与以往一致）
     cert: <path>                   # 服务端证书 PEM (与 key 同时设置即启用 HTTPS)
     key: <path>                    # 服务端私钥 PEM
@@ -754,7 +754,7 @@ SOAK_SELFTEST=1 ./tests/e2e/run_tests.sh --no-build --no-setup --no-teardown soa
 | 端口 | 协议 | 方向 | 用途 |
 |------|------|------|------|
 | 5432 | TCP | 入站 | PostgreSQL 客户端连接（直连） |
-| 8008 | HTTP 或 HTTPS | 入站 | REST API（健康检查和只读的 `GET /wal` 无需认证；管理端点（含 quorum 投票的 `POST /vote`）在配置了 `restapi.username` 时要 Basic Auth）。可配置 `restapi.tls` 启用 HTTPS / mTLS，未配置时为明文 HTTP |
+| 8008 | HTTP 或 HTTPS | 入站 | REST API（健康检查和只读的 `GET /wal` 无需认证；管理端点（含 quorum 投票的 `POST /vote`）在配置了 `restapi.username` 和 `restapi.password` 时要 Basic Auth）。可配置 `restapi.tls` 启用 HTTPS / mTLS，未配置时为明文 HTTP |
 | 2380 | HTTPS（mTLS） | 节点间 | Raft RPC。一律 mTLS，只接受 SAN 匹配集群成员主机的证书。`allow_insecure_raft: true` 时才退回明文 HTTP（仅限开发） |
 | 6432 | TCP | 入站 | Proxy RW（路由到 Primary） |
 | 6433 | TCP | 入站 | Proxy RO（负载均衡到 Replica） |

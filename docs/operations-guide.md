@@ -28,7 +28,7 @@ curl -s http://localhost:8008/cluster | jq .
   "membership": null
 }
 ```
-`/cluster` 另有四个字段：`sync`（每次请求都重新读 DCS `/sync`）、`election`（见「Replica 检查」）`recovery`（未过期的 quorum 恢复授权，见 `pg-ha-ctl recover`；没有授权时为 `null`）和 `membership`（Raft 成员表，见「在线添加节点」；DCS 没有成员表时为 `null`）。DCS 读失败时 `members` 为空数组，`sync`、`recovery` 和 `membership` 为 `null`。`sync` 的例子：
+`/cluster` 另有四个字段：`sync`（每次请求都重新读 DCS `/sync`）、`election`（见「Replica 检查」）`recovery`（未过期的 quorum 恢复授权，见 `pg-ha-ctl recover`；没有授权时为 `null`）和 `membership`（Raft 成员表，见「在线添加节点」；DCS 没有成员表时为 `null`）。DCS 读失败时 `/cluster` 返回 503 和错误对象（`code` 为 `dcs_unavailable`），不再返回集群内容，客户端因此能区分「DCS 读不到」和「集群为空」。没有 DCS 句柄时（不是正常部署）仍返回 200 和空的 `members`。`sync` 的例子：
 ```json
 "sync": {"kind": "quorum", "voters": ["node2", "node3"], "quorum": 2, "n": 1, "settled": false}
 ```
@@ -83,7 +83,7 @@ curl -s http://localhost:8008/node | jq .
 
 所有接口返回的 `role` / `state` 都是小写（多个单词用 snake_case，如 `standby_leader`），`/node`、`/cluster`、`/health` 等的响应体和 `/metrics` 标签用同一套字符串。旧版本的 `/patroni` 返回 `Primary`、`Replica`、`Running` 这类首字母大写的写法；这是破坏性变更，依赖旧写法的外部脚本需要改成小写。
 
-健康检查（`/primary`、`/replica`、`/health`、`/liveness`、`/standby-leader`、`/sync`、`/async`、`/cluster`、`/node`、`/metrics`、`/history`）和 `/wal`（quorum 投票时节点之间读取的实时 WAL 位置，见「法定人数同步复制」）不要求认证。`/switchover`（含 `DELETE`）、`/failover`、`/restart`、`POST /cluster/restart`（`pg-ha-ctl restart --pending`）、`/reinitialize`、`/config`、`/recovery`（`GET` / `POST` / `DELETE`，`pg-ha-ctl recover` 使用）、`POST /member`（`pg-ha-ctl member add` 使用）、`POST /member/{node_id}/promote`（`pg-ha-ctl member promote`）、`DELETE /member/{node_id}`（`pg-ha-ctl member remove`）、`DELETE /membership/change`（`pg-ha-ctl member cancel`）以及 `POST /vote`（quorum 投票请求，节点之间用本节点的 REST 凭据发送）在 YAML 里设置了 `restapi.username` 和 `restapi.password` 时要求 HTTP Basic Auth（REST 开启 mTLS 时还要求客户端证书）。`/` 和 `/read-write` 是 `/primary` 的别名。Docker 入口默认用户名 `admin`、密码 `secret`。
+健康检查（`/primary`、`/replica`、`/health`、`/liveness`、`/standby-leader`、`/sync`、`/async`、`/cluster`、`/node`、`/metrics`、`/history`）和 `/wal`（quorum 投票时节点之间读取的实时 WAL 位置，见「法定人数同步复制」）不要求认证。`/switchover`（含 `DELETE`）、`/failover`、`/restart`、`POST /cluster/restart`（`pg-ha-ctl restart --pending`）、`/reinitialize`、`/config`、`/recovery`（`GET` / `POST` / `DELETE`，`pg-ha-ctl recover` 使用）、`POST /member`（`pg-ha-ctl member add` 使用）、`POST /member/{node_id}/promote`（`pg-ha-ctl member promote`）、`DELETE /member/{node_id}`（`pg-ha-ctl member remove`）、`DELETE /membership/change`（`pg-ha-ctl member cancel`）以及 `POST /vote`（quorum 投票请求，节点之间用本节点的 REST 凭据发送）在 YAML 里设置了 `restapi.username` 和 `restapi.password` 时要求 HTTP Basic Auth（REST 开启 mTLS 时还要求客户端证书）。只设置其中一个时启动被拒绝。`/` 和 `/read-write` 是 `/primary` 的别名。Docker 入口默认用户名 `admin`、密码 `secret`。
 
 > **TLS / HTTPS**：下面的示例用 `http://`，是 REST API 的默认明文形态。配置了 `restapi.tls`（`cert` + `key`）后，REST API 改为 HTTPS，所有示例请把 `http://` 换成 `https://`，并用 `--cacert <ca.crt>` 提供信任根；开启 mTLS（`require_client_cert: true`）时还需 `--cert <client.crt> --key <client.key>`。代理探活 `/primary` 和 `/replica` 使用同一套材料：HTTPS 时信任 `ca_cert`，mTLS 时出示本节点自己的服务端证书。**Basic Auth 凭据只有在启用 TLS 后才在传输中受保护**——明文 HTTP 下凭据与管理命令都以明文传输，生产环境请为 REST API 启用 TLS（配置见部署指南的「REST API TLS / mTLS」）。
 
@@ -141,7 +141,7 @@ Basic Auth 现在用常量时间比较用户名和密码。没有文档说明的
 - LSN 是字符串，写法与 PostgreSQL 的 `pg_lsn` 一致（`%X/%X`，大写十六进制，如 `"0/3039"`），未知时为 `null`。适用于 `/node` 和健康检查的 `wal_position`，`/history` 的 `lsn`，以及 `/wal` 和 `/vote` 的 `wal_position` 与 `timeline_history[].switchpoint`。
 - **节点之间的协议（`GET /wal`、`POST /vote`）也变了**：两者的 200 响应是同一个固定形状（见下面「`GET /wal`」），`wal_position` 和 `switchpoint` 从数字变成 LSN 字符串，`/vote` 新增 `pg_ha_version` 和 `timeline_history`，`/wal` 新增 `fenced`（`false`）。读取方只接受新形状，不同时接受数字和字符串：拿到数字或不合法 LSN 的响应按坏响应处理，这一票不计（fail closed）。**所以混合版本的集群无法进行 quorum 选举**：v0.2.0 的候选节点读不懂旧版本节点的应答，旧版本候选节点也读不懂新版本的应答。所有节点必须运行相同版本，一起停、一起启动，不能滚动升级。
 - `/history` 的 `timestamp` 是 RFC 3339 UTC 字符串（如 `2026-11-26T06:20:29Z`），不再是 Unix 秒数。DCS 里存的历史记录格式不变。
-- `/cluster` 的 `recovery.expires_in_s` 改为 `expires_in_ms`，单位毫秒；`GET /recovery` 对同一个授权也用 `expires_in_ms`。`/cluster` 的每个成员总有 `replicatefrom`，`election` 总有 `hint`，DCS 读失败时也有 `recovery`（`null`）。
+- `/cluster` 的 `recovery.expires_in_s` 改为 `expires_in_ms`，单位毫秒；`GET /recovery` 对同一个授权也用 `expires_in_ms`。`/cluster` 的每个成员总有 `replicatefrom`，`election` 总有 `hint`，`recovery` 总是存在（没有授权时为 `null`）。
 - 11 条健康检查（`/primary`、`/`、`/read-write`、`/replica`、`/health`、`/liveness`、`/standby-leader`、`/sync`、`/synchronous`、`/async`、`/asynchronous`）用同一个响应体，200 和 503 形状相同：
 ```json
 {
