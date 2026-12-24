@@ -1249,17 +1249,16 @@ fn waiting_node_log_text_has_the_member_add_command() {
     assert!(!text.contains("version yet"), "{text}");
 }
 
-/// Reproduction, run by hand: a pristine node's runtime shuts down (as at the
-/// end of a `#[tokio::test]`) while Raft RPCs that offer a cluster id are in
-/// the identity check. Ends the test process with exit status 1 when the
-/// adoption fails; `PG_HA_REPRO_ROUNDS` sets the number of rounds.
+/// A pristine node's runtime shuts down (as at the end of a `#[tokio::test]`)
+/// while Raft RPCs that offer a cluster id are in the identity check. The node
+/// must not exit the process: a cancelled adoption never ran, so it wrote
+/// nothing. `PG_HA_REPRO_ROUNDS` overrides the number of rounds.
 #[test]
-#[ignore = "reproduction; ends the test process when it hits"]
-fn repro_runtime_shutdown_during_cluster_id_adoption() {
+fn runtime_shutdown_during_cluster_id_adoption_does_not_exit() {
     let rounds: usize = std::env::var("PG_HA_REPRO_ROUNDS")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(200);
+        .unwrap_or(60);
     let clients = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
