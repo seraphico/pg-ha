@@ -520,6 +520,11 @@ struct ConfigDcs {
     members: std::sync::Mutex<Vec<pg_ha_core::cluster::Member>>,
     /// Makes `get_cluster` fail (a DCS read error).
     fail_get_cluster: std::sync::atomic::AtomicBool,
+    /// Makes `get_cluster` wait: it signals `get_cluster_entered`, then waits
+    /// for `get_cluster_release`.
+    block_get_cluster: std::sync::atomic::AtomicBool,
+    get_cluster_entered: tokio::sync::Notify,
+    get_cluster_release: tokio::sync::Notify,
     /// The identity `node_identity` reports (None: an adapter without one).
     identity: std::sync::Mutex<Option<pg_ha_core::dcs::NodeIdentityInfo>>,
     /// The role `raft_role_name` reports.
@@ -622,6 +627,13 @@ impl pg_ha_core::dcs::DcsAdapter for ConfigDcs {
     }
     async fn get_cluster(&self) -> pg_ha_core::Result<pg_ha_core::cluster::Cluster> {
         if self
+            .block_get_cluster
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            self.get_cluster_entered.notify_one();
+            self.get_cluster_release.notified().await;
+        }
+        if self
             .fail_get_cluster
             .load(std::sync::atomic::Ordering::SeqCst)
         {
@@ -704,6 +716,9 @@ fn config_state(stored: &str) -> (AppState, std::sync::Arc<ConfigDcs>) {
         recovery: std::sync::Mutex::new(None),
         members: std::sync::Mutex::new(Vec::new()),
         fail_get_cluster: std::sync::atomic::AtomicBool::new(false),
+        block_get_cluster: std::sync::atomic::AtomicBool::new(false),
+        get_cluster_entered: tokio::sync::Notify::new(),
+        get_cluster_release: tokio::sync::Notify::new(),
         identity: std::sync::Mutex::new(None),
         raft_role: std::sync::Mutex::new(None),
         member_reply: std::sync::Mutex::new(None),
@@ -3375,6 +3390,34 @@ async fn cluster_has_the_same_keys_on_every_branch() {
         assert!(m["replicatefrom"].is_null());
     }
     assert!(json["members"][0]["upstream"].is_null());
+}
+
+/// `GET /cluster` must not hold the AppState read lock while it waits for the
+/// DCS: a writer (the HA loop's `update`) has to get the lock meanwhile.
+#[tokio::test]
+async fn cluster_does_not_hold_the_state_lock_across_the_dcs_read() {
+    use std::time::Duration;
+    let (state, dcs) = config_state("{}");
+    dcs.block_get_cluster
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let request = tokio::spawn({
+        let state = state.clone();
+        async move { json_of(&state, "/cluster").await }
+    });
+    // The handler is now inside the DCS read.
+    tokio::time::timeout(Duration::from_secs(5), dcs.get_cluster_entered.notified())
+        .await
+        .expect("the handler never reached the DCS");
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        state.update(|s| s.quorum_n = Some(2)),
+    )
+    .await
+    .expect("a writer could not take the state lock while /cluster waited for the DCS");
+    dcs.get_cluster_release.notify_one();
+    let (status, json) = request.await.unwrap();
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json["scope"], "test-cluster");
 }
 
 #[tokio::test]

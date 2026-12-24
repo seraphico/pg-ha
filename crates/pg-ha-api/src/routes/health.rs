@@ -329,7 +329,13 @@ pub(crate) fn members_json(
 }
 /// GET /cluster — Cluster members summary with cascade topology
 pub(crate) async fn get_cluster(State(state): State<RouterState>) -> impl IntoResponse {
-    let s = state.app.read().await;
+    // Copy what the body needs and release the lock before any DCS await: a
+    // waiting writer (the HA loop's update) would otherwise block every new
+    // reader behind it for as long as the DCS read takes.
+    let (scope, quorum_n, election) = {
+        let s = state.app.read().await;
+        (s.scope.clone(), s.quorum_n, election_json(&s))
+    };
 
     // If DCS is available, fetch the full cluster state for topology
     if let Some(dcs) = state.app.dcs() {
@@ -339,11 +345,11 @@ pub(crate) async fn get_cluster(State(state): State<RouterState>) -> impl IntoRe
                 let topology = pg_ha_core::CascadeManager::build_cascade_topology(&cluster);
                 let membership = dcs.membership_view().await;
                 return Json(json!({
-                    "scope": s.scope,
+                    "scope": scope,
                     "cluster_id": cluster_id,
                     "members": members_json(&topology, membership.as_ref()),
-                    "sync": sync_json(cluster.sync_state.as_ref(), s.quorum_n),
-                    "election": election_json(&s),
+                    "sync": sync_json(cluster.sync_state.as_ref(), quorum_n),
+                    "election": election,
                     "recovery": recovery_json(cluster.recovery.as_ref()),
                     "restart_plan": cluster
                         .restart_plan
@@ -361,11 +367,11 @@ pub(crate) async fn get_cluster(State(state): State<RouterState>) -> impl IntoRe
     }
 
     Json(json!({
-        "scope": s.scope,
-        "cluster_id": state.app.dcs().and_then(|d| d.node_identity()).and_then(|i| i.cluster_id),
+        "scope": scope,
+        "cluster_id": null,
         "members": [],
         "sync": null,
-        "election": election_json(&s),
+        "election": election,
         "recovery": null,
         "restart_plan": null,
         "membership": null,
