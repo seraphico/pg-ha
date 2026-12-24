@@ -426,7 +426,11 @@ impl Ha {
         // stop it would run a single-user server itself, which dies on
         // standby.signal; do the crash recovery here without the signal files.
         // A failure ends in the same hold (or opt-in rebuild) as a pg_rewind failure.
-        let outcome = match self.postgresql.ensure_clean_shutdown_for_rewind().await {
+        let outcome = match self
+            .postgresql
+            .ensure_clean_shutdown_for_rewind(&leader_connstr)
+            .await
+        {
             Ok(()) => {
                 info!(source = %leader_name, "Running pg_rewind to resync from current primary");
                 self.postgresql

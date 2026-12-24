@@ -1708,12 +1708,16 @@ impl Postgresql {
     /// started by someone else without the file would be a writable instance,
     /// which is the same exposure any operator action on a stopped directory
     /// has.
-    pub async fn ensure_clean_shutdown_for_rewind(&self) -> Result<()> {
-        self.ensure_clean_shutdown_with_timeout(SINGLE_USER_RECOVERY_TIMEOUT)
+    pub async fn ensure_clean_shutdown_for_rewind(&self, source_connstr: &str) -> Result<()> {
+        self.ensure_clean_shutdown_with_timeout(SINGLE_USER_RECOVERY_TIMEOUT, source_connstr)
             .await
     }
 
-    async fn ensure_clean_shutdown_with_timeout(&self, timeout: Duration) -> Result<()> {
+    async fn ensure_clean_shutdown_with_timeout(
+        &self,
+        timeout: Duration,
+        _source_connstr: &str,
+    ) -> Result<()> {
         let state = match self.controldata_state().await {
             Ok(state) => state,
             Err(e) => {
