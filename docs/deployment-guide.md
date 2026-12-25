@@ -294,6 +294,7 @@ postgresql:
     password: <string>             # 密码 (可选)
     dbname: <string>               # 数据库名 (默认: "postgres")
   remove_data_directory_on_rewind_failure: <bool>  # pg_rewind 失败时删除数据目录并用 pg_basebackup 重建 (默认: false；false 时节点停库等运维，见运维指南场景 3)
+  tool_stall_timeout: <u64>        # pg_rewind / pg_basebackup 连续这么多秒没有任何输出时，pg-ha 终止它并按失败处理 (默认: 600；不是总时限，持续输出进度的大库复制不受影响，见运维指南场景 3)
   parameters:                      # PG 参数 (可选, map<string, string>)
     <param_name>: <value>
 ```

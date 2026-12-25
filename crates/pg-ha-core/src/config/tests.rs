@@ -346,6 +346,17 @@ fn test_remove_data_directory_on_rewind_failure_can_be_enabled() {
 }
 
 #[test]
+fn test_tool_stall_timeout_default_and_zero_rejected() {
+    let config = Config::from_yaml(MINIMAL_YAML).unwrap();
+    assert_eq!(config.postgresql.tool_stall_timeout, 600);
+    let yaml = MINIMAL_YAML.replace(
+        "  bin_dir: /usr/bin\n",
+        "  bin_dir: /usr/bin\n  tool_stall_timeout: 0\n",
+    );
+    assert_ne!(yaml, MINIMAL_YAML);
+    assert!(Config::from_yaml(&yaml).is_err());
+}
+#[test]
 fn test_watchdog_defaults() {
     let config = Config::from_yaml(MINIMAL_YAML).unwrap();
     assert_eq!(config.watchdog.mode, WatchdogMode::Off);
