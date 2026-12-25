@@ -66,6 +66,19 @@ for c in "${CONTAINERS[@]}"; do
     assert_eq "700 postgres" "$(docker exec "$c" stat -c '%a %U' "$STATE_DIR" 2>/dev/null)" "$c: $STATE_DIR is mode 700 owned by postgres"
     assert_pgdata_clean "$c" "start"
 done
+# The victim may be a node that came from initdb and never was cloned: it has no
+# generation file, and that is correct (missing = 0). Reinitialize it, so it has
+# really been cloned by pg_basebackup, and wait until it is a running replica again.
+log_info "reinitializing $VICTIM so that it is a cloned replica"
+REINIT=$(http_post "$VICTIM_URL/reinitialize")
+log_info "reinitialize response: $REINIT"
+cloned=false
+for _ in $(seq 1 120); do
+    if [ "$(state_file_state "$VICTIM" pg-ha.generation)" = yes ] && [ "$(http_get_status "$VICTIM_URL/replica")" = 200 ]; then cloned=true; break; fi
+    sleep 2
+done
+[ "$cloned" = true ] || invalid "$VICTIM is not a running replica with a generation file 240s after POST /reinitialize (response: $REINIT)"
+wait_for_cluster_ready 120 > /dev/null || invalid "cluster not ready after reinitializing $VICTIM"
 SYSID=$(controldata_sysid "$VICTIM")
 case "$SYSID" in ""|*[!0-9]*) invalid "no database system identifier from pg_controldata on $VICTIM (got '$SYSID')" ;; esac
 [ "$(state_file_state "$VICTIM" pg-ha.generation)" = yes ] || invalid "no pg-ha.generation in $STATE_DIR on the cloned replica $VICTIM"
