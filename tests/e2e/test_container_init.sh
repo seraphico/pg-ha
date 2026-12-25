@@ -71,7 +71,8 @@ if [ "$CI_TARGET" != primary ]; then
 fi
 OLD_PM=$(pm_pid "$VICTIM")
 [ -n "$OLD_PM" ] || invalid "no postmaster.pid on $VICTIM"
-docker exec "$VICTIM" test ! -e "$PGDATA_DIR/pg-ha.rewind_failed" || invalid "pg-ha.rewind_failed already exists on $VICTIM"
+state_check_control "$VICTIM" || invalid "the state directory check cannot see a file in $STATE_DIR of $VICTIM"
+[ "$(state_file_state "$VICTIM" pg-ha.rewind_failed)" = no ] || invalid "pg-ha.rewind_failed already exists (or cannot be checked) on $VICTIM"
 
 # --- Action ---
 START=$SECONDS
@@ -109,12 +110,7 @@ fi
 
 # --- Checks after recovery ---
 assert_eq "0" "$(count_zombies "$VICTIM")" "no defunct processes in $VICTIM after recovery"
-if docker exec "$VICTIM" test -e "$PGDATA_DIR/pg-ha.rewind_failed"; then
-    TESTS_RUN=$((TESTS_RUN + 1)); TESTS_FAILED=$((TESTS_FAILED + 1))
-    log_fail "pg-ha.rewind_failed exists on $VICTIM (node is held): $(docker exec "$VICTIM" head -c 300 "$PGDATA_DIR/pg-ha.rewind_failed" 2>/dev/null | head -n 1)"
-else
-    TESTS_RUN=$((TESTS_RUN + 1)); TESTS_PASSED=$((TESTS_PASSED + 1)); log_pass "no pg-ha.rewind_failed on $VICTIM"
-fi
+assert_state_file_absent "$VICTIM" pg-ha.rewind_failed "no pg-ha.rewind_failed in $STATE_DIR on $VICTIM"
 assert_eq "200" "$(http_get_status "$VICTIM_URL/health")" "/health of $VICTIM is 200"
 assert_eq "tini" "$(docker exec "$VICTIM" cat /proc/1/comm | tr -d '[:space:]')" "PID 1 in $VICTIM is still tini"
 

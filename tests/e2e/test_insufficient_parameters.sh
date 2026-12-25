@@ -58,7 +58,7 @@ no_destructive_repair() { # <node> <since>
     local lg
     lg=$(docker logs --since "$2" "pg-ha-$1" 2>&1 | sed -E $'s/\x1b\\[[0-9;]*m//g')
     assert_eq "0" "$(echo "$lg" | grep -cE "triggering rejoin|pg_rewind|postgres --single|rewind_failed" || true)" "$1: no rejoin, pg_rewind, single-user run or hold since $2"
-    assert_eq "no" "$(docker exec "pg-ha-$1" sh -c 'test -e /var/lib/postgresql/data/pg-ha.rewind_failed && echo yes || echo no')" "$1: no hold file"
+    assert_state_file_absent "pg-ha-$1" pg-ha.rewind_failed "$1: no hold file"
 }
 patch_mc() { # <json value: "120" or null>
     http_patch "$(name_to_url "$P")/config" "{\"postgresql\":{\"parameters\":{\"max_connections\":$1}}}" > /dev/null
