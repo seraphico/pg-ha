@@ -23,8 +23,6 @@ pub mod ha;
 pub mod history;
 pub mod live_wal;
 pub mod membership;
-// Not used yet: the callers move over in the following commits.
-#[allow(dead_code)]
 pub mod node_state;
 pub mod peer_http;
 pub(crate) mod pg_conn;

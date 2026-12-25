@@ -1228,7 +1228,7 @@ async fn test_rewind_skipped_when_source_answers_in_recovery() {
         "not stopped"
     );
     assert!(!rewind_called(&dir));
-    assert!(!dir.join(REWIND_HOLD_FILE).exists());
+    assert!(!state_of(&dir).join(REWIND_HOLD_FILE).exists());
     assert!(marker(&dir).is_some());
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1262,7 +1262,7 @@ async fn test_rewind_skipped_when_source_unreachable() {
         "not stopped"
     );
     assert!(!rewind_called(&dir));
-    assert!(!dir.join(REWIND_HOLD_FILE).exists());
+    assert!(!state_of(&dir).join(REWIND_HOLD_FILE).exists());
     assert!(marker(&dir).is_some());
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1293,7 +1293,7 @@ async fn test_rewind_skipped_when_source_stops_during_local_stop() {
         "{result}"
     );
     assert!(!rewind_called(&dir));
-    assert!(!dir.join(REWIND_HOLD_FILE).exists());
+    assert!(!state_of(&dir).join(REWIND_HOLD_FILE).exists());
     assert!(marker(&dir).is_some());
     assert!(!ha.rewind_hold);
     let _ = std::fs::remove_dir_all(&dir);
@@ -1319,7 +1319,7 @@ async fn test_primary_rejoin_fenced_when_source_probe_fails() {
     assert!(m.contains("leader not ready for pg_rewind"), "{m}");
     assert!(ha.stop_pending);
     assert!(!rewind_called(&dir));
-    assert!(!dir.join(REWIND_HOLD_FILE).exists());
+    assert!(!state_of(&dir).join(REWIND_HOLD_FILE).exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1343,7 +1343,7 @@ async fn test_rewind_then_slow_start_is_not_a_failure() {
         "{result}"
     );
     assert_eq!(marker(&dir), None, "marker removed after pg_rewind");
-    assert!(!dir.join(REWIND_HOLD_FILE).exists());
+    assert!(!state_of(&dir).join(REWIND_HOLD_FILE).exists());
     assert!(!ha.rewind_hold);
     assert_eq!(ha.postgresql().state(), PgState::Starting);
     assert!(dir.join("PG_VERSION").exists());
@@ -1447,7 +1447,7 @@ async fn test_rejoin_refuses_source_that_is_not_the_lock_holder() {
         "{result}"
     );
     assert!(!rewind_called(&dir));
-    assert!(!dir.join(REWIND_HOLD_FILE).exists());
+    assert!(!state_of(&dir).join(REWIND_HOLD_FILE).exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1536,7 +1536,7 @@ async fn test_rewind_failure_holds_node_by_default() {
         "{result}"
     );
     assert!(rewind_called(&dir));
-    let hold = std::fs::read_to_string(dir.join(REWIND_HOLD_FILE)).expect("hold file");
+    let hold = std::fs::read_to_string(state_of(&dir).join(REWIND_HOLD_FILE)).expect("hold file");
     assert!(
         hold.starts_with(
             "pg_rewind failed: pg_rewind: error: could not find previous WAL record at 0/3000060\n"
@@ -1564,7 +1564,7 @@ async fn test_rewind_failure_rebuilds_when_enabled() {
         "{result}"
     );
     assert!(!dir.join("PG_VERSION").exists(), "data directory emptied");
-    assert!(!dir.join(REWIND_HOLD_FILE).exists());
+    assert!(!state_of(&dir).join(REWIND_HOLD_FILE).exists());
     assert!(!ha.rewind_hold);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1581,7 +1581,7 @@ async fn test_successful_rewind_removes_marker_then_holds_on_start_failure() {
         matches!(result, CycleResult::Error(ref m) if m == HOLD_RESULT),
         "{result}"
     );
-    let hold = std::fs::read_to_string(dir.join(REWIND_HOLD_FILE)).expect("hold file");
+    let hold = std::fs::read_to_string(state_of(&dir).join(REWIND_HOLD_FILE)).expect("hold file");
     assert!(
         hold.starts_with("Starting PostgreSQL after pg_rewind failed"),
         "{hold}"

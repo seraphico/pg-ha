@@ -1414,7 +1414,7 @@ async fn test_override_is_ignored_while_another_node_may_campaign() {
         true,
     );
     std::fs::write(
-        dir.join(crate::timeline_files::ACCEPT_TIMELINE_LOSS_FILE),
+        state_of(&dir).join(crate::node_state::ACCEPT_TIMELINE_LOSS_FILE),
         "",
     )
     .unwrap();
@@ -1443,7 +1443,7 @@ async fn test_override_campaigns_and_records_a_new_generation_pending() {
     let dcs = Arc::new(MockDcs::new().with_timeline(3));
     let (mut ha, dir) = identity_test_ha("test_node", "d6-override", dcs.clone(), Some(true), true);
     std::fs::write(
-        dir.join(crate::timeline_files::ACCEPT_TIMELINE_LOSS_FILE),
+        state_of(&dir).join(crate::node_state::ACCEPT_TIMELINE_LOSS_FILE),
         "",
     )
     .unwrap();
@@ -1468,7 +1468,8 @@ async fn test_override_campaigns_and_records_a_new_generation_pending() {
     let p = r.pending.as_ref().unwrap();
     assert_eq!((p.base_timeline, p.generation), (1, 1));
     assert!(
-        dir.join(crate::timeline_files::ACCEPT_TIMELINE_LOSS_FILE)
+        state_of(&dir)
+            .join(crate::node_state::ACCEPT_TIMELINE_LOSS_FILE)
             .exists(),
         "kept until the override is recorded"
     );

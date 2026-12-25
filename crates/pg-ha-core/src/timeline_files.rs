@@ -9,9 +9,8 @@
 //! with the timeline it streams; a WAL segment named with a timeline means
 //! the node has WAL on it, not only its history file.
 //!
-//! Also the pg-ha files that belong to the data directory's history:
-//! `pg-ha.generation` (D6 generation) and `pg-ha.accept_timeline_loss`
-//! (operator override).
+//! Also the `pg-ha.generation` file that belongs to the data directory's
+//! history.
 
 use crate::cluster::HistoryEvidence;
 use std::io::Write;
@@ -21,10 +20,6 @@ use std::path::Path;
 /// data by pg_basebackup and pg_rewind, which is right: it describes the
 /// history, which the copy shares with its source.
 pub(crate) const GENERATION_FILE: &str = "pg-ha.generation";
-
-/// Operator override (D6): this node may campaign although it is not on the
-/// latest timeline, accepting the loss of the newer history.
-pub(crate) const ACCEPT_TIMELINE_LOSS_FILE: &str = "pg-ha.accept_timeline_loss";
 
 /// One line of a timeline history file: `parent` ended at `switchpoint`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -317,17 +312,6 @@ pub(crate) fn server_run(data_dir: &Path) -> Result<Option<String>, String> {
         return Err(format!("{}: unexpected content", path.display()));
     }
     Ok(Some(format!("pid={pid} start={start}")))
-}
-
-pub(crate) fn has_accept_timeline_loss(data_dir: &Path) -> bool {
-    std::fs::symlink_metadata(data_dir.join(ACCEPT_TIMELINE_LOSS_FILE)).is_ok_and(|m| m.is_file())
-}
-
-pub(crate) fn remove_accept_timeline_loss(data_dir: &Path) -> std::io::Result<()> {
-    match std::fs::remove_file(data_dir.join(ACCEPT_TIMELINE_LOSS_FILE)) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-        _ => Ok(()),
-    }
 }
 
 #[cfg(test)]
@@ -679,18 +663,6 @@ mod tests {
         );
         std::fs::write(dir.join("postmaster.pid"), "42\n").unwrap();
         assert!(server_run(&dir).is_err());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn accept_timeline_loss_file() {
-        let dir = temp_data_dir("accept");
-        assert!(!has_accept_timeline_loss(&dir));
-        std::fs::write(dir.join(ACCEPT_TIMELINE_LOSS_FILE), "").unwrap();
-        assert!(has_accept_timeline_loss(&dir));
-        remove_accept_timeline_loss(&dir).unwrap();
-        remove_accept_timeline_loss(&dir).unwrap();
-        assert!(!has_accept_timeline_loss(&dir));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -86,7 +86,7 @@ async fn test_switchover_without_candidate_removes_conninfo() {
     assert!(dir.join("standby.signal").exists());
     assert!(auto_conf(&dir).contains(SYNC_LINE));
     assert_eq!(ha.read_current_upstream(), None, "D3: no guessed upstream");
-    assert!(!dir.join("pg-ha.rewind_check").exists());
+    assert!(!state_of(&dir).join("pg-ha.rewind_check").exists());
     assert_eq!(ha.applied_sync_standby_names, None);
     assert!(ha.is_leader());
     assert_eq!(lock_held_by(&dcs).as_deref(), Some("node1"));
@@ -1163,7 +1163,7 @@ async fn test_start_refused_when_marker_cannot_be_written() {
         Arc::new(MockDcs::new()),
         Some(fake_pg_bin(FakeBin::ControldataInProduction)),
     );
-    std::fs::create_dir(dir.join(REWIND_CHECK_MARKER)).unwrap();
+    std::fs::create_dir(state_of(&dir).join(REWIND_CHECK_MARKER)).unwrap();
 
     let result = ha.handle_postgres_not_running().await;
 

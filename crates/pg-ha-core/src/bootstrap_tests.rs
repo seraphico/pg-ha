@@ -211,17 +211,15 @@ fn clone_test_config(label: &str) -> Config {
 }
 
 #[test]
-fn test_configure_clone_writes_standby_config_and_drops_copied_marker() {
+fn test_configure_clone_writes_standby_config() {
     let config = clone_test_config("clone-ok");
     let dir = config.postgresql.data_dir.clone();
     let sync = "synchronous_standby_names = 'FIRST 1 (node2)'";
-    std::fs::write(dir.join(standby_config::REWIND_CHECK_MARKER), "copied").unwrap();
     std::fs::write(dir.join("postgresql.auto.conf"), format!("{sync}\n")).unwrap();
 
     let source = make_member("node1", HashMap::new());
     assert_eq!(Bootstrap::configure_clone(&config, &source), Ok(()));
 
-    assert!(!dir.join(standby_config::REWIND_CHECK_MARKER).exists());
     assert!(dir.join("standby.signal").is_file());
     let auto_conf = std::fs::read_to_string(dir.join("postgresql.auto.conf")).unwrap();
     assert!(auto_conf.contains(sync), "{auto_conf}");

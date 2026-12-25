@@ -160,73 +160,6 @@ pub(crate) fn write_standby_config(
     fsync_dir(data_dir)
 }
 
-/// Rewind-check marker (D4): this node may hold WAL beyond a fork point and
-/// must be verified with pg_rewind before it follows a leader.
-pub(crate) const REWIND_CHECK_MARKER: &str = "pg-ha.rewind_check";
-
-/// Create PGDATA/pg-ha.rewind_check (content: reason + UTC time), fsync the
-/// file and the data directory. Idempotent (overwrites).
-pub(crate) fn create_rewind_check_marker(data_dir: &Path, reason: &str) -> std::io::Result<()> {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let mut file = File::create(data_dir.join(REWIND_CHECK_MARKER))?;
-    file.write_all(format!("reason: {reason}\ncreated: {}\n", format_utc(now)).as_bytes())?;
-    file.sync_all()?;
-    drop(file);
-    fsync_dir(data_dir)
-}
-
-/// Whether PGDATA/pg-ha.rewind_check exists as a regular file (a directory
-/// or symlink of that name does not count).
-pub(crate) fn has_rewind_check_marker(data_dir: &Path) -> bool {
-    std::fs::symlink_metadata(data_dir.join(REWIND_CHECK_MARKER)).is_ok_and(|m| m.is_file())
-}
-/// Remove pg-ha's own state files copied from another node by pg_basebackup
-/// (A16): they describe the source, not this node. A missing file is fine.
-pub(crate) fn remove_node_state_files(data_dir: &Path) -> std::io::Result<()> {
-    for name in [REWIND_CHECK_MARKER, REWIND_HOLD_FILE] {
-        match std::fs::remove_file(data_dir.join(name)) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
-/// Rewind hold file (D5): pg_rewind (or the start after it) failed and
-/// rebuilding is disabled, so the node stays stopped until the operator acts.
-pub(crate) const REWIND_HOLD_FILE: &str = "pg-ha.rewind_failed";
-
-/// Create PGDATA/pg-ha.rewind_failed (first line `<what> failed: <cause>`,
-/// then the UTC time), fsync the file and the data directory. Overwrites.
-pub(crate) fn write_rewind_hold(data_dir: &Path, what: &str, cause: &str) -> std::io::Result<()> {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let mut file = File::create(data_dir.join(REWIND_HOLD_FILE))?;
-    file.write_all(format!("{what} failed: {cause}\ncreated: {}\n", format_utc(now)).as_bytes())?;
-    file.sync_all()?;
-    drop(file);
-    fsync_dir(data_dir)
-}
-
-/// (what, cause) recorded in the hold file, if it is readable and has the
-/// format `write_rewind_hold` writes.
-pub(crate) fn read_rewind_hold(data_dir: &Path) -> Option<(String, String)> {
-    let content = std::fs::read_to_string(data_dir.join(REWIND_HOLD_FILE)).ok()?;
-    let (what, cause) = content.lines().next()?.split_once(" failed: ")?;
-    Some((what.trim().to_string(), cause.trim().to_string()))
-}
-
-/// Whether PGDATA/pg-ha.rewind_failed exists as a regular file (same rule as
-/// [`has_rewind_check_marker`]).
-pub(crate) fn has_rewind_hold(data_dir: &Path) -> bool {
-    std::fs::symlink_metadata(data_dir.join(REWIND_HOLD_FILE)).is_ok_and(|m| m.is_file())
-}
-
 /// One-line failure cause for the hold message, from a pg_rewind / pg_ctl
 /// error text. pg_rewind runs with --progress, so its stderr also holds
 /// progress lines: keep the `error:` / `fatal:` lines when there are any,
@@ -323,8 +256,16 @@ pub(crate) fn format_size(size: Option<DirSize>) -> String {
 /// The ERROR pg-ha logs while a node is held after a pg_rewind failure (D5):
 /// the cause, the node state, the operator actions and the rebuild cost.
 /// `what` is "pg_rewind" or "Starting PostgreSQL after pg_rewind".
-pub(crate) fn rewind_hold_message(what: &str, cause: &str, data_dir: &Path, size: &str) -> String {
+pub(crate) fn rewind_hold_message(
+    what: &str,
+    cause: &str,
+    data_dir: &Path,
+    state_dir: &Path,
+    size: &str,
+) -> String {
     let dir = data_dir.display();
+    let hold = state_dir.join(crate::node_state::REWIND_HOLD_FILE);
+    let hold = hold.display();
     format!(
         "{what} failed; PostgreSQL is stopped and its data directory is kept (pg-ha did not \
          delete or rebuild it). Cause: {cause}. Data directory: {dir} ({size}). pg-ha will not \
@@ -332,8 +273,8 @@ pub(crate) fn rewind_hold_message(what: &str, cause: &str, data_dir: &Path, size
          /reinitialize on this node to delete the local data and copy it again from the primary \
          with pg_basebackup (a full copy, about {size}); or set \
          postgresql.remove_data_directory_on_rewind_failure: true and restart pg-ha to let it \
-         rebuild automatically. If the cause was temporary, delete {dir}/{REWIND_HOLD_FILE} to \
-         let pg-ha retry pg_rewind once (no pg-ha restart needed)."
+         rebuild automatically. If the cause was temporary, delete {hold} to let pg-ha retry \
+         pg_rewind once (no pg-ha restart needed)."
     )
 }
 
@@ -758,112 +699,6 @@ mod tests {
     }
 
     #[test]
-    fn marker_is_created_and_fsynced() {
-        let dir = temp_data_dir("marker");
-        create_rewind_check_marker(&dir, "demoted after losing the leader lock").unwrap();
-        let content = std::fs::read_to_string(dir.join(REWIND_CHECK_MARKER)).unwrap();
-        assert!(
-            content.contains("reason: demoted after losing the leader lock\n"),
-            "{content}"
-        );
-        assert!(content.contains("created: "), "{content}");
-        // Idempotent: a second call overwrites.
-        create_rewind_check_marker(&dir, "second").unwrap();
-        let content = std::fs::read_to_string(dir.join(REWIND_CHECK_MARKER)).unwrap();
-        assert!(content.starts_with("reason: second\n"), "{content}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn marker_fails_for_missing_dir() {
-        let dir =
-            std::env::temp_dir().join(format!("pg-ha-sc-marker-missing-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        assert!(create_rewind_check_marker(&dir, "x").is_err());
-        assert!(!dir.exists(), "nothing may be created");
-    }
-
-    #[test]
-    fn marker_check_requires_a_regular_file() {
-        let dir = temp_data_dir("marker-check");
-        assert!(!has_rewind_check_marker(&dir));
-        create_rewind_check_marker(&dir, "x").unwrap();
-        assert!(has_rewind_check_marker(&dir));
-        std::fs::remove_file(dir.join(REWIND_CHECK_MARKER)).unwrap();
-        std::fs::create_dir(dir.join(REWIND_CHECK_MARKER)).unwrap();
-        assert!(
-            !has_rewind_check_marker(&dir),
-            "a directory is not a marker"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn remove_node_state_files_drops_copied_marker() {
-        let dir = temp_data_dir("state-files");
-        create_rewind_check_marker(&dir, "copied from the clone source").unwrap();
-        remove_node_state_files(&dir).unwrap();
-        assert!(!dir.join(REWIND_CHECK_MARKER).exists());
-        // Nothing to remove is not an error.
-        remove_node_state_files(&dir).unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn remove_node_state_files_drops_copied_hold_file() {
-        let dir = temp_data_dir("state-files-hold");
-        write_rewind_hold(&dir, "pg_rewind", "copied").unwrap();
-        create_rewind_check_marker(&dir, "copied").unwrap();
-        remove_node_state_files(&dir).unwrap();
-        assert!(!dir.join(REWIND_HOLD_FILE).exists());
-        assert!(!dir.join(REWIND_CHECK_MARKER).exists());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn rewind_hold_write_read_exists() {
-        let dir = temp_data_dir("hold");
-        assert!(!has_rewind_hold(&dir));
-        assert_eq!(read_rewind_hold(&dir), None);
-        write_rewind_hold(&dir, "pg_rewind", "pg_rewind: error: WAL gone").unwrap();
-        assert!(has_rewind_hold(&dir));
-        let content = std::fs::read_to_string(dir.join(REWIND_HOLD_FILE)).unwrap();
-        assert!(
-            content.starts_with("pg_rewind failed: pg_rewind: error: WAL gone\ncreated: "),
-            "{content}"
-        );
-        assert_eq!(
-            read_rewind_hold(&dir),
-            Some((
-                "pg_rewind".to_string(),
-                "pg_rewind: error: WAL gone".to_string()
-            ))
-        );
-        write_rewind_hold(&dir, "Starting PostgreSQL after pg_rewind", "x").unwrap();
-        assert_eq!(
-            read_rewind_hold(&dir),
-            Some((
-                "Starting PostgreSQL after pg_rewind".to_string(),
-                "x".to_string()
-            ))
-        );
-        // A file in another format: present, but no recorded cause.
-        std::fs::write(dir.join(REWIND_HOLD_FILE), "operator note\n").unwrap();
-        assert!(has_rewind_hold(&dir));
-        assert_eq!(read_rewind_hold(&dir), None);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn rewind_hold_requires_a_regular_file() {
-        let dir = temp_data_dir("hold-dir");
-        std::fs::create_dir(dir.join(REWIND_HOLD_FILE)).unwrap();
-        assert!(!has_rewind_hold(&dir), "a directory is not a hold file");
-        assert!(write_rewind_hold(&dir, "pg_rewind", "x").is_err());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn failure_cause_table() {
         let table = [
             (
@@ -968,7 +803,14 @@ mod tests {
     #[test]
     fn rewind_hold_message_states_cause_state_actions_and_cost() {
         let dir = Path::new("/var/lib/postgresql/16/data");
-        let msg = rewind_hold_message("pg_rewind", "pg_rewind: error: WAL gone", dir, "412.0 GiB");
+        let state = Path::new("/var/lib/pg-ha/state");
+        let msg = rewind_hold_message(
+            "pg_rewind",
+            "pg_rewind: error: WAL gone",
+            dir,
+            state,
+            "412.0 GiB",
+        );
         assert_eq!(
             msg,
             "pg_rewind failed; PostgreSQL is stopped and its data directory is kept (pg-ha did \
@@ -979,7 +821,7 @@ mod tests {
              (a full copy, about 412.0 GiB); or set \
              postgresql.remove_data_directory_on_rewind_failure: true and restart pg-ha to let \
              it rebuild automatically. If the cause was temporary, delete \
-             /var/lib/postgresql/16/data/pg-ha.rewind_failed to let pg-ha retry pg_rewind once \
+             /var/lib/pg-ha/state/pg-ha.rewind_failed to let pg-ha retry pg_rewind once \
              (no pg-ha restart needed)."
         );
     }

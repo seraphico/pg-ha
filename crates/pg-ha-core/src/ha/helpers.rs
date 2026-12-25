@@ -4,6 +4,7 @@
 use tracing::{error, info, warn};
 
 use crate::error::Result;
+use crate::node_state;
 use crate::standby_config;
 use crate::timeline_files;
 
@@ -113,10 +114,10 @@ impl Ha {
                 Some(s) => format!("pg_controldata reports '{s}' (last ran as a primary)"),
                 None => "pg_controldata could not be read".to_string(),
             };
-            let data_dir = self.config.postgresql.data_dir.clone();
+            let state_dir = self.config.state_dir();
             let marker_reason = reason.clone();
             tokio::task::spawn_blocking(move || {
-                standby_config::create_rewind_check_marker(&data_dir, &marker_reason)
+                node_state::create_rewind_check_marker(&state_dir, &marker_reason)
             })
             .await
             .map_err(std::io::Error::other)??;
@@ -125,10 +126,10 @@ impl Ha {
             // A standby whose replayed WAL left its timeline
             // after the newest timeline on disk branched off it.
             let reason = format!("standby forked off the newest timeline: {fork}");
-            let data_dir = self.config.postgresql.data_dir.clone();
+            let state_dir = self.config.state_dir();
             let marker_reason = reason.clone();
             tokio::task::spawn_blocking(move || {
-                standby_config::create_rewind_check_marker(&data_dir, &marker_reason)
+                node_state::create_rewind_check_marker(&state_dir, &marker_reason)
             })
             .await
             .map_err(std::io::Error::other)??;
@@ -170,9 +171,9 @@ impl Ha {
     ) -> std::io::Result<()> {
         let mut first_error = None;
         if let Some(reason) = rewind_check_reason {
-            let data_dir = self.config.postgresql.data_dir.clone();
+            let state_dir = self.config.state_dir();
             let created = tokio::task::spawn_blocking(move || {
-                standby_config::create_rewind_check_marker(&data_dir, reason)
+                node_state::create_rewind_check_marker(&state_dir, reason)
             })
             .await
             .map_err(std::io::Error::other)
@@ -705,17 +706,16 @@ impl Ha {
     /// source of truth; the in-memory flag only covers a failed file write.
     /// Notices an operator deleting the file and clears the in-memory state.
     pub(super) fn refresh_rewind_hold(&mut self) -> bool {
-        let data_dir = &self.config.postgresql.data_dir;
+        let state_dir = self.config.state_dir();
         let (held, operator_removed) = identity::rewind_hold_state(
-            standby_config::has_rewind_hold(data_dir),
+            node_state::has_rewind_hold(&state_dir, &self.config.postgresql.data_dir),
             self.rewind_hold,
             self.rewind_hold_persisted,
         );
         if operator_removed {
             info!(
-                "Rewind hold file {}/{} was removed; pg-ha will retry pg_rewind",
-                data_dir.display(),
-                standby_config::REWIND_HOLD_FILE
+                "Rewind hold file {} was removed; pg-ha will retry pg_rewind",
+                state_dir.join(node_state::REWIND_HOLD_FILE).display()
             );
             self.clear_rewind_hold();
         }
@@ -734,10 +734,10 @@ impl Ha {
     pub(super) async fn enter_rewind_hold(&mut self, what: &str, cause: &str) -> CycleResult {
         let cause = standby_config::failure_cause(cause);
         self.rewind_hold = true;
-        let data_dir = self.config.postgresql.data_dir.clone();
-        let (dir, file_what, file_cause) = (data_dir.clone(), what.to_string(), cause.clone());
+        let state_dir = self.config.state_dir();
+        let (dir, file_what, file_cause) = (state_dir.clone(), what.to_string(), cause.clone());
         let written = tokio::task::spawn_blocking(move || {
-            standby_config::write_rewind_hold(&dir, &file_what, &file_cause)
+            node_state::write_rewind_hold(&dir, &file_what, &file_cause)
         })
         .await
         .map_err(std::io::Error::other)
@@ -746,9 +746,8 @@ impl Ha {
             Ok(()) => self.rewind_hold_persisted = true,
             Err(e) => {
                 error!(
-                    "Could not write {}/{} ({e}); the hold lasts until pg-ha restarts",
-                    data_dir.display(),
-                    standby_config::REWIND_HOLD_FILE
+                    "Could not write {} ({e}); the hold lasts until pg-ha restarts",
+                    state_dir.join(node_state::REWIND_HOLD_FILE).display()
                 );
                 self.rewind_hold_persisted = false;
             }
@@ -774,7 +773,7 @@ impl Ha {
             .rewind_hold_logged_at
             .is_none_or(|at| at.elapsed() >= super::REWIND_HOLD_LOG_INTERVAL);
         if due {
-            let (what, cause) = standby_config::read_rewind_hold(&self.config.postgresql.data_dir)
+            let (what, cause) = node_state::read_rewind_hold(&self.config.state_dir())
                 .unwrap_or_else(|| {
                     (
                         "pg_rewind".to_string(),
@@ -804,6 +803,7 @@ impl Ha {
                 what,
                 cause,
                 &data_dir,
+                &self.config.state_dir(),
                 &standby_config::format_size(size)
             )
         );
@@ -1112,9 +1112,7 @@ impl Ha {
                 // behind the recorded timeline.
                 let granted = matches!(why, lineage::Ineligible::Behind { .. })
                     && self.recovery_in_force().is_some_and(|r| r.timeline_loss);
-                if !granted
-                    && !timeline_files::has_accept_timeline_loss(&self.config.postgresql.data_dir)
-                {
+                if !granted && !node_state::has_accept_timeline_loss(&self.config.state_dir()) {
                     return OwnEligibility::Ineligible(why);
                 }
                 // The override only applies when nobody else may campaign.
@@ -1134,6 +1132,18 @@ impl Ha {
         }
     }
 
+    /// Delete the contents of PGDATA for a reinitialize or a rebuild. This
+    /// node's own state files go first (they describe the data about to
+    /// vanish), then the data: a crash in between leaves data without state,
+    /// never state without data. When the state files cannot be removed,
+    /// PGDATA is left as it is.
+    pub(super) fn wipe_data_directory(&self) -> std::result::Result<(), String> {
+        node_state::clear_state_files(&self.config.state_dir())
+            .map_err(|e| format!("could not remove this node's state files: {e}"))?;
+        self.postgresql
+            .remove_data_directory()
+            .map_err(|e| e.to_string())
+    }
     /// Generation of the local data directory.
     pub(super) fn local_generation(&self) -> std::result::Result<u64, String> {
         timeline_files::read_generation(&self.config.postgresql.data_dir)
@@ -1148,7 +1158,7 @@ impl Ha {
             .exists()
     }
 
-    /// Whether the rewind-check marker (PGDATA/pg-ha.rewind_check) exists (D4).
+    /// Whether the rewind-check marker (`<state_dir>/pg-ha.rewind_check`) exists.
     /// Before a standby start: [`timeline_files::local_fork`]
     /// with pg_control's minimum recovery point as the replayed position.
     /// Any read error gives None (no marker, today's behaviour), logged.
@@ -1218,8 +1228,9 @@ impl Ha {
         };
         let reason = format!("standby forked off the newest timeline: {fork}");
         let marker_reason = reason.clone();
+        let state_dir = self.config.state_dir();
         let created = tokio::task::spawn_blocking(move || {
-            standby_config::create_rewind_check_marker(&data_dir, &marker_reason)
+            node_state::create_rewind_check_marker(&state_dir, &marker_reason)
         })
         .await
         .map_err(std::io::Error::other)
@@ -1257,7 +1268,10 @@ impl Ha {
     }
 
     pub(super) fn has_rewind_check_marker(&self) -> bool {
-        standby_config::has_rewind_check_marker(&self.config.postgresql.data_dir)
+        node_state::has_rewind_check_marker(
+            &self.config.state_dir(),
+            &self.config.postgresql.data_dir,
+        )
     }
 
     /// Log a D6 problem at ERROR once per distinct message (it repeats every
@@ -1378,7 +1392,7 @@ impl Ha {
                 "Promoting on the operator's {} although {why}: the newer history is abandoned \
                  and the cluster moves to history generation {}; every other node must be \
                  reinitialized",
-                timeline_files::ACCEPT_TIMELINE_LOSS_FILE,
+                node_state::ACCEPT_TIMELINE_LOSS_FILE,
                 pending.generation
             );
         }
@@ -1476,18 +1490,18 @@ impl Ha {
 
     /// The override was recorded: the operator's file has done its job.
     fn finish_override(&mut self) {
-        let data_dir = &self.config.postgresql.data_dir;
-        if !timeline_files::has_accept_timeline_loss(data_dir) {
+        let state_dir = self.config.state_dir();
+        if !node_state::has_accept_timeline_loss(&state_dir) {
             return;
         }
-        match timeline_files::remove_accept_timeline_loss(data_dir) {
+        match node_state::remove_accept_timeline_loss(&state_dir) {
             Ok(()) => info!(
                 "Removed {}: this primary's timeline is recorded as the latest",
-                timeline_files::ACCEPT_TIMELINE_LOSS_FILE
+                node_state::ACCEPT_TIMELINE_LOSS_FILE
             ),
             Err(e) => warn!(
                 "Could not remove {}: {e}",
-                timeline_files::ACCEPT_TIMELINE_LOSS_FILE
+                node_state::ACCEPT_TIMELINE_LOSS_FILE
             ),
         }
     }

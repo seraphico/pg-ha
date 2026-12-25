@@ -453,10 +453,9 @@ impl Ha {
         }
 
         // Step 3: the rewind check is done (also for "no rewind required").
-        // Files pg_rewind copied from the source are dropped with it (A16).
-        let data_dir = self.config.postgresql.data_dir.clone();
+        let state_dir = self.config.state_dir();
         let removed = tokio::task::spawn_blocking(move || {
-            crate::standby_config::remove_node_state_files(&data_dir)
+            crate::node_state::clear_rewind_markers(&state_dir)
         })
         .await
         .map_err(std::io::Error::other)
@@ -530,7 +529,7 @@ impl Ha {
         failed: &str,
         e: &crate::error::Error,
     ) -> CycleResult {
-        if let Err(re) = self.postgresql.remove_data_directory() {
+        if let Err(re) = self.wipe_data_directory() {
             error!("Failed to remove data directory for fresh clone: {re}");
             return CycleResult::Error(format!("Rejoin failed: {failed}={e}, cleanup={re}"));
         }
@@ -538,17 +537,6 @@ impl Ha {
             return CycleResult::Error(format!("Rejoin failed: {failed}={e}, basebackup={be}"));
         }
         info!("pg_basebackup fallback succeeded");
-        // The clone carries the source's pg-ha state files (A16).
-        let data_dir = self.config.postgresql.data_dir.clone();
-        let removed = tokio::task::spawn_blocking(move || {
-            crate::standby_config::remove_node_state_files(&data_dir)
-        })
-        .await
-        .map_err(std::io::Error::other)
-        .and_then(|r| r);
-        if let Err(re) = removed {
-            warn!("Could not remove pg-ha state files copied by pg_basebackup: {re}");
-        }
         self.clear_rewind_hold();
 
         if let Err(e) = self.write_standby_config(Some(leader_connstr)).await {
