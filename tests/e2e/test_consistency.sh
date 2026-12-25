@@ -171,7 +171,13 @@ if [ -n "$NEW_PRIMARY" ]; then
     case "$node" in
       pg-ha-node1) R_PORT=8008 ;; pg-ha-node2) R_PORT=8009 ;; pg-ha-node3) R_PORT=8010 ;;
     esac
-    R_RECOVERY=$(psql_node "$node" "SELECT pg_is_in_recovery()")
+    # the replica may still be reconnecting to the new primary: retry the read briefly
+    R_RECOVERY=""
+    for _try in 1 2 3 4 5 6 7 8 9 10 11 12; do
+      R_RECOVERY=$(psql_node "$node" "SELECT pg_is_in_recovery()")
+      [ -n "$R_RECOVERY" ] && break
+      sleep 5
+    done
     R_HA_ROLE=$(curl "${CURL_OPTS[@]}" $SCHEME://localhost:$R_PORT/node | jq -r '.role')
     check "$R_RECOVERY" "t" "$node: PG in-recovery"
     check "$R_HA_ROLE" "replica" "$node: HA role = replica"
