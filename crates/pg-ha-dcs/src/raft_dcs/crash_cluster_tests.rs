@@ -225,6 +225,25 @@ impl Cluster {
         }
     }
 
+    /// Node `i`'s Raft core is alive and its applied index reaches `index`.
+    /// The store files alone cannot show this: a dead core leaves them as is.
+    async fn assert_core_reaches(&self, i: usize, index: u64) {
+        let raft = self.nodes[i].dcs().raft().clone();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let alive = raft.with_raft_state(|_| ()).await.is_ok();
+            let applied = raft.metrics().borrow().last_applied.map(|l| l.index);
+            if alive && applied >= Some(index) {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "node{} Raft core: alive={alive}, last_applied={applied:?}, want >= {index}",
+                self.nodes[i].id
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
     async fn stop_all(&mut self) {
         for n in &mut self.nodes {
             n.stop().await;
@@ -423,6 +442,13 @@ async fn lagging_follower_crash_during_snapshot_install() {
     c.wait_crashed(f).await;
     c.nodes[f].stop().await;
     c.nodes[f].restart().await;
+    // The restarted follower's Raft core must be running and catch up to the
+    // snapshot, then keep replicating new writes.
+    c.assert_core_reaches(f, upto).await;
+    c.write(l, "after-restart", "v").await;
+    let last = c.nodes[l].dcs().raft().metrics().borrow().last_applied;
+    c.assert_core_reaches(f, last.expect("leader applied").index)
+        .await;
     c.assert_converged().await;
     // Premise: the follower was caught up by a snapshot (installing one purges
     // its old log), not by replaying the leader's log.
