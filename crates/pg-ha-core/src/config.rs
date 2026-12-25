@@ -121,6 +121,15 @@ pub struct Config {
 
     /// Raft DCS configuration
     pub raft: RaftConfig,
+    /// Directory for pg-ha's own per-node files (rewind markers, the history
+    /// generation, the operator override). Must be absolute, outside the
+    /// PostgreSQL data directory and the Raft directory, owned by the user
+    /// pg-ha runs as (mode 0700, set at startup). Default: `state` next to
+    /// `raft.data_dir` (`/var/lib/pg-ha/state` when the Raft directory is
+    /// `/var/lib/pg-ha/raft`). Use [`Config::state_dir`] for the effective
+    /// value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_dir: Option<PathBuf>,
 
     /// Proxy configuration (replaces HAProxy)
     pub proxy: ProxyConfig,
@@ -544,6 +553,8 @@ fn default_failover_priority() -> u32 {
 
 /// Environment variable prefix for configuration overrides
 const ENV_PREFIX: &str = "PG_HA_";
+/// Directory name of the default state directory, next to `raft.data_dir`.
+const DEFAULT_STATE_DIR_NAME: &str = "state";
 
 impl Config {
     /// Load configuration from a YAML file
@@ -687,6 +698,7 @@ impl Config {
                 "raft.data_dir is required: the node id and the Raft state are stored there".into(),
             ));
         }
+        self.check_state_dir()?;
         if self.raft.partner_addrs.is_empty() {
             return Err(crate::Error::Config(
                 "raft.partner_addrs must contain at least one peer address".into(),
@@ -731,6 +743,56 @@ impl Config {
         Ok(())
     }
 
+    /// The effective state directory: `state_dir` when set, otherwise `state`
+    /// in the parent of `raft.data_dir`. A relative result (no `state_dir`
+    /// and a Raft directory without a parent) is rejected by `validate`.
+    pub fn state_dir(&self) -> PathBuf {
+        if let Some(dir) = &self.state_dir {
+            return dir.clone();
+        }
+        let raft_dir = self.raft.data_dir.as_deref().unwrap_or(Path::new(""));
+        raft_dir
+            .parent()
+            .unwrap_or(Path::new(""))
+            .join(DEFAULT_STATE_DIR_NAME)
+    }
+    /// The state directory must be absolute and must not overlap the
+    /// PostgreSQL data directory (pg-ha's files must not touch the database,
+    /// and a wipe of one must not take the other) or the Raft directory (Raft
+    /// refuses a directory that holds foreign state).
+    fn check_state_dir(&self) -> crate::Result<()> {
+        let dir = self.state_dir();
+        let source = if self.state_dir.is_some() {
+            "state_dir"
+        } else {
+            "the default state_dir (the directory 'state' next to raft.data_dir; set state_dir to choose another)"
+        };
+        if !dir.is_absolute() {
+            return Err(crate::Error::Config(format!(
+                "{source} {} must be an absolute path",
+                dir.display()
+            )));
+        }
+        let overlaps = |other: &Path| dir.starts_with(other) || other.starts_with(&dir);
+        if overlaps(&self.postgresql.data_dir) {
+            return Err(crate::Error::Config(format!(
+                "{source} {} must not be inside or contain postgresql.data_dir {}: pg-ha's own \
+                 files must stay out of the database directory",
+                dir.display(),
+                self.postgresql.data_dir.display()
+            )));
+        }
+        if let Some(raft_dir) = &self.raft.data_dir
+            && overlaps(raft_dir)
+        {
+            return Err(crate::Error::Config(format!(
+                "{source} {} must not be inside, equal to or contain raft.data_dir {}",
+                dir.display(),
+                raft_dir.display()
+            )));
+        }
+        Ok(())
+    }
     /// The static values the leader lease depends on.
     pub fn lease_timing(&self) -> LeaseTiming {
         LeaseTiming {
@@ -796,6 +858,7 @@ impl Config {
                 }),
                 allow_insecure_raft: false,
             },
+            state_dir: None,
             proxy: ProxyConfig {
                 rw_listen: "0.0.0.0".to_string(),
                 rw_port: 6432,

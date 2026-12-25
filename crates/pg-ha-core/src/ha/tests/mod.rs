@@ -548,6 +548,7 @@ fn test_config(name: &str) -> Config {
             tls: None,
             allow_insecure_raft: true,
         },
+        state_dir: Some(PathBuf::from("/tmp/pg-ha-test-nonexist-state")),
         proxy: ProxyConfig {
             rw_listen: "0.0.0.0".to_string(),
             rw_port: 6432,

@@ -338,7 +338,7 @@ pub(crate) fn rewind_hold_message(what: &str, cause: &str, data_dir: &Path, size
 }
 
 /// Unix seconds as `YYYY-MM-DDTHH:MM:SSZ` (proleptic Gregorian, UTC).
-fn format_utc(unix_secs: u64) -> String {
+pub(crate) fn format_utc(unix_secs: u64) -> String {
     let days = (unix_secs / 86_400) as i64;
     let rem = unix_secs % 86_400;
     // Days since 1970-01-01 to civil date (H. Hinnant's algorithm).
