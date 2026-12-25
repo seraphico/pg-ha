@@ -60,6 +60,7 @@ services:
       - "6439:6433"
     volumes:
       - join4-raft:/var/lib/pg-ha/raft
+      - join4-state:/var/lib/pg-ha/state
       - join4-pgdata:/var/lib/postgresql/data
       - ./docker/tls:/etc/pg-ha/tls:ro
   join5:
@@ -77,6 +78,7 @@ services:
       - "6441:6433"
     volumes:
       - join5-raft:/var/lib/pg-ha/raft
+      - join5-state:/var/lib/pg-ha/state
       - join5-pgdata:/var/lib/postgresql/data
       - ./docker/tls:/etc/pg-ha/tls:ro
   join6:
@@ -94,6 +96,7 @@ services:
       - "6443:6433"
     volumes:
       - join6-raft:/var/lib/pg-ha/raft
+      - join6-state:/var/lib/pg-ha/state
       - join6-pgdata:/var/lib/postgresql/data
       - ./docker/tls:/etc/pg-ha/tls:ro
 networks:
@@ -104,13 +107,19 @@ networks:
 volumes:
   join4-raft:
     name: ${MEMBERSHIP_CPFX:-pg-ha-node}4-raft
+  join4-state:
+    name: ${MEMBERSHIP_CPFX:-pg-ha-node}4-state
   join4-pgdata:
     name: ${MEMBERSHIP_CPFX:-pg-ha-node}4-pgdata
   join5-raft:
     name: ${MEMBERSHIP_CPFX:-pg-ha-node}5-raft
+  join5-state:
+    name: ${MEMBERSHIP_CPFX:-pg-ha-node}5-state
   join5-pgdata:
     name: ${MEMBERSHIP_CPFX:-pg-ha-node}5-pgdata
   join6-raft:
     name: ${MEMBERSHIP_CPFX:-pg-ha-node}6-raft
+  join6-state:
+    name: ${MEMBERSHIP_CPFX:-pg-ha-node}6-state
   join6-pgdata:
     name: ${MEMBERSHIP_CPFX:-pg-ha-node}6-pgdata

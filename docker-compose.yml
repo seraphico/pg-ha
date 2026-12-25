@@ -44,6 +44,7 @@ services:
       - "6433:6433"   # Proxy RO
     volumes:
       - node1-raft:/var/lib/pg-ha/raft
+      - node1-state:/var/lib/pg-ha/state
       - node1-pgdata:/var/lib/postgresql/data
       - ./docker/tls:/etc/pg-ha/tls:ro
     networks:
@@ -84,6 +85,7 @@ services:
       - "6435:6433"
     volumes:
       - node2-raft:/var/lib/pg-ha/raft
+      - node2-state:/var/lib/pg-ha/state
       - node2-pgdata:/var/lib/postgresql/data
       - ./docker/tls:/etc/pg-ha/tls:ro
     networks:
@@ -124,6 +126,7 @@ services:
       - "6437:6433"
     volumes:
       - node3-raft:/var/lib/pg-ha/raft
+      - node3-state:/var/lib/pg-ha/state
       - node3-pgdata:/var/lib/postgresql/data
       - ./docker/tls:/etc/pg-ha/tls:ro
     networks:
@@ -137,6 +140,9 @@ volumes:
   node1-raft:
   node2-raft:
   node3-raft:
+  node1-state:
+  node2-state:
+  node3-state:
   node1-pgdata:
   node2-pgdata:
   node3-pgdata:

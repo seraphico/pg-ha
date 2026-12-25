@@ -67,6 +67,14 @@ fi
 RAFT_DATA_DIR="/var/lib/pg-ha/raft"
 mkdir -p "$RAFT_DATA_DIR"
 chown postgres:postgres "$RAFT_DATA_DIR"
+# pg-ha's own per-node files (rewind markers, history generation) live in the
+# state directory, never in PGDATA. Keep it on its own volume so it survives
+# container recreation; owned by the pg-ha user, mode 0700 (pg-ha refuses to
+# start otherwise).
+STATE_DIR=${PG_HA_STATE_DIR:-/var/lib/pg-ha/state}
+mkdir -p "$STATE_DIR"
+chown postgres:postgres "$STATE_DIR"
+chmod 0700 "$STATE_DIR"
 
 # Node tags (optional). Nothing is rendered unless a PG_HA_TAG_* variable is
 # set, so the generated config is unchanged by default. Keys match the `tags:`
@@ -110,6 +118,7 @@ cat > /etc/pg-ha.yml << EOF
 name: ${NODE_NAME}
 scope: ${SCOPE}
 namespace: service
+state_dir: "${STATE_DIR}"
 loop_wait: ${LOOP_WAIT}
 ttl: ${TTL}
 retry_timeout: ${RETRY_TIMEOUT}
