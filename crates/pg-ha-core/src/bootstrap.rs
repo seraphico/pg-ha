@@ -194,7 +194,7 @@ impl<'a> Bootstrap<'a> {
     /// history generation of the data it copied (`source_generation`), then
     /// write standby.signal and primary_conninfo (other postgresql.auto.conf
     /// lines are kept). A source conn_url without `host=` is an error: the
-    /// clone would have no upstream (A26).
+    /// clone would have no upstream.
     fn configure_clone(
         config: &Config,
         source: &Member,

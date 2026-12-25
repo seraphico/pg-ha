@@ -106,8 +106,15 @@ pub fn prepare_state_dir(dir: &Path) -> Result<(), String> {
 }
 
 /// Whether PGDATA holds a database: `global/pg_control` exists as a file.
+/// Only a missing file (or missing parent) means "no database"; any other
+/// error (for example permission denied) counts as "has a database", so a
+/// marker or hold is not ignored because of an I/O problem.
 pub(crate) fn has_database(data_dir: &Path) -> bool {
-    std::fs::metadata(data_dir.join("global").join("pg_control")).is_ok_and(|m| m.is_file())
+    use std::io::ErrorKind;
+    match std::fs::metadata(data_dir.join("global").join("pg_control")) {
+        Ok(m) => m.is_file(),
+        Err(e) => !matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory),
+    }
 }
 
 /// System identifier of the database in `data_dir`: the first 8 bytes of
@@ -1122,6 +1129,24 @@ mod tests {
         cleanup(&[&state, &data]);
     }
 
+    #[test]
+    fn an_unreadable_pg_control_path_still_counts_as_a_database() {
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root ignores the missing permission
+        }
+        let data = temp("hasdb-eacces");
+        std::fs::create_dir_all(data.join("global")).unwrap();
+        std::fs::write(data.join("global").join("pg_control"), [0u8; 8]).unwrap();
+        assert!(has_database(&data));
+        std::fs::set_permissions(data.join("global"), std::fs::Permissions::from_mode(0o000))
+            .unwrap();
+        assert!(has_database(&data), "permission error is not 'no database'");
+        std::fs::set_permissions(data.join("global"), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+        std::fs::remove_file(data.join("global").join("pg_control")).unwrap();
+        assert!(!has_database(&data));
+        cleanup(&[&data]);
+    }
     #[test]
     fn adoption_leaves_a_data_directory_without_a_database_alone() {
         let state = temp("adopt-nodb-state");
