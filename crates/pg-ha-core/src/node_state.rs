@@ -354,6 +354,134 @@ pub(crate) fn write_generation(
     result
 }
 
+/// What `adopt_legacy_files` did with one legacy file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Adopted {
+    /// Copied into the state directory; the PGDATA copy is gone.
+    Copied(String),
+    /// The state directory already had the file (and, for the generation, a
+    /// number at least as high); the PGDATA copy is gone.
+    KeptExisting(String),
+    /// Only a leftover temp file; deleted.
+    Discarded(String),
+}
+
+/// Files older pg-ha versions kept in PGDATA, in the order they are adopted.
+const LEGACY_COPIED_FILES: [&str; 3] = [
+    REWIND_CHECK_MARKER,
+    REWIND_HOLD_FILE,
+    ACCEPT_TIMELINE_LOSS_FILE,
+];
+
+/// Move the files older pg-ha versions kept in PGDATA into `state_dir`. Run
+/// once at startup, before anything reads state. Idempotent, and safe to
+/// interrupt at any point:
+///
+/// 1. the content goes to a temp file in `state_dir`, is fsynced and renamed,
+///    and `state_dir` is fsynced;
+/// 2. only then the PGDATA copy is deleted and PGDATA is fsynced.
+///
+/// Until step 2 completes both copies exist, and the next start repeats the
+/// work; there is no moment with neither. When both exist, the state
+/// directory wins; for the generation the larger number wins (never lower
+/// it), and a state file that describes another database does not count. The
+/// generation is bound to the system identifier of PGDATA's database. A
+/// PGDATA without a database has nothing to adopt and is left alone. A legacy
+/// file that cannot be adopted (unparseable generation, I/O error) is an
+/// error and stays where it is: pg-ha must not start with state it cannot
+/// place.
+pub fn adopt_legacy_files(state_dir: &Path, data_dir: &Path) -> Result<Vec<Adopted>, String> {
+    let Some(id) = system_identifier(data_dir)? else {
+        return Ok(Vec::new());
+    };
+    let mut done = Vec::new();
+    for name in LEGACY_COPIED_FILES {
+        let legacy = data_dir.join(name);
+        if !is_file(&legacy) {
+            continue;
+        }
+        let kept = is_file(&state_dir.join(name));
+        if !kept {
+            let content = std::fs::read_to_string(&legacy)
+                .map_err(|e| format!("cannot read {}: {e}", legacy.display()))?;
+            install(state_dir, name, &content)?;
+        }
+        remove_legacy(&legacy, data_dir)?;
+        done.push(if kept {
+            Adopted::KeptExisting(name.into())
+        } else {
+            Adopted::Copied(name.into())
+        });
+    }
+    let legacy = data_dir.join(GENERATION_FILE);
+    if is_file(&legacy) {
+        let text = std::fs::read_to_string(&legacy)
+            .map_err(|e| format!("cannot read {}: {e}", legacy.display()))?;
+        let (legacy_generation, _) =
+            parse_generation(&text).ok_or_else(|| format!("{}: not a number", legacy.display()))?;
+        let existing = state_dir.join(GENERATION_FILE);
+        let current = match std::fs::read_to_string(&existing) {
+            Ok(t) => {
+                let (n, bound) = parse_generation(&t)
+                    .ok_or_else(|| format!("{}: not a number", existing.display()))?;
+                // A file bound to another database says nothing about this one.
+                (bound == Some(id)).then_some(n)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(format!("cannot read {}: {e}", existing.display())),
+        };
+        match current {
+            Some(n) if n >= legacy_generation => {
+                done.push(Adopted::KeptExisting(GENERATION_FILE.into()));
+            }
+            _ => {
+                install(
+                    state_dir,
+                    GENERATION_FILE,
+                    &generation_content(legacy_generation, id),
+                )?;
+                done.push(Adopted::Copied(GENERATION_FILE.into()));
+            }
+        }
+        remove_legacy(&legacy, data_dir)?;
+    }
+    let tmp = data_dir.join(GENERATION_TMP_FILE);
+    if is_file(&tmp) {
+        remove_legacy(&tmp, data_dir)?;
+        done.push(Adopted::Discarded(GENERATION_TMP_FILE.into()));
+    }
+    Ok(done)
+}
+
+/// Durably put `content` at `state_dir/name`: temp file, fsync, rename, fsync
+/// the directory.
+fn install(state_dir: &Path, name: &str, content: &str) -> Result<(), String> {
+    let tmp = state_dir.join(format!("{name}.adopt.tmp"));
+    let result = (|| {
+        let mut file = create_private(&tmp)?;
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, state_dir.join(name))?;
+        fsync_dir(state_dir)
+    })();
+    if let Err(e) = result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!(
+            "cannot copy {name} into state_dir {}: {e}",
+            state_dir.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Delete a legacy file in PGDATA and fsync PGDATA.
+fn remove_legacy(path: &Path, data_dir: &Path) -> Result<(), String> {
+    std::fs::remove_file(path)
+        .and_then(|()| fsync_dir(data_dir))
+        .map_err(|e| format!("cannot remove the old copy {}: {e}", path.display()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -754,5 +882,308 @@ mod tests {
         assert_eq!(read_generation(&state, &data), Ok(2));
         let _ = std::fs::remove_dir_all(&state);
         let _ = std::fs::remove_dir_all(&data);
+    }
+
+    // ─── adoption of legacy files ───
+
+    const DB: u64 = 4242;
+
+    fn adoption_dirs(label: &str) -> (PathBuf, PathBuf) {
+        (
+            temp(&format!("adopt-{label}-state")),
+            data_dir_of_database(&format!("adopt-{label}-data"), DB),
+        )
+    }
+
+    fn cleanup(dirs: &[&PathBuf]) {
+        for d in dirs {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    /// The state-dir generation file for table rows: `bound` is the identifier
+    /// line (None: no line).
+    fn put_state_generation(state: &Path, n: u64, bound: Option<u64>) {
+        let content = match bound {
+            Some(id) => generation_content(n, id),
+            None => format!("{n}\n"),
+        };
+        std::fs::write(state.join(GENERATION_FILE), content).unwrap();
+    }
+
+    #[test]
+    fn adoption_generation_table() {
+        // (legacy PGDATA generation, state file, expected generation after)
+        // (number, identifier line) of the state file
+        type StateFile = (u64, Option<u64>);
+        let rows: [(Option<u64>, Option<StateFile>, u64, &str); 9] = [
+            (Some(3), None, 3, "only the legacy file: copied"),
+            (Some(3), Some((5, Some(DB))), 5, "state higher: state wins"),
+            (
+                Some(5),
+                Some((3, Some(DB))),
+                5,
+                "legacy higher: the larger wins",
+            ),
+            (Some(3), Some((3, Some(DB))), 3, "equal"),
+            (Some(0), Some((0, Some(DB))), 0, "zero"),
+            (
+                Some(3),
+                Some((9, Some(DB + 1))),
+                3,
+                "state file of another database",
+            ),
+            (
+                Some(3),
+                Some((9, None)),
+                3,
+                "state file without an identifier",
+            ),
+            (
+                None,
+                Some((4, Some(DB))),
+                4,
+                "no legacy file: state untouched",
+            ),
+            (None, None, 0, "nothing at all"),
+        ];
+        for (i, (legacy, state_file, expected, why)) in rows.into_iter().enumerate() {
+            let (state, data) = adoption_dirs(&format!("gen{i}"));
+            if let Some(n) = legacy {
+                std::fs::write(data.join(GENERATION_FILE), format!("{n}\n")).unwrap();
+            }
+            if let Some((n, bound)) = state_file {
+                put_state_generation(&state, n, bound);
+            }
+            adopt_legacy_files(&state, &data).unwrap();
+            assert_eq!(read_generation(&state, &data), Ok(expected), "{why}");
+            assert!(
+                !data.join(GENERATION_FILE).exists(),
+                "{why}: PGDATA copy gone"
+            );
+            // A second run changes nothing and reports nothing.
+            let before = std::fs::read(state.join(GENERATION_FILE)).ok();
+            assert_eq!(adopt_legacy_files(&state, &data), Ok(Vec::new()), "{why}");
+            assert_eq!(
+                std::fs::read(state.join(GENERATION_FILE)).ok(),
+                before,
+                "{why}"
+            );
+            cleanup(&[&state, &data]);
+        }
+    }
+
+    #[test]
+    fn adoption_reports_what_it_did() {
+        let (state, data) = adoption_dirs("report");
+        std::fs::write(data.join(GENERATION_FILE), "2\n").unwrap();
+        std::fs::write(data.join(GENERATION_TMP_FILE), "3\n").unwrap();
+        std::fs::write(data.join(REWIND_HOLD_FILE), "pg_rewind failed: x\n").unwrap();
+        std::fs::write(state.join(REWIND_CHECK_MARKER), "kept").unwrap();
+        std::fs::write(data.join(REWIND_CHECK_MARKER), "legacy").unwrap();
+        let done = adopt_legacy_files(&state, &data).unwrap();
+        assert_eq!(
+            done,
+            vec![
+                Adopted::KeptExisting(REWIND_CHECK_MARKER.into()),
+                Adopted::Copied(REWIND_HOLD_FILE.into()),
+                Adopted::Copied(GENERATION_FILE.into()),
+                Adopted::Discarded(GENERATION_TMP_FILE.into()),
+            ]
+        );
+        cleanup(&[&state, &data]);
+    }
+
+    #[test]
+    fn adoption_moves_markers_and_the_override_with_their_content() {
+        let (state, data) = adoption_dirs("copied");
+        for name in LEGACY_COPIED_FILES {
+            std::fs::write(data.join(name), format!("legacy {name}\n")).unwrap();
+        }
+        adopt_legacy_files(&state, &data).unwrap();
+        for name in LEGACY_COPIED_FILES {
+            assert_eq!(
+                std::fs::read_to_string(state.join(name)).unwrap(),
+                format!("legacy {name}\n")
+            );
+            assert!(!data.join(name).exists(), "{name}: PGDATA copy gone");
+            let mode = std::fs::metadata(state.join(name))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "{name}");
+        }
+        // The moved files work: the node is held and marked.
+        assert!(has_rewind_hold(&state, &data));
+        assert!(has_rewind_check_marker(&state, &data));
+        assert!(has_accept_timeline_loss(&state));
+        cleanup(&[&state, &data]);
+    }
+
+    #[test]
+    fn adoption_keeps_the_state_file_when_both_exist() {
+        let (state, data) = adoption_dirs("both");
+        for name in LEGACY_COPIED_FILES {
+            std::fs::write(data.join(name), "legacy\n").unwrap();
+            std::fs::write(state.join(name), "state\n").unwrap();
+        }
+        adopt_legacy_files(&state, &data).unwrap();
+        for name in LEGACY_COPIED_FILES {
+            assert_eq!(
+                std::fs::read_to_string(state.join(name)).unwrap(),
+                "state\n"
+            );
+            assert!(!data.join(name).exists(), "{name}");
+        }
+        cleanup(&[&state, &data]);
+    }
+
+    /// The crash points of the copy: after each, the next start finishes the
+    /// job and nothing is lost.
+    #[test]
+    fn adoption_crash_order_table() {
+        // 1. Crashed while writing the temp file: junk temp, no state file,
+        //    legacy intact.
+        let (state, data) = adoption_dirs("crash1");
+        std::fs::write(data.join(GENERATION_FILE), "3\n").unwrap();
+        std::fs::write(state.join("pg-ha.generation.adopt.tmp"), "jun").unwrap();
+        adopt_legacy_files(&state, &data).unwrap();
+        assert_eq!(read_generation(&state, &data), Ok(3));
+        assert!(!state.join("pg-ha.generation.adopt.tmp").exists());
+        assert!(!data.join(GENERATION_FILE).exists());
+        cleanup(&[&state, &data]);
+
+        // 2. Crashed after the rename, before the legacy delete: both exist.
+        let (state, data) = adoption_dirs("crash2");
+        std::fs::write(data.join(GENERATION_FILE), "3\n").unwrap();
+        std::fs::write(data.join(REWIND_HOLD_FILE), "pg_rewind failed: x\n").unwrap();
+        adopt_legacy_files(&state, &data).unwrap();
+        // Put the legacy copies back, as a crash before the delete leaves them.
+        std::fs::write(data.join(GENERATION_FILE), "3\n").unwrap();
+        std::fs::write(data.join(REWIND_HOLD_FILE), "pg_rewind failed: x\n").unwrap();
+        adopt_legacy_files(&state, &data).unwrap();
+        assert_eq!(read_generation(&state, &data), Ok(3));
+        assert!(state.join(REWIND_HOLD_FILE).is_file());
+        assert!(!data.join(GENERATION_FILE).exists());
+        assert!(!data.join(REWIND_HOLD_FILE).exists());
+        cleanup(&[&state, &data]);
+
+        // 3. Crashed after the delete: only the state files exist; nothing to do.
+        let (state, data) = adoption_dirs("crash3");
+        write_generation(&state, &data, 3).unwrap();
+        assert_eq!(adopt_legacy_files(&state, &data), Ok(Vec::new()));
+        assert_eq!(read_generation(&state, &data), Ok(3));
+        cleanup(&[&state, &data]);
+
+        // 4. A generation that was raised after the legacy copy was left
+        //    behind is never lowered by it.
+        let (state, data) = adoption_dirs("crash4");
+        write_generation(&state, &data, 4).unwrap();
+        std::fs::write(data.join(GENERATION_FILE), "2\n").unwrap();
+        adopt_legacy_files(&state, &data).unwrap();
+        assert_eq!(read_generation(&state, &data), Ok(4));
+        cleanup(&[&state, &data]);
+    }
+
+    #[test]
+    fn adoption_never_deletes_the_legacy_file_before_the_copy_is_durable() {
+        let (state, data) = adoption_dirs("nocopy");
+        let missing = state.join("gone");
+        std::fs::write(data.join(GENERATION_FILE), "3\n").unwrap();
+        std::fs::write(data.join(REWIND_HOLD_FILE), "pg_rewind failed: x\n").unwrap();
+        let err = adopt_legacy_files(&missing, &data).unwrap_err();
+        assert!(err.contains(&missing.display().to_string()), "{err}");
+        assert!(data.join(REWIND_HOLD_FILE).is_file(), "legacy hold kept");
+        assert!(
+            data.join(GENERATION_FILE).is_file(),
+            "legacy generation kept"
+        );
+        assert!(!missing.exists());
+        cleanup(&[&state, &data]);
+    }
+
+    #[test]
+    fn adoption_fails_when_the_old_copy_cannot_be_removed_and_finishes_later() {
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root ignores the missing write permission
+        }
+        let (state, data) = adoption_dirs("nounlink");
+        std::fs::write(data.join(GENERATION_FILE), "3\n").unwrap();
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let err = adopt_legacy_files(&state, &data).unwrap_err();
+        assert!(err.contains("cannot remove the old copy"), "{err}");
+        // The copy was made before the delete was tried.
+        assert_eq!(read_generation(&state, &data), Ok(3));
+        assert!(data.join(GENERATION_FILE).is_file());
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
+        adopt_legacy_files(&state, &data).unwrap();
+        assert!(!data.join(GENERATION_FILE).exists());
+        assert_eq!(read_generation(&state, &data), Ok(3));
+        cleanup(&[&state, &data]);
+    }
+
+    #[test]
+    fn adoption_leaves_a_data_directory_without_a_database_alone() {
+        let state = temp("adopt-nodb-state");
+        let data = temp("adopt-nodb-data");
+        std::fs::write(data.join(GENERATION_FILE), "3\n").unwrap();
+        std::fs::write(data.join(REWIND_HOLD_FILE), "x").unwrap();
+        assert_eq!(adopt_legacy_files(&state, &data), Ok(Vec::new()));
+        assert!(data.join(GENERATION_FILE).is_file());
+        assert!(data.join(REWIND_HOLD_FILE).is_file());
+        assert!(!state.join(GENERATION_FILE).exists());
+        // A data directory that does not exist is the same.
+        assert_eq!(
+            adopt_legacy_files(&state, &data.join("missing")),
+            Ok(Vec::new())
+        );
+        // Positive control: with a database the same files move.
+        put_pg_control_for_test(&data);
+        assert!(!adopt_legacy_files(&state, &data).unwrap().is_empty());
+        assert!(!data.join(GENERATION_FILE).exists());
+        cleanup(&[&state, &data]);
+    }
+
+    fn put_pg_control_for_test(data: &Path) {
+        std::fs::create_dir_all(data.join("global")).unwrap();
+        std::fs::write(data.join("global").join("pg_control"), DB.to_ne_bytes()).unwrap();
+    }
+
+    #[test]
+    fn adoption_stops_at_an_unparseable_generation_and_keeps_it() {
+        let (state, data) = adoption_dirs("junk");
+        std::fs::write(data.join(GENERATION_FILE), "junk").unwrap();
+        let err = adopt_legacy_files(&state, &data).unwrap_err();
+        assert!(
+            err.contains(GENERATION_FILE) && err.contains("not a number"),
+            "{err}"
+        );
+        assert!(data.join(GENERATION_FILE).is_file());
+        assert!(!state.join(GENERATION_FILE).exists());
+        // An unparseable state file is not overwritten either.
+        std::fs::write(data.join(GENERATION_FILE), "3\n").unwrap();
+        std::fs::write(state.join(GENERATION_FILE), "junk").unwrap();
+        assert!(adopt_legacy_files(&state, &data).is_err());
+        assert_eq!(
+            std::fs::read_to_string(state.join(GENERATION_FILE)).unwrap(),
+            "junk"
+        );
+        assert!(data.join(GENERATION_FILE).is_file());
+        cleanup(&[&state, &data]);
+    }
+
+    #[test]
+    fn adoption_makes_the_node_read_the_legacy_generation() {
+        // The upgrade end to end: a node of generation 2 keeps generation 2.
+        let (state, data) = adoption_dirs("upgrade");
+        std::fs::write(data.join(GENERATION_FILE), "2\n").unwrap();
+        assert_eq!(
+            read_generation(&state, &data),
+            Ok(0),
+            "not read from PGDATA"
+        );
+        adopt_legacy_files(&state, &data).unwrap();
+        assert_eq!(read_generation(&state, &data), Ok(2));
+        cleanup(&[&state, &data]);
     }
 }
