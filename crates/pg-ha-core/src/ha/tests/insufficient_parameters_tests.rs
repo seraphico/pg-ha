@@ -138,7 +138,7 @@ async fn refusal_that_never_clears_is_not_a_start_failure_and_never_rebuilds() {
         "{calls}"
     );
     assert!(dir.join("PG_VERSION").exists(), "data directory kept");
-    assert!(!dir.join(REWIND_HOLD_FILE).exists(), "no hold");
+    assert!(!state_of(&dir).join(REWIND_HOLD_FILE).exists(), "no hold");
     let snapshot = ha.api_snapshot();
     let blocked = snapshot.insufficient_parameters.expect("reported");
     assert_eq!(

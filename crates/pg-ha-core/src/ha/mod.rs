@@ -199,7 +199,7 @@ pub struct Ha {
     timeline_problem_logged: Option<String>,
 
     /// D5: held after a pg_rewind failure (A11). The hold file
-    /// (PGDATA/pg-ha.rewind_failed) is the source of truth; this flag covers
+    /// (`<state_dir>/pg-ha.rewind_failed`) is the source of truth; this flag covers
     /// a failed write of that file.
     rewind_hold: bool,
     /// The hold file was written for the current hold (so its removal means

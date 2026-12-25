@@ -14,6 +14,7 @@ mod rejoin_and_shutdown_tests;
 mod renewal_limit_tests;
 mod restart_lease_tests;
 mod restartpoint_wiring_tests;
+mod state_files_tests;
 mod stop_bounded_tests;
 mod stuck_replay_tests;
 use super::*;
@@ -548,6 +549,7 @@ fn test_config(name: &str) -> Config {
             tls: None,
             allow_insecure_raft: true,
         },
+        state_dir: Some(PathBuf::from("/tmp/pg-ha-test-nonexist-state")),
         proxy: ProxyConfig {
             rw_listen: "0.0.0.0".to_string(),
             rw_port: 6432,
@@ -643,6 +645,23 @@ fn test_lineage(t: u64) -> crate::cluster::Lineage {
     }
 }
 
+/// System identifier of the fake database `with_fake_running_pg` creates.
+const FAKE_SYSTEM_IDENTIFIER: u64 = 7_000_000_000_000_000_001;
+/// Write a `global/pg_control` that carries `sysid` (first 8 bytes, native
+/// endian, like PostgreSQL's ControlFileData).
+fn put_pg_control(data_dir: &std::path::Path, sysid: u64) {
+    std::fs::create_dir_all(data_dir.join("global")).unwrap();
+    let mut bytes = sysid.to_ne_bytes().to_vec();
+    bytes.resize(64, 0);
+    std::fs::write(data_dir.join("global").join("pg_control"), bytes).unwrap();
+}
+/// pg-ha's state directory for a fixture data directory: a sibling, so it is
+/// never inside PGDATA.
+fn state_of(data_dir: &std::path::Path) -> PathBuf {
+    let mut name = data_dir.file_name().unwrap().to_os_string();
+    name.push("-state");
+    data_dir.with_file_name(name)
+}
 fn with_fake_running_pg(config: &Config, label: &str) -> (Postgresql, PathBuf) {
     let data_dir = std::env::temp_dir().join(format!("pg-ha-test-{label}-{}", std::process::id()));
     let _ = std::fs::create_dir_all(data_dir.join("pg_wal"));
@@ -658,6 +677,11 @@ fn with_fake_running_pg(config: &Config, label: &str) -> (Postgresql, PathBuf) {
     )
     .unwrap();
     std::fs::write(data_dir.join("pg_wal").join("000000010000000000000001"), "").unwrap();
+    // A database: pg_control starts with the 8-byte system identifier.
+    put_pg_control(&data_dir, FAKE_SYSTEM_IDENTIFIER);
+    // pg-ha's own state directory for this fixture (see `state_of`).
+    let _ = std::fs::remove_dir_all(state_of(&data_dir));
+    std::fs::create_dir_all(state_of(&data_dir)).unwrap();
     let mut pg_config = config.postgresql.clone();
     pg_config.data_dir = data_dir.clone();
     let mut pg = Postgresql::new(pg_config);
@@ -748,6 +772,7 @@ fn identity_test_ha_full(
     config.postgresql.bin_dir = bin_dir.unwrap_or_else(no_bin_dir);
     let (pg, data_dir) = with_fake_running_pg(&config, label);
     config.postgresql.data_dir = data_dir.clone();
+    config.state_dir = Some(state_of(&data_dir));
     let _ = std::fs::remove_file(data_dir.join("standby.signal"));
     if standby_signal {
         std::fs::write(data_dir.join("standby.signal"), "").unwrap();
@@ -886,7 +911,7 @@ fn switchover_test_ha(
 
 // ─────────────────── Demotion writes standby.signal first (D2, D3) ───────────────────
 
-use crate::standby_config::REWIND_CHECK_MARKER;
+use crate::node_state::REWIND_CHECK_MARKER;
 
 /// A data dir path that does not exist and is never created (M2: tests
 /// never touch the shared `test_config` default).
@@ -897,7 +922,7 @@ fn missing_data_dir(label: &str) -> PathBuf {
 }
 
 fn marker(dir: &std::path::Path) -> Option<String> {
-    std::fs::read_to_string(dir.join(REWIND_CHECK_MARKER)).ok()
+    std::fs::read_to_string(state_of(dir).join(REWIND_CHECK_MARKER)).ok()
 }
 
 /// Cluster where `leader` holds the lock and is reachable at
@@ -988,8 +1013,12 @@ fn stopped_pg_test_ha(
     let _ = std::fs::remove_dir_all(&data_dir);
     std::fs::create_dir_all(&data_dir).unwrap();
     std::fs::write(data_dir.join("PG_VERSION"), "16\n").unwrap();
+    put_pg_control(&data_dir, FAKE_SYSTEM_IDENTIFIER);
+    let _ = std::fs::remove_dir_all(state_of(&data_dir));
+    std::fs::create_dir_all(state_of(&data_dir)).unwrap();
     // Set before both Postgresql::new and Ha::new (Ha keeps its own copy).
     config.postgresql.data_dir = data_dir.clone();
+    config.state_dir = Some(state_of(&data_dir));
     let mut pg = Postgresql::new(config.postgresql.clone());
     // Test seam: when a fake pg_ctl/pg_rewind later writes a postmaster.pid
     // with the (alive) test PID, is_running() must read it as a running
@@ -1083,6 +1112,12 @@ enum FakeBin {
     /// `pg-ha-test.pg_ctl_calls`; `postgres` and `pg_rewind` calls to
     /// `pg-ha-test.calls`.
     ParameterStandby,
+    /// pg_rewind fails (the source is a ready primary), so an enabled rebuild
+    /// runs: `pg_basebackup -D <dir>` writes `PG_VERSION` and a
+    /// `global/pg_control` with the system identifier bytes `BACKUPID` into
+    /// the data directory, and lists this fixture's state
+    /// directory (`<dir>-state`) into `pg-ha-test.state_at_basebackup`. pg_ctl succeeds without a server.
+    BasebackupCopies,
 }
 
 /// pg_rewind --target-pgdata <dir> ...: $2 is the data directory.
@@ -1091,7 +1126,7 @@ const FAKE_REWIND_OK: &str =
 const FAKE_PSQL_PRIMARY: &str = "echo f\nexit 0\n";
 
 impl FakeBin {
-    const ALL: [FakeBin; 22] = [
+    const ALL: [FakeBin; 23] = [
         FakeBin::ControldataInProduction,
         FakeBin::ControldataShutDownInRecovery,
         FakeBin::ControldataFromFile,
@@ -1114,6 +1149,7 @@ impl FakeBin {
         FakeBin::PgCtlStopAnswersNeverFinishes,
         FakeBin::PgCtlRestartable,
         FakeBin::ParameterStandby,
+        FakeBin::BasebackupCopies,
     ];
 
     fn dir_name(self) -> &'static str {
@@ -1140,6 +1176,7 @@ impl FakeBin {
             FakeBin::PgCtlStopAnswersNeverFinishes => "pg-ctl-stop-answers-never-finishes",
             FakeBin::PgCtlRestartable => "pg-ctl-restartable",
             FakeBin::ParameterStandby => "parameter-standby",
+            FakeBin::BasebackupCopies => "basebackup-copies",
         }
     }
 
@@ -1247,6 +1284,19 @@ impl FakeBin {
                    exit 0;;\n\
                  esac\nexit 1\n",
             )],
+            FakeBin::BasebackupCopies => vec![
+                (
+                    "pg_rewind",
+                    "echo 'pg_rewind: error: could not find previous WAL record at 0/3000060' >&2\nexit 1\n",
+                ),
+                ("psql", FAKE_PSQL_PRIMARY),
+                (
+                    "pg_basebackup",
+                    "d=\"$2\"\nls -A \"${d}-state\" > \"$d/pg-ha-test.state_at_basebackup\"\nmkdir -p \"$d/global\"\n\
+                     echo 16 > \"$d/PG_VERSION\"\nprintf 'BACKUPID' > \"$d/global/pg_control\"\nexit 0\n",
+                ),
+                ("pg_ctl", "exit 0\n"),
+            ],
             FakeBin::ParameterStandby => vec![
                 ("pg_controldata", "cat \"$2/pg-ha-test.controldata\"\n"),
                 (
@@ -1427,7 +1477,7 @@ fn marked_member(name: &str, wal: u64, tl: u64) -> Member {
 }
 
 fn write_marker(dir: &std::path::Path) {
-    crate::standby_config::create_rewind_check_marker(dir, "test").unwrap();
+    crate::node_state::create_rewind_check_marker(&state_of(dir), "test").unwrap();
 }
 
 fn unlocked(members: Vec<Member>, timeline: Option<u64>) -> Cluster {
@@ -1801,7 +1851,7 @@ const MARKED_CANDIDATE_MSG: &str =
 
 // ─────────────────── Rewind check (D4) and rewind failure hold (D5) ───────────────────
 
-use crate::standby_config::REWIND_HOLD_FILE;
+use crate::node_state::REWIND_HOLD_FILE;
 
 const HOLD_RESULT: &str =
     "PostgreSQL stopped after a pg_rewind failure; operator action required (see the ERROR log)";
@@ -1811,7 +1861,7 @@ fn rewind_called(dir: &std::path::Path) -> bool {
 }
 
 fn put_marker(dir: &std::path::Path) {
-    crate::standby_config::create_rewind_check_marker(dir, "test").unwrap();
+    crate::node_state::create_rewind_check_marker(&state_of(dir), "test").unwrap();
 }
 
 fn put_signal(dir: &std::path::Path) {
@@ -1819,7 +1869,8 @@ fn put_signal(dir: &std::path::Path) {
 }
 
 fn put_hold(dir: &std::path::Path) {
-    crate::standby_config::write_rewind_hold(dir, "pg_rewind", "pg_rewind: error: test").unwrap();
+    crate::node_state::write_rewind_hold(&state_of(dir), "pg_rewind", "pg_rewind: error: test")
+        .unwrap();
 }
 
 /// node1 holds the lock and is a running primary at host=node1; node2 runs.

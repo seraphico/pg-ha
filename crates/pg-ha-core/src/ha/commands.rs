@@ -488,10 +488,10 @@ impl Ha {
         } else {
             let _ = self.postgresql.stop("immediate").await;
         }
-        if let Err(e) = self.postgresql.remove_data_directory() {
+        if let Err(e) = self.wipe_data_directory() {
             return CommandResponse::error(format!("Remove data dir failed: {e}"));
         }
-        // The hold file went with the data directory (D5).
+        // The hold file went with the data directory.
         self.clear_rewind_hold();
         CommandResponse::accepted("Node reinitialized, will clone on next cycle")
     }

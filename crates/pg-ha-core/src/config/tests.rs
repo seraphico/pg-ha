@@ -429,3 +429,68 @@ fn test_validation_rejects_half_set_restapi_credentials() {
     assert!(Config::from_yaml(&MINIMAL_YAML.replace(PLAIN_RESTAPI, &both)).is_ok());
     assert!(Config::from_yaml(MINIMAL_YAML).is_ok());
 }
+
+// ─────────────────── state_dir ───────────────────
+
+#[test]
+fn state_dir_defaults_to_state_next_to_the_raft_directory() {
+    let yaml = MINIMAL_YAML.replace("/tmp/pg-ha-raft", "/var/lib/pg-ha/raft");
+    let config = Config::from_yaml(&yaml).unwrap();
+    assert_eq!(config.state_dir, None);
+    assert_eq!(config.state_dir(), PathBuf::from("/var/lib/pg-ha/state"));
+}
+
+#[test]
+fn explicit_state_dir_wins() {
+    let yaml = format!("{MINIMAL_YAML}\nstate_dir: /srv/pg-ha-state");
+    let config = Config::from_yaml(&yaml).unwrap();
+    assert_eq!(config.state_dir(), PathBuf::from("/srv/pg-ha-state"));
+}
+
+#[test]
+fn state_dir_must_be_absolute() {
+    let yaml = format!("{MINIMAL_YAML}\nstate_dir: relative/state");
+    let err = Config::from_yaml(&yaml).unwrap_err().to_string();
+    assert!(
+        err.contains("state_dir") && err.contains("absolute"),
+        "{err}"
+    );
+}
+
+#[test]
+fn default_state_dir_needs_a_raft_directory_with_a_parent() {
+    // A relative Raft directory has no absolute parent to put `state` in.
+    let yaml = MINIMAL_YAML.replace("/tmp/pg-ha-raft", "raft");
+    let err = Config::from_yaml(&yaml).unwrap_err().to_string();
+    assert!(
+        err.contains("state_dir") && err.contains("absolute"),
+        "{err}"
+    );
+    // Setting it explicitly is the way out.
+    let yaml = format!("{yaml}\nstate_dir: /var/lib/pg-ha/state");
+    assert!(Config::from_yaml(&yaml).is_ok());
+}
+
+#[test]
+fn state_dir_must_not_overlap_the_data_directory() {
+    for dir in ["/tmp/pgdata", "/tmp/pgdata/state", "/tmp"] {
+        let yaml = format!("{MINIMAL_YAML}\nstate_dir: {dir}");
+        let err = Config::from_yaml(&yaml).unwrap_err().to_string();
+        assert!(err.contains("postgresql.data_dir"), "{dir}: {err}");
+    }
+}
+
+#[test]
+fn state_dir_must_not_overlap_the_raft_directory() {
+    for dir in ["/tmp/pg-ha-raft", "/tmp/pg-ha-raft/state", "/"] {
+        let yaml = format!("{MINIMAL_YAML}\nstate_dir: {dir}");
+        let err = Config::from_yaml(&yaml).unwrap_err().to_string();
+        assert!(err.contains("state_dir"), "{dir}: {err}");
+    }
+}
+
+#[test]
+fn state_dir_sibling_of_both_directories_is_accepted() {
+    let yaml = format!("{MINIMAL_YAML}\nstate_dir: /tmp/pg-ha-state");
+    assert!(Config::from_yaml(&yaml).is_ok());
+}

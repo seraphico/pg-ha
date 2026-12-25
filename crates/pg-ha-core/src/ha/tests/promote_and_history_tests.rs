@@ -1330,7 +1330,7 @@ async fn test_older_generation_node_is_stopped_and_never_campaigns() {
     assert!(logged.contains("POST /reinitialize"), "{logged}");
 
     // The same check guards following and starting.
-    crate::timeline_files::write_generation(&dir, 1).unwrap();
+    crate::node_state::write_generation(&state_of(&dir), &dir, 1).unwrap();
     assert!(
         ha.enforce_generation().await.is_none(),
         "current generation"
@@ -1414,7 +1414,7 @@ async fn test_override_is_ignored_while_another_node_may_campaign() {
         true,
     );
     std::fs::write(
-        dir.join(crate::timeline_files::ACCEPT_TIMELINE_LOSS_FILE),
+        state_of(&dir).join(crate::node_state::ACCEPT_TIMELINE_LOSS_FILE),
         "",
     )
     .unwrap();
@@ -1443,7 +1443,7 @@ async fn test_override_campaigns_and_records_a_new_generation_pending() {
     let dcs = Arc::new(MockDcs::new().with_timeline(3));
     let (mut ha, dir) = identity_test_ha("test_node", "d6-override", dcs.clone(), Some(true), true);
     std::fs::write(
-        dir.join(crate::timeline_files::ACCEPT_TIMELINE_LOSS_FILE),
+        state_of(&dir).join(crate::node_state::ACCEPT_TIMELINE_LOSS_FILE),
         "",
     )
     .unwrap();
@@ -1468,11 +1468,15 @@ async fn test_override_campaigns_and_records_a_new_generation_pending() {
     let p = r.pending.as_ref().unwrap();
     assert_eq!((p.base_timeline, p.generation), (1, 1));
     assert!(
-        dir.join(crate::timeline_files::ACCEPT_TIMELINE_LOSS_FILE)
+        state_of(&dir)
+            .join(crate::node_state::ACCEPT_TIMELINE_LOSS_FILE)
             .exists(),
         "kept until the override is recorded"
     );
-    assert_eq!(crate::timeline_files::read_generation(&dir), Ok(0));
+    assert_eq!(
+        crate::node_state::read_generation(&state_of(&dir), &dir),
+        Ok(0)
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1518,7 +1522,7 @@ async fn test_touch_member_publishes_lineage() {
         true,
     );
     put_history(&dir, 3);
-    crate::timeline_files::write_generation(&dir, 2).unwrap();
+    crate::node_state::write_generation(&state_of(&dir), &dir, 2).unwrap();
 
     ha.touch_member().await.unwrap();
 

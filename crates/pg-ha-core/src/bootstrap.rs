@@ -20,6 +20,7 @@ use crate::cluster::{Cluster, Member};
 use crate::config::{BootstrapConfig, Config, InitdbOption};
 use crate::dcs::DcsAdapter;
 use crate::error::{Error, Result};
+use crate::node_state;
 use crate::pg_conn::{PG_CONNECTION_TIMEOUT, connect_pg};
 use crate::postgresql::Postgresql;
 use crate::standby_config;
@@ -77,6 +78,12 @@ impl<'a> Bootstrap<'a> {
             }
         }
 
+        // The new database replaces whatever was here: forget the state files
+        // that described it before anything is created.
+        if let Err(e) = self.clear_state_files() {
+            error!("Bootstrap failed: {e}");
+            return BootstrapResult::Failed(e);
+        }
         // Determine bootstrap method: custom command or initdb
         let bootstrap_config = self.config.bootstrap.clone().unwrap_or_default();
 
@@ -141,7 +148,17 @@ impl<'a> Bootstrap<'a> {
             }
         };
 
+        // The history generation the clone will have: the source's published
+        // value, read before pg_basebackup starts (it only grows, so the stamp
+        // can only be too low, which holds the node as stale, never too high).
+        let source_generation = source.lineage.as_ref().map_or(0, |l| l.generation);
         info!(source = %source.name, "Cloning from existing member");
+        // The clone replaces the data directory: state files that described
+        // the old data go first.
+        if let Err(e) = self.clear_state_files() {
+            error!("Clone from {} not started: {e}", source.name);
+            return BootstrapResult::Failed(format!("Clone from {} failed: {e}", source.name));
+        }
 
         match self.postgresql.basebackup(&source.conn_url).await {
             Ok(()) => {
@@ -149,7 +166,7 @@ impl<'a> Bootstrap<'a> {
                 self.write_pg_config();
                 // D1: the caller starts PostgreSQL only on ClonedAsReplica, so
                 // without a standby configuration the clone is a failure.
-                if let Err(e) = Self::configure_clone(self.config, &source) {
+                if let Err(e) = Self::configure_clone(self.config, &source, source_generation) {
                     error!("Standby configuration after clone failed: {e}");
                     self.cleanup_on_failure();
                     return BootstrapResult::Failed(format!(
@@ -167,14 +184,25 @@ impl<'a> Bootstrap<'a> {
         }
     }
 
-    /// Configure a fresh clone as a streaming standby of `source`: drop
-    /// pg-ha's state files copied from the source (A16), then write
-    /// standby.signal and primary_conninfo (other postgresql.auto.conf lines
-    /// are kept). A source conn_url without `host=` is an error: the clone
-    /// would have no upstream (A26).
-    fn configure_clone(config: &Config, source: &Member) -> std::result::Result<(), String> {
+    /// Remove this node's own state files (markers, override) before PGDATA
+    /// is created or replaced.
+    fn clear_state_files(&self) -> std::result::Result<(), String> {
+        node_state::clear_state_files(&self.config.state_dir())
+            .map_err(|e| format!("could not remove this node's state files: {e}"))
+    }
+    /// Configure a fresh clone as a streaming standby of `source`: record the
+    /// history generation of the data it copied (`source_generation`), then
+    /// write standby.signal and primary_conninfo (other postgresql.auto.conf
+    /// lines are kept). A source conn_url without `host=` is an error: the
+    /// clone would have no upstream.
+    fn configure_clone(
+        config: &Config,
+        source: &Member,
+        source_generation: u64,
+    ) -> std::result::Result<(), String> {
         let data_dir = &config.postgresql.data_dir;
-        standby_config::remove_node_state_files(data_dir).map_err(|e| e.to_string())?;
+        node_state::write_generation(&config.state_dir(), data_dir, source_generation)
+            .map_err(|e| format!("could not record the history generation of the clone: {e}"))?;
         let conninfo = standby_config::build_primary_conninfo(
             &source.conn_url,
             &config.postgresql.replication,
@@ -366,6 +394,11 @@ impl<'a> Bootstrap<'a> {
     ///
     /// Removes the data directory so the next HA cycle can retry cleanly.
     pub fn cleanup_on_failure(&self) {
+        // State files first: a stale one is ignored once PGDATA holds no
+        // database, so a failure here is logged and the cleanup goes on.
+        if let Err(e) = self.clear_state_files() {
+            error!("Cleanup after bootstrap failure: {e}");
+        }
         let data_dir = &self.config.postgresql.data_dir;
         if data_dir.exists() {
             info!(path = %data_dir.display(), "Cleaning up partial data directory after bootstrap failure");

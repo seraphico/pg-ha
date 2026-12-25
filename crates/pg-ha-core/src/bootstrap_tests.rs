@@ -206,22 +206,37 @@ fn clone_test_config(label: &str) -> Config {
     let dir = std::env::temp_dir().join(format!("pg-ha-bs-{label}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    config.postgresql.data_dir = dir;
+    config.postgresql.data_dir = dir.clone();
+    // pg-ha's state directory: a sibling of the data directory.
+    let state = dir.with_file_name(format!("pg-ha-bs-{label}-{}-state", std::process::id()));
+    let _ = std::fs::remove_dir_all(&state);
+    std::fs::create_dir_all(&state).unwrap();
+    config.state_dir = Some(state);
     config
+}
+/// Make the data directory a database with system identifier `id` (what
+/// pg_basebackup leaves behind).
+fn put_database(config: &Config, id: u64) {
+    let global = config.postgresql.data_dir.join("global");
+    std::fs::create_dir_all(&global).unwrap();
+    std::fs::write(global.join("pg_control"), id.to_ne_bytes()).unwrap();
+}
+fn remove_test_dirs(config: &Config) {
+    let _ = std::fs::remove_dir_all(&config.postgresql.data_dir);
+    let _ = std::fs::remove_dir_all(config.state_dir());
 }
 
 #[test]
-fn test_configure_clone_writes_standby_config_and_drops_copied_marker() {
+fn test_configure_clone_writes_standby_config() {
     let config = clone_test_config("clone-ok");
     let dir = config.postgresql.data_dir.clone();
     let sync = "synchronous_standby_names = 'FIRST 1 (node2)'";
-    std::fs::write(dir.join(standby_config::REWIND_CHECK_MARKER), "copied").unwrap();
+    put_database(&config, 4242);
     std::fs::write(dir.join("postgresql.auto.conf"), format!("{sync}\n")).unwrap();
 
     let source = make_member("node1", HashMap::new());
-    assert_eq!(Bootstrap::configure_clone(&config, &source), Ok(()));
+    assert_eq!(Bootstrap::configure_clone(&config, &source, 0), Ok(()));
 
-    assert!(!dir.join(standby_config::REWIND_CHECK_MARKER).exists());
     assert!(dir.join("standby.signal").is_file());
     let auto_conf = std::fs::read_to_string(dir.join("postgresql.auto.conf")).unwrap();
     assert!(auto_conf.contains(sync), "{auto_conf}");
@@ -238,10 +253,11 @@ fn test_configure_clone_writes_standby_config_and_drops_copied_marker() {
 fn test_configure_clone_fails_when_standby_config_cannot_be_written() {
     let config = clone_test_config("clone-write-fail");
     let dir = config.postgresql.data_dir.clone();
+    put_database(&config, 4242);
     std::fs::create_dir(dir.join("standby.signal")).unwrap();
 
     let source = make_member("node1", HashMap::new());
-    assert!(Bootstrap::configure_clone(&config, &source).is_err());
+    assert!(Bootstrap::configure_clone(&config, &source, 0).is_err());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -249,17 +265,65 @@ fn test_configure_clone_fails_when_standby_config_cannot_be_written() {
 fn test_configure_clone_fails_for_hostless_source() {
     let config = clone_test_config("clone-hostless");
     let dir = config.postgresql.data_dir.clone();
+    put_database(&config, 4242);
     let source = Member {
         conn_url: String::new(),
         ..make_member("node1", HashMap::new())
     };
 
-    let err = Bootstrap::configure_clone(&config, &source).unwrap_err();
+    let err = Bootstrap::configure_clone(&config, &source, 0).unwrap_err();
     assert!(err.contains("no host="), "{err}");
     assert!(!dir.join("standby.signal").exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn test_configure_clone_stamps_the_source_generation_bound_to_the_clone() {
+    let config = clone_test_config("clone-stamp");
+    put_database(&config, 4242);
+    // A generation file left from the data this clone replaces.
+    let state = config.state_dir();
+    std::fs::write(
+        state.join(node_state::GENERATION_FILE),
+        "9\nsystem_identifier: 1\n",
+    )
+    .unwrap();
+    let source = make_member("node1", HashMap::new());
+    assert_eq!(Bootstrap::configure_clone(&config, &source, 3), Ok(()));
+    assert_eq!(
+        node_state::read_generation(&state, &config.postgresql.data_dir),
+        Ok(3),
+        "the source's generation, not the old file's"
+    );
+    // Bound to the clone: another database reads it as 0.
+    put_database(&config, 7);
+    assert_eq!(
+        node_state::read_generation(&state, &config.postgresql.data_dir),
+        Ok(0)
+    );
+    remove_test_dirs(&config);
+}
+#[test]
+fn test_configure_clone_stamps_zero_when_the_source_is_in_generation_zero() {
+    let config = clone_test_config("clone-stamp-zero");
+    put_database(&config, 4242);
+    let state = config.state_dir();
+    let source = make_member("node1", HashMap::new());
+    assert_eq!(Bootstrap::configure_clone(&config, &source, 0), Ok(()));
+    let content = std::fs::read_to_string(state.join(node_state::GENERATION_FILE)).unwrap();
+    assert_eq!(content, "0\nsystem_identifier: 4242\n");
+    remove_test_dirs(&config);
+}
+#[test]
+fn test_configure_clone_fails_when_the_generation_cannot_be_recorded() {
+    // No pg_control: nothing to bind the generation to, so no standby start.
+    let config = clone_test_config("clone-stamp-fail");
+    let source = make_member("node1", HashMap::new());
+    let err = Bootstrap::configure_clone(&config, &source, 1).unwrap_err();
+    assert!(err.contains("history generation"), "{err}");
+    assert!(!config.postgresql.data_dir.join("standby.signal").exists());
+    remove_test_dirs(&config);
+}
 #[test]
 fn test_default_bootstrap_config() {
     let config = BootstrapConfig::default();

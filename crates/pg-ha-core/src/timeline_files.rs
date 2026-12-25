@@ -8,23 +8,9 @@
 //! (`XLogInitNewTimeline`), and a WAL receiver names the segments it writes
 //! with the timeline it streams; a WAL segment named with a timeline means
 //! the node has WAL on it, not only its history file.
-//!
-//! Also the pg-ha files that belong to the data directory's history:
-//! `pg-ha.generation` (D6 generation) and `pg-ha.accept_timeline_loss`
-//! (operator override).
 
 use crate::cluster::HistoryEvidence;
-use std::io::Write;
 use std::path::Path;
-
-/// History generation of this data directory (missing = 0). Copied with the
-/// data by pg_basebackup and pg_rewind, which is right: it describes the
-/// history, which the copy shares with its source.
-pub(crate) const GENERATION_FILE: &str = "pg-ha.generation";
-
-/// Operator override (D6): this node may campaign although it is not on the
-/// latest timeline, accepting the loss of the newer history.
-pub(crate) const ACCEPT_TIMELINE_LOSS_FILE: &str = "pg-ha.accept_timeline_loss";
 
 /// One line of a timeline history file: `parent` ended at `switchpoint`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -269,36 +255,6 @@ pub(crate) fn local_fork(
     ))
 }
 
-/// Generation of the data directory. A missing file is generation 0; an
-/// unreadable one is an error (never assumed current).
-pub(crate) fn read_generation(data_dir: &Path) -> Result<u64, String> {
-    let path = data_dir.join(GENERATION_FILE);
-    match std::fs::read_to_string(&path) {
-        Ok(s) => s
-            .trim()
-            .parse()
-            .map_err(|_| format!("{}: not a number", path.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
-        Err(e) => Err(format!("{}: {e}", path.display())),
-    }
-}
-
-/// Write the generation durably: temp file, fsync, rename, fsync the dir.
-pub(crate) fn write_generation(data_dir: &Path, generation: u64) -> std::io::Result<()> {
-    let tmp = data_dir.join(format!("{GENERATION_FILE}.tmp"));
-    let result = (|| {
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(format!("{generation}\n").as_bytes())?;
-        f.sync_all()?;
-        std::fs::rename(&tmp, data_dir.join(GENERATION_FILE))?;
-        std::fs::File::open(data_dir)?.sync_all()
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    result
-}
-
 /// Identity of the running server: PID and start time from the first and
 /// third lines of `postmaster.pid`, which the postmaster writes once when it
 /// starts (a crash restart of the backends keeps them). `Ok(None)` when the
@@ -317,17 +273,6 @@ pub(crate) fn server_run(data_dir: &Path) -> Result<Option<String>, String> {
         return Err(format!("{}: unexpected content", path.display()));
     }
     Ok(Some(format!("pid={pid} start={start}")))
-}
-
-pub(crate) fn has_accept_timeline_loss(data_dir: &Path) -> bool {
-    std::fs::symlink_metadata(data_dir.join(ACCEPT_TIMELINE_LOSS_FILE)).is_ok_and(|m| m.is_file())
-}
-
-pub(crate) fn remove_accept_timeline_loss(data_dir: &Path) -> std::io::Result<()> {
-    match std::fs::remove_file(data_dir.join(ACCEPT_TIMELINE_LOSS_FILE)) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-        _ => Ok(()),
-    }
 }
 
 #[cfg(test)]
@@ -653,18 +598,6 @@ mod tests {
     }
 
     #[test]
-    fn generation_file_round_trip() {
-        let dir = temp_data_dir("gen");
-        assert_eq!(read_generation(&dir).unwrap(), 0);
-        write_generation(&dir, 3).unwrap();
-        assert_eq!(read_generation(&dir).unwrap(), 3);
-        assert!(!dir.join(format!("{GENERATION_FILE}.tmp")).exists());
-        std::fs::write(dir.join(GENERATION_FILE), "junk").unwrap();
-        assert!(read_generation(&dir).is_err());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn server_run_from_postmaster_pid() {
         let dir = temp_data_dir("pid");
         assert_eq!(server_run(&dir).unwrap(), None);
@@ -679,18 +612,6 @@ mod tests {
         );
         std::fs::write(dir.join("postmaster.pid"), "42\n").unwrap();
         assert!(server_run(&dir).is_err());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn accept_timeline_loss_file() {
-        let dir = temp_data_dir("accept");
-        assert!(!has_accept_timeline_loss(&dir));
-        std::fs::write(dir.join(ACCEPT_TIMELINE_LOSS_FILE), "").unwrap();
-        assert!(has_accept_timeline_loss(&dir));
-        remove_accept_timeline_loss(&dir).unwrap();
-        remove_accept_timeline_loss(&dir).unwrap();
-        assert!(!has_accept_timeline_loss(&dir));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

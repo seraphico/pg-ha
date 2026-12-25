@@ -33,7 +33,8 @@ async fn test_rejoin_unclean_target_runs_single_user_then_pg_rewind() {
             "{state}: marker removed after pg_rewind"
         );
         // The start after the rewind fails here (no pg_ctl): the old hold-on-start path.
-        let hold = std::fs::read_to_string(dir.join(REWIND_HOLD_FILE)).expect("hold file");
+        let hold =
+            std::fs::read_to_string(state_of(&dir).join(REWIND_HOLD_FILE)).expect("hold file");
         assert!(
             hold.starts_with("Starting PostgreSQL after pg_rewind failed"),
             "{state}: {hold} / {result}"
@@ -95,7 +96,8 @@ async fn test_standby_in_archive_recovery_is_held_not_crash_recovered() {
         }
         assert_eq!(rewind_fake_calls(&dir), ["controldata".to_string()]);
         assert!(!rewind_called(&dir));
-        let hold = std::fs::read_to_string(dir.join(REWIND_HOLD_FILE)).expect("hold file");
+        let hold =
+            std::fs::read_to_string(state_of(&dir).join(REWIND_HOLD_FILE)).expect("hold file");
         assert!(
             hold.starts_with("Clean shutdown before pg_rewind failed: ")
                 && hold.contains("in archive recovery"),
@@ -127,7 +129,7 @@ async fn test_standby_in_archive_recovery_is_recloned_when_enabled() {
         "{result}"
     );
     assert!(!dir.join("PG_VERSION").exists(), "data directory emptied");
-    assert!(!dir.join(REWIND_HOLD_FILE).exists());
+    assert!(!state_of(&dir).join(REWIND_HOLD_FILE).exists());
     assert!(!rewind_called(&dir), "no pg_rewind");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -179,7 +181,7 @@ async fn test_rejoin_single_user_failure_holds_like_a_rewind_failure() {
         "pg_rewind is not run after a failed clean-shutdown step"
     );
     assert!(!rewind_called(&dir));
-    let hold = std::fs::read_to_string(dir.join(REWIND_HOLD_FILE)).expect("hold file");
+    let hold = std::fs::read_to_string(state_of(&dir).join(REWIND_HOLD_FILE)).expect("hold file");
     assert!(
         hold.starts_with("Clean shutdown before pg_rewind failed: ")
             && hold.contains("PANIC:  could not locate a valid checkpoint record"),
@@ -210,7 +212,7 @@ async fn test_rejoin_single_user_failure_rebuilds_when_enabled() {
         "{result}"
     );
     assert!(!dir.join("PG_VERSION").exists(), "data directory emptied");
-    assert!(!dir.join(REWIND_HOLD_FILE).exists());
+    assert!(!state_of(&dir).join(REWIND_HOLD_FILE).exists());
     assert!(!rewind_called(&dir));
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -258,9 +260,9 @@ async fn test_hold_survives_agent_restart() {
 async fn test_deleting_hold_file_allows_one_retry() {
     let (mut ha, dir, _tx) = rewind_test_ha("c5-hold-retry", FakeBin::RewindFail);
     let _ = ha.rejoin_as_replica("node1").await;
-    assert!(dir.join(REWIND_HOLD_FILE).is_file());
+    assert!(state_of(&dir).join(REWIND_HOLD_FILE).is_file());
 
-    std::fs::remove_file(dir.join(REWIND_HOLD_FILE)).unwrap();
+    std::fs::remove_file(state_of(&dir).join(REWIND_HOLD_FILE)).unwrap();
     // (a) the operator released the hold
     assert!(!ha.refresh_rewind_hold());
     assert!(!ha.rewind_hold);
@@ -271,14 +273,14 @@ async fn test_deleting_hold_file_allows_one_retry() {
     std::fs::remove_file(dir.join("pg-ha-test.rewind_called")).unwrap();
     let result = ha.rejoin_as_replica("node1").await;
     assert!(rewind_called(&dir), "pg_rewind ran again");
-    assert!(dir.join(REWIND_HOLD_FILE).is_file(), "{result}");
+    assert!(state_of(&dir).join(REWIND_HOLD_FILE).is_file(), "{result}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
 async fn test_hold_file_write_failure_keeps_memory_hold() {
     let (mut ha, dir, _tx) = rewind_test_ha("c5-hold-eisdir", FakeBin::RewindFail);
-    std::fs::create_dir(dir.join(REWIND_HOLD_FILE)).unwrap();
+    std::fs::create_dir(state_of(&dir).join(REWIND_HOLD_FILE)).unwrap();
 
     let result = ha.rejoin_as_replica("node1").await;
 
@@ -289,7 +291,7 @@ async fn test_hold_file_write_failure_keeps_memory_hold() {
     );
     assert!(ha.rewind_hold && !ha.rewind_hold_persisted);
     assert!(dir.join("PG_VERSION").exists());
-    std::fs::remove_dir(dir.join(REWIND_HOLD_FILE)).unwrap();
+    std::fs::remove_dir(state_of(&dir).join(REWIND_HOLD_FILE)).unwrap();
     assert!(ha.refresh_rewind_hold(), "the in-memory hold stays");
     let _ = std::fs::remove_dir_all(&dir);
 }

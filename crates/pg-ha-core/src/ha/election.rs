@@ -11,7 +11,7 @@ use super::identity::{self, ElectionStance, PgIdentity, election_stance};
 use super::lineage::Ineligible;
 use super::vote::VoteGate;
 use super::{CycleResult, Ha};
-use crate::timeline_files::ACCEPT_TIMELINE_LOSS_FILE;
+use crate::node_state::ACCEPT_TIMELINE_LOSS_FILE;
 
 /// Does `/sync` say that acknowledged commits live only on a voter quorum
 /// (`kind: quorum` with at least one voter)? Keyed on the stored state, not on

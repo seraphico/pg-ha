@@ -88,6 +88,28 @@ async fn main() -> anyhow::Result<()> {
     }
 
     info!(name = %config.name, scope = %config.scope, "Starting pg-ha agent");
+    // ─── State directory ───
+    // pg-ha's own per-node files live here, outside PGDATA. Refuse to start
+    // when it cannot be used, before anything touches PostgreSQL or Raft.
+    let state_dir = config.state_dir();
+    if let Err(why) = pg_ha_core::node_state::prepare_state_dir(&state_dir) {
+        error!("{why}");
+        anyhow::bail!("{why}");
+    }
+    info!(state_dir = %state_dir.display(), "State directory ready");
+    // Older versions kept pg-ha's own files in PGDATA: move them before
+    // anything reads state.
+    match pg_ha_core::node_state::adopt_legacy_files(&state_dir, &config.postgresql.data_dir) {
+        Ok(adopted) => {
+            for item in adopted {
+                info!(state_dir = %state_dir.display(), "Adopted legacy pg-ha file from the data directory: {item:?}");
+            }
+        }
+        Err(why) => {
+            error!("Cannot move pg-ha's files out of the data directory: {why}");
+            anyhow::bail!("Cannot move pg-ha's files out of the data directory: {why}");
+        }
+    }
 
     // ─── Initialize Raft DCS ───
     // The node id is generated at random on the first start and lives in
