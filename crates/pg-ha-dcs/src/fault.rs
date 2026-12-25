@@ -22,6 +22,9 @@ struct State {
     trace: Vec<String>,
     crash_at: Option<usize>,
     crash_label: Option<String>,
+    /// When set, `crash_label` only counts once this label has been hit.
+    not_before: Option<String>,
+    seen_not_before: bool,
     crashed: bool,
 }
 
@@ -66,6 +69,20 @@ pub(crate) fn crash_on(dir: &Path, label: &str) {
     });
 }
 
+/// Crash at the first point labelled `label` that is hit at or after the
+/// first point labelled `not_before`.
+pub(crate) fn crash_on_after(dir: &Path, label: &str, not_before: &str) {
+    with(|m| {
+        m.insert(
+            dir.to_path_buf(),
+            State {
+                crash_label: Some(label.to_string()),
+                not_before: Some(not_before.to_string()),
+                ..State::default()
+            },
+        );
+    });
+}
 /// Points hit so far under `dir`, in order (including the crashing one).
 pub(crate) fn trace(dir: &Path) -> Vec<String> {
     with(|m| m.get(dir).map(|s| s.trace.clone()).unwrap_or_default())
@@ -94,7 +111,12 @@ pub(crate) fn hit(dir: &Path, label: &str) -> io::Result<()> {
         }
         let n = state.trace.len();
         state.trace.push(label.to_string());
-        if state.crash_at == Some(n) || state.crash_label.as_deref() == Some(label) {
+        if state.not_before.as_deref() == Some(label) {
+            state.seen_not_before = true;
+        }
+        let label_armed = state.not_before.is_none() || state.seen_not_before;
+        if state.crash_at == Some(n) || (label_armed && state.crash_label.as_deref() == Some(label))
+        {
             state.crashed = true;
             return Err(io::Error::other(format!("injected crash at {label}")));
         }

@@ -225,6 +225,25 @@ impl Cluster {
         }
     }
 
+    /// Node `i`'s Raft core is alive and its applied index reaches `index`.
+    /// The store files alone cannot show this: a dead core leaves them as is.
+    async fn assert_core_reaches(&self, i: usize, index: u64) {
+        let raft = self.nodes[i].dcs().raft().clone();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let alive = raft.with_raft_state(|_| ()).await.is_ok();
+            let applied = raft.metrics().borrow().last_applied.map(|l| l.index);
+            if alive && applied >= Some(index) {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "node{} Raft core: alive={alive}, last_applied={applied:?}, want >= {index}",
+                self.nodes[i].id
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
     async fn stop_all(&mut self) {
         for n in &mut self.nodes {
             n.stop().await;
@@ -371,12 +390,17 @@ async fn full_restart_after_snapshot_and_purge() {
     c.stop_all().await;
 }
 
-/// A follower that fell behind the purged log must be caught up with a
-/// snapshot. It dies inside the snapshot install, restarts, and is caught up
-/// again.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn lagging_follower_crash_during_snapshot_install() {
-    let mut c = Cluster::start("snapshot-install").await;
+/// First point of `install_snapshot` on the follower. The install runs
+/// `snapshot.json`, the WAL purge, `state_machine.json`, `membership.json`,
+/// `hard_state.json`, in this order.
+const INSTALL_START: &str = "snapshot.json:pre_tmp";
+const INSTALL_END: &str = "hard_state.json:post_dir_fsync";
+
+/// A cluster whose follower `f` is stopped and behind the leader's purged
+/// log, so that starting it again makes openraft purge its log and install the
+/// leader's snapshot. `upto` is the snapshot index.
+async fn lagging_follower_cluster(label: &str) -> (Cluster, usize, usize, u64) {
+    let mut c = Cluster::start(label).await;
     let l = c.leader_index().await;
     let f = (l + 1) % 3;
     for i in 0..3 {
@@ -412,17 +436,32 @@ async fn lagging_follower_crash_during_snapshot_install() {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    (c, l, f, upto)
+}
 
-    // Restart the follower with a crash armed on the first state machine write.
+/// Start the stopped follower again with fault injection set up by `arm`.
+async fn start_follower(c: &mut Cluster, f: usize, arm: impl FnOnce(&Path)) {
     fault::reset(&c.nodes[f].dir);
     let dir = c.nodes[f].dir.clone();
     let addr = c.nodes[f].addr.clone();
     let id = c.nodes[f].id;
-    fault::crash_on(&dir, "state_machine.json:post_rename");
+    arm(&dir);
     c.nodes[f] = Node::start(id, &addr, &dir, None).await;
-    c.wait_crashed(f).await;
-    c.nodes[f].stop().await;
-    c.nodes[f].restart().await;
+}
+
+/// The restarted follower's Raft core must be running and catch up to the
+/// snapshot, then keep replicating new writes.
+async fn assert_follower_caught_up(c: &mut Cluster, l: usize, f: usize, upto: u64) {
+    c.assert_core_reaches(f, upto).await;
+    let snap = c.nodes[f].dcs().raft().metrics().borrow().snapshot;
+    assert!(
+        snap.is_some_and(|s| s.index >= upto),
+        "follower snapshot metric {snap:?} behind {upto}"
+    );
+    c.write(l, "after-restart", "v").await;
+    let last = c.nodes[l].dcs().raft().metrics().borrow().last_applied;
+    c.assert_core_reaches(f, last.expect("leader applied").index)
+        .await;
     c.assert_converged().await;
     // Premise: the follower was caught up by a snapshot (installing one purges
     // its old log), not by replaying the leader's log.
@@ -430,5 +469,79 @@ async fn lagging_follower_crash_during_snapshot_install() {
         c.nodes[f].dcs().store.last_purged_index().await.is_some(),
         "premise failed: the follower never installed a snapshot"
     );
+}
+
+/// A clean run records every persistence point the follower passes while it
+/// installs the snapshot.
+async fn install_points() -> Vec<String> {
+    let (mut c, l, f, upto) = lagging_follower_cluster("snapshot-install-trace").await;
+    start_follower(&mut c, f, fault::record).await;
+    assert_follower_caught_up(&mut c, l, f, upto).await;
+    let trace = fault::trace(&c.nodes[f].dir);
+    c.stop_all().await;
+    let start = trace
+        .iter()
+        .position(|p| p == INSTALL_START)
+        .expect("the follower never wrote snapshot.json");
+    let end = trace[start..]
+        .iter()
+        .position(|p| p == INSTALL_END)
+        .expect("the install never finished its hard state write")
+        + start;
+    let mut points: Vec<String> = Vec::new();
+    for p in &trace[start..=end] {
+        if !points.contains(p) {
+            points.push(p.clone());
+        }
+    }
+    points
+}
+
+/// A follower that fell behind the purged log must be caught up with a
+/// snapshot. It dies at every persistence point of the snapshot install (and
+/// of the log purge openraft does before it), restarts, and is caught up
+/// again: its Raft core runs, reaches the snapshot index, and replicates new
+/// writes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lagging_follower_crash_at_every_snapshot_install_point() {
+    let points = install_points().await;
+    println!("install points: {points:?}");
+    for expected in [
+        "snapshot.json:post_rename",
+        "state_machine.json:post_rename",
+        "membership.json:post_rename",
+        "hard_state.json:post_tmp",
+    ] {
+        assert!(points.iter().any(|p| p == expected), "{expected} missing");
+    }
+    for point in points {
+        let name = format!("snapshot-install-{}", point.replace([':', '.', '_'], "-"));
+        let (mut c, l, f, upto) = lagging_follower_cluster(&name).await;
+        start_follower(&mut c, f, |dir| {
+            fault::crash_on_after(dir, &point, INSTALL_START)
+        })
+        .await;
+        c.wait_crashed(f).await;
+        c.nodes[f].stop().await;
+        c.nodes[f].restart().await;
+        assert_follower_caught_up(&mut c, l, f, upto).await;
+        println!("crash at {point}: restarted follower caught up");
+        c.stop_all().await;
+    }
+}
+
+/// Before the fix a crash after `state_machine.json` was renamed left the log
+/// purged without a snapshot. The restart must still run the Raft core.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lagging_follower_crash_during_snapshot_install() {
+    let (mut c, l, f, upto) = lagging_follower_cluster("snapshot-install").await;
+    start_follower(&mut c, f, |dir| {
+        fault::crash_on(dir, "state_machine.json:post_rename")
+    })
+    .await;
+    c.wait_crashed(f).await;
+    c.nodes[f].stop().await;
+    c.nodes[f].restart().await;
+    assert_follower_caught_up(&mut c, l, f, upto).await;
     c.stop_all().await;
 }
