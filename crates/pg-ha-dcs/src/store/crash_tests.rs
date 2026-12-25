@@ -170,6 +170,9 @@ async fn op(sc: Sc, s: &mut Store) -> Result<(), StorageError<NodeId>> {
                 snapshot_id: "crash-test".into(),
             };
             let data = serde_json::to_vec(&sm).unwrap();
+            // openraft purges a lagging follower's log before it installs the
+            // snapshot that covers it.
+            s.purge_logs_upto(log_id(6)).await?;
             s.install_snapshot(&meta, Box::new(Cursor::new(data))).await
         }
         Sc::SaveVote => s.save_vote(&Vote::new(2, 1)).await,
@@ -313,14 +316,21 @@ fn check_scenario(sc: Sc, point: &str, acked: bool, o: &Observed) {
             }
         }
         Sc::InstallSnapshot => {
-            // Not atomic across files: the state machine file, then the
-            // membership file, then the snapshot file. Only the pairing of
-            // last_applied and data is checked (check_generic); a restart may
-            // see the old or the new state, or the data ahead of last_applied.
-            assert!(o.applied == 2 || o.applied == 6, "{ctx}");
-            if acked {
+            // The snapshot file is the commit point. Without it the old state
+            // is intact (log kept, nothing purged); with it a restart finishes
+            // the install, whatever the other files hold.
+            assert!(o.snapshot.is_none() || o.snapshot == Some(6), "{ctx}");
+            if o.snapshot == Some(6) {
                 assert_eq!(o.applied, 6, "{ctx}");
                 assert_eq!(o.keys, vec![1, 2, 3, 4, 5, 6], "{ctx}");
+                assert_eq!(o.last_purged, Some(6), "{ctx}");
+                assert!(o.log.is_empty(), "{ctx}");
+            } else {
+                assert_eq!(o.applied, 2, "{ctx}");
+                assert_eq!(o.last_purged, None, "{ctx}");
+                assert_eq!(o.log, vec![1, 2], "{ctx}");
+            }
+            if acked {
                 assert_eq!(o.snapshot, Some(6), "{ctx}");
             }
         }
@@ -378,16 +388,11 @@ async fn check_recovery(sc: Sc, point: &str, s: &mut Store) {
 /// The reopened store must accept the next write (no stuck temp files, no
 /// half-written WAL tail in the way).
 async fn check_usable(sc: Sc, point: &str, s: &mut Store) {
-    let next = s
-        .inner
-        .read()
-        .await
-        .log
-        .keys()
-        .next_back()
-        .copied()
-        .unwrap_or(0)
-        + 1;
+    let next = {
+        let inner = s.inner.read().await;
+        let last = inner.log.keys().next_back().copied();
+        last.or(inner.last_purged.map(|p| p.index)).unwrap_or(0) + 1
+    };
     s.append_to_log([entry(next)])
         .await
         .unwrap_or_else(|e| panic!("{sc:?} @ {point}: append after restart failed: {e}"));
@@ -746,4 +751,63 @@ fn reapplying_a_suffix_over_newer_data_converges() {
             );
         }
     }
+}
+
+/// Build a directory the way the previous layout left it after a crash inside
+/// a snapshot install, by running a real install and then putting back the
+/// files the old order had not yet written.
+async fn install_then_rewind_files(keep_snapshot: bool) -> PathBuf {
+    let dir = fresh_dir("legacy");
+    let (mut s, _) = open_with_identity(&dir).await;
+    setup(Sc::InstallSnapshot, &mut s).await;
+    let old_membership = std::fs::read(dir.join("membership.json")).unwrap();
+    let old_state_machine = std::fs::read(dir.join("state_machine.json")).unwrap();
+    op(Sc::InstallSnapshot, &mut s).await.unwrap();
+    drop(s);
+    std::fs::write(dir.join("membership.json"), old_membership).unwrap();
+    if !keep_snapshot {
+        std::fs::remove_file(dir.join("snapshot.json")).unwrap();
+        // The old order had written the new state machine by then.
+    } else {
+        std::fs::write(dir.join("state_machine.json"), old_state_machine).unwrap();
+    }
+    dir
+}
+
+/// snapshot.json durable, membership.json and state_machine.json still old
+/// (the state a crash after the snapshot file leaves, in any layout): the
+/// store finishes the install on open.
+#[tokio::test]
+async fn open_finishes_an_install_interrupted_after_the_snapshot_file() {
+    let dir = install_then_rewind_files(true).await;
+    let mut s = open(&dir).expect("open");
+    let o = observe(&mut s).await;
+    assert_eq!(o.applied, 6, "{}", o.summary());
+    assert_eq!(o.keys, vec![1, 2, 3, 4, 5, 6], "{}", o.summary());
+    assert_eq!(o.last_purged, Some(6), "{}", o.summary());
+    assert!(o.log.is_empty(), "{}", o.summary());
+    // The purge was made durable by the open: a second open agrees.
+    drop(s);
+    let mut s = open(&dir).expect("second open");
+    let o2 = observe(&mut s).await;
+    assert_eq!(o2.last_purged, Some(6), "{}", o2.summary());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The previous layout could leave the log purged to the snapshot id with no
+/// snapshot file and an older applied state. That node cannot be repaired
+/// (the purged entries are gone): opening it is refused with a message that
+/// names the way out.
+#[tokio::test]
+async fn open_refuses_a_log_purged_past_the_applied_state_without_a_snapshot() {
+    let dir = install_then_rewind_files(false).await;
+    let err = match open(&dir) {
+        Ok(_) => panic!("a log purged past the applied state must not open"),
+        Err(e) => e.to_string(),
+    };
+    assert!(
+        err.contains("purged up to index 6") && err.contains("remove its data directory"),
+        "unclear error: {err}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

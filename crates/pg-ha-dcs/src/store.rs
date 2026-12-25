@@ -322,6 +322,12 @@ struct MemStoreInner {
 
     // Snapshot
     snapshot: Option<StoredSnapshot>,
+
+    /// A purge that openraft asked for before the snapshot covering it is
+    /// durable (a lagging follower purges its log, then installs the
+    /// snapshot). It is applied in memory at once and written to the WAL only
+    /// when `install_snapshot` has made the snapshot durable.
+    pending_wal_purge: Option<LogId<NodeId>>,
 }
 
 impl MemStoreInner {
@@ -724,6 +730,9 @@ impl MemStore {
             inner.snapshot = Some(snap);
         }
 
+        if let Some(wal) = &wal {
+            Self::reconcile_snapshot_install(&data_dir, &mut inner, wal)?;
+        }
         let identity = wal
             .as_ref()
             .map(|w| w.lock().unwrap_or_else(|e| e.into_inner()).identity())
@@ -750,6 +759,82 @@ impl MemStore {
             identity: Arc::new(Mutex::new(identity)),
             local: Arc::new(LocalState::default()),
         })
+    }
+
+    /// Bring the loaded state in line after an interrupted snapshot install,
+    /// or refuse a state that no version of this store can have left.
+    ///
+    /// `install_snapshot` makes `snapshot.json` durable first. When it is
+    /// newer than the applied state, the install was interrupted before the
+    /// state machine and membership files were written: finish it from the
+    /// snapshot (state machine, applied log id, membership, log purge).
+    ///
+    /// A log purged past both the snapshot and the applied state cannot be
+    /// repaired. Older versions wrote the state machine file before the
+    /// snapshot file and purged the log before that, so a crash inside a
+    /// snapshot install could leave this state. The purged entries and the
+    /// snapshot that replaced them are gone, so the node is refused and has to
+    /// be rebuilt from the cluster.
+    #[allow(clippy::result_large_err)] // openraft's StorageError, as in the storage trait methods
+    fn reconcile_snapshot_install(
+        data_dir: &std::path::Path,
+        inner: &mut MemStoreInner,
+        wal: &Arc<Mutex<WalWriter>>,
+    ) -> Result<(), StorageError<NodeId>> {
+        let io_err =
+            |verb, e: std::io::Error| StorageError::from_io_error(ErrorSubject::Store, verb, e);
+        if let Some(snap) = &inner.snapshot
+            && let Some(snap_id) = snap.meta.last_log_id
+            && inner
+                .last_applied_log
+                .is_none_or(|a| a.index < snap_id.index)
+        {
+            let state_machine: KvStateMachine =
+                serde_json::from_slice(&snap.data).map_err(|e| unreadable("snapshot.json", e))?;
+            warn!(
+                "Finishing an interrupted snapshot install: applied={:?} -> {:?}",
+                inner.last_applied_log, snap_id
+            );
+            inner.state_machine = state_machine;
+            inner.last_applied_log = Some(snap_id);
+            inner.last_membership = snap.meta.last_membership.clone();
+            if inner.last_purged.is_none_or(|p| p.index < snap_id.index) {
+                let keys: Vec<u64> = inner.log.range(..=snap_id.index).map(|(k, _)| *k).collect();
+                for key in keys {
+                    inner.log.remove(&key);
+                }
+                inner.last_purged = Some(snap_id);
+                let payload = bincode::serialize(&PurgePayload { log_id: snap_id })
+                    .map_err(|e| io_err(ErrorVerb::Write, std::io::Error::other(e)))?;
+                wal.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .append_record(RecordType::Purge, &payload)
+                    .map_err(|e| io_err(ErrorVerb::Write, e))?;
+            }
+        }
+        if let Some(purged) = inner.last_purged {
+            let covered_upto = match &inner.snapshot {
+                Some(s) => s.meta.last_log_id.map(|l| l.index),
+                None => inner.last_applied_log.map(|l| l.index),
+            };
+            if covered_upto.is_none_or(|c| c < purged.index) {
+                return Err(io_err(
+                    ErrorVerb::Read,
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!(
+                            "{}: the Raft log is purged up to index {} but the stored snapshot or applied state only reaches {:?}; \
+                             a snapshot install was interrupted by an older version and the node cannot recover. \
+                             Stop the node, remove its data directory and let it rejoin the cluster",
+                            data_dir.display(),
+                            purged.index,
+                            covered_upto
+                        ),
+                    ),
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Read a key from the state machine (for external queries)
@@ -1160,6 +1245,22 @@ impl RaftStorage<TypeConfig> for Arc<MemStore> {
             inner.log.remove(&key);
         }
         inner.last_purged = Some(log_id);
+        // A durable purge needs a durable snapshot that covers it: after a
+        // restart the log is the only copy of the purged range otherwise.
+        // openraft purges a lagging follower's log BEFORE it calls
+        // install_snapshot, so a crash in between would leave a log purged
+        // past everything else on disk. Keep that purge in memory until the
+        // snapshot is durable; install_snapshot writes it.
+        let covered = inner
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.meta.last_log_id)
+            .is_some_and(|s| s.index >= log_id.index);
+        if !covered {
+            inner.pending_wal_purge = Some(log_id);
+            return Ok(());
+        }
+        inner.pending_wal_purge = None;
         self.wal_purge_upto(log_id, &inner)
             .await
             .map_err(|e| storage_err(ErrorSubject::Logs, ErrorVerb::Delete, e))
@@ -1247,16 +1348,30 @@ impl RaftStorage<TypeConfig> for Arc<MemStore> {
             data,
         });
 
-        // Persist everything after snapshot install. After a snapshot the old
-        // logs are gone, so these files are the only durable copy of the state.
+        // The snapshot file is the commit point: it holds the whole state
+        // machine, the applied log id and the membership. It is written first,
+        // then the purge that openraft requested before this call (see
+        // `purge_logs_upto`), then the state machine and membership files (membership last: it is
+        // what tells a restart that the install is complete). A crash at any
+        // later point is repaired when the store opens
+        // (`reconcile_snapshot_install`); a crash before the snapshot file
+        // leaves the old, consistent state with the log still intact.
         let snapshot_subject = || ErrorSubject::Snapshot(Some(meta.signature()));
+        self.persist_snapshot(&inner)
+            .await
+            .map_err(|e| storage_err(snapshot_subject(), ErrorVerb::Write, e))?;
+        if let Some(purge) = inner.pending_wal_purge
+            && meta.last_log_id.is_some_and(|s| s.index >= purge.index)
+        {
+            inner.pending_wal_purge = None;
+            self.wal_purge_upto(purge, &inner)
+                .await
+                .map_err(|e| storage_err(ErrorSubject::Logs, ErrorVerb::Delete, e))?;
+        }
         self.persist_state_machine(&inner)
             .await
             .map_err(|e| storage_err(snapshot_subject(), ErrorVerb::Write, e))?;
         self.persist_membership(&inner)
-            .await
-            .map_err(|e| storage_err(snapshot_subject(), ErrorVerb::Write, e))?;
-        self.persist_snapshot(&inner)
             .await
             .map_err(|e| storage_err(snapshot_subject(), ErrorVerb::Write, e))?;
         self.persist_hard_state(&inner)
@@ -1663,9 +1778,12 @@ mod tests {
                 {
                     let mut inner = store.inner.write().await;
                     inner.last_purged = last_purged;
+                    // A purged log is always covered by the applied state.
+                    inner.last_applied_log = last_purged;
                     for entry in &entries {
                         inner.log.insert(entry.log_id.index, entry.clone());
                     }
+                    store.persist_membership(&inner).await.unwrap();
                     store.rewrite_wal(&inner).await;
                 }
 
