@@ -88,8 +88,9 @@ ls /usr/lib/postgresql/18/bin/pg_ctl
 
 # 创建 pg-ha 用户和目录
 sudo useradd -r -m -s /bin/bash pgha
-sudo mkdir -p /var/lib/pg-ha/raft /var/lib/postgresql/18/data /etc/pg-ha
-sudo chown pgha:pgha /var/lib/pg-ha/raft /var/lib/postgresql/18/data
+sudo mkdir -p /var/lib/pg-ha/raft /var/lib/pg-ha/state /var/lib/postgresql/18/data /etc/pg-ha
+sudo chown pgha:pgha /var/lib/pg-ha/raft /var/lib/pg-ha/state /var/lib/postgresql/18/data
+sudo chmod 0700 /var/lib/pg-ha/state
 ```
 
 把 `kernel.core_pattern` 设成 PGDATA 之外的绝对路径（或用 `LimitCORE=0` / `ulimit -c 0` 关闭 core 文件）。相对路径会把 core 文件写进数据目录，之后 `pg_basebackup` 克隆会把它一起复制。做基础备份前，先删掉 PGDATA 里残留的 `core*` 文件。
@@ -170,6 +171,7 @@ restapi:
   # Basic Auth 凭据只有在启用 TLS 后才不会以明文在网络上传输。未配置 tls 时端口仍是明文 HTTP，
   # 不要暴露到公网。
 
+state_dir: /var/lib/pg-ha/state  # 可选：pg-ha 自己的文件（rewind 标记、历史代）；默认是 raft.data_dir 同级的 state
 raft:
   self_addr: "10.0.1.1:2380"  # 每台不同: .1, .2, .3
   partner_addrs:
@@ -316,6 +318,8 @@ restapi:
     require_client_cert: <bool>    # true 时强制 mTLS（需设置 ca_cert），拒绝无证书/外部 CA 的连接；默认 false 为仅服务端 TLS
   # Basic Auth 凭据只有在启用 TLS 后才在传输中受保护；明文 HTTP 下凭据会以明文传输。
 
+# ─── 状态目录（可选）───
+state_dir: <path>                  # 绝对路径，属主为 pg-ha 用户，模式 0700，不能在 PGDATA 或 Raft 目录之内；默认是 raft.data_dir 同级的 state。见运维指南「状态目录」
 # ─── Raft DCS 配置 (必填) ───
 raft:
   self_addr: <string>              # 本节点 Raft RPC 地址 host:port (必填)
@@ -595,6 +599,7 @@ services:
       - "6433:6433"
     volumes:
       - node1-raft:/var/lib/pg-ha/raft
+      - node1-state:/var/lib/pg-ha/state
       - node1-pgdata:/var/lib/postgresql/data
       - ./docker/tls:/etc/pg-ha/tls:ro
     networks:
@@ -635,6 +640,7 @@ services:
       - "6435:6433"
     volumes:
       - node2-raft:/var/lib/pg-ha/raft
+      - node2-state:/var/lib/pg-ha/state
       - node2-pgdata:/var/lib/postgresql/data
       - ./docker/tls:/etc/pg-ha/tls:ro
     networks:
@@ -675,6 +681,7 @@ services:
       - "6437:6433"
     volumes:
       - node3-raft:/var/lib/pg-ha/raft
+      - node3-state:/var/lib/pg-ha/state
       - node3-pgdata:/var/lib/postgresql/data
       - ./docker/tls:/etc/pg-ha/tls:ro
     networks:
@@ -699,6 +706,9 @@ volumes:
   node1-raft:
   node2-raft:
   node3-raft:
+  node1-state:
+  node2-state:
+  node3-state:
   node1-pgdata:
   node2-pgdata:
   node3-pgdata:

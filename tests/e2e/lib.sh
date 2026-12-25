@@ -40,6 +40,9 @@ CONTAINERS=("pg-ha-node1" "pg-ha-node2" "pg-ha-node3")
 
 PG_PASSWORD="secret"
 PG_USER="postgres"
+# pg-ha's own per-node files (rewind markers, hold file, history generation,
+# accept_timeline_loss override) live here, never in PGDATA.
+STATE_DIR=/var/lib/pg-ha/state
 
 # --- Test tracking ---
 TESTS_RUN=0
@@ -620,6 +623,42 @@ measure_failover_time() {
     echo "$elapsed"
 }
 
+# --- State directory helpers ---
+# A "file absent" check must be able to fail: `docker exec` of a stopped
+# container or a wrong path also looks like "absent". So the state is
+# yes|no|error (error = the check itself did not run), and every absent
+# assertion first runs a positive control: a file created in the same
+# directory is seen by the same check, and seen gone after it is removed.
+path_state() { # <container> <path> -> yes|no|error
+    local out
+    out=$(docker exec "$1" sh -c 'if [ -e "$1" ]; then echo yes; else echo no; fi' sh "$2" 2>/dev/null) || { echo error; return 0; }
+    echo "${out:-error}"
+}
+state_file_state() { path_state "$1" "$STATE_DIR/$2"; }
+state_check_control() { # <container>: returns 0 when the check can see a file that exists
+    local probe="$STATE_DIR/pg-ha.e2e_control_$$"
+    docker exec -u postgres "$1" sh -c ': > "$1"' sh "$probe" 2>/dev/null || return 1
+    if [ "$(path_state "$1" "$probe")" != yes ]; then
+        docker exec -u postgres "$1" rm -f "$probe" 2>/dev/null
+        return 1
+    fi
+    docker exec -u postgres "$1" rm -f "$probe" 2>/dev/null
+    [ "$(path_state "$1" "$probe")" = no ]
+}
+assert_state_file_absent() { # <container> <file name in STATE_DIR> <message>
+    local c="$1" name="$2" msg="$3" st
+    TESTS_RUN=$((TESTS_RUN + 1))
+    if ! state_check_control "$c"; then
+        TESTS_FAILED=$((TESTS_FAILED + 1)); log_fail "INVALID: $msg (positive control failed: the check cannot see a file in $STATE_DIR of $c)"
+        return 1
+    fi
+    st=$(state_file_state "$c" "$name")
+    case "$st" in
+        no) TESTS_PASSED=$((TESTS_PASSED + 1)); log_pass "$msg" ;;
+        yes) TESTS_FAILED=$((TESTS_FAILED + 1)); log_fail "$msg: $STATE_DIR/$name exists on $c: $(docker exec "$c" head -c 300 "$STATE_DIR/$name" 2>/dev/null | head -n 1)"; return 1 ;;
+        *) TESTS_FAILED=$((TESTS_FAILED + 1)); log_fail "INVALID: $msg (the check did not run on $c)"; return 1 ;;
+    esac
+}
 # --- Topology-aware helpers (3 or 5 nodes), used by the soak test ---
 # The older scripts keep their own copies (qrc_* / qsh_*); these are the shared
 # versions for new scripts. e2e_set_topology 3|5 selects the compose file, the

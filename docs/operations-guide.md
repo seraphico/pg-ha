@@ -404,7 +404,7 @@ curl -u admin:secret -X POST http://localhost:8008/switchover \
 {"code": "command_rejected", "message": "Candidate 'node3' is not a synchronous standby (sync mode requires /sync membership)", "details": null}
 ```
 
-候选不存在、带 `nofailover` 或 `failover_priority: 0`、或不在 Running，同样是 409。（候选按各节点在成员记录里发布的 tags 校验；节点自己被指定为候选时，如果自己的配置是 `nofailover` 或 `failover_priority: 0`，也拒绝升主。）候选带 rewind 检查标记（`pg-ha.rewind_check`，尚未经 pg_rewind 验证）时也是 409，`POST /failover` 同样：
+候选不存在、带 `nofailover` 或 `failover_priority: 0`、或不在 Running，同样是 409。（候选按各节点在成员记录里发布的 tags 校验；节点自己被指定为候选时，如果自己的配置是 `nofailover` 或 `failover_priority: 0`，也拒绝升主。）候选带 rewind 检查标记（`state_dir` 里的 `pg-ha.rewind_check`，尚未经 pg_rewind 验证）时也是 409，`POST /failover` 同样：
 
 ```json
 {"code": "command_rejected", "message": "Candidate 'node2' has a rewind-check marker (not yet verified with pg_rewind)", "details": null}
@@ -1553,7 +1553,7 @@ pg_rewind 失败（例如新主上已经回收了需要的 WAL），或 pg_rewin
 
   PostgreSQL 启动失败时开头是 `Starting PostgreSQL after pg_rewind failed; ...`，其余相同。每个 cycle 的结果是 `PostgreSQL stopped after a pg_rewind failure; operator action required (see the ERROR log)`。`Cause` 取 pg_rewind 输出里的 `error:` / `fatal:` 行（没有这类行时取全部输出），多行用 ` | ` 连接。大小是数据目录下文件的总和，统计限时 2 秒：超时显示 `size unknown`，有读不了的子目录时显示 `at least <大小>`。
 - `/node` 的 `state` 为 `stopped`；`/primary`、`/replica` 均为 503；该节点不参选。
-- PGDATA 里的标记文件：pg_rewind 失败时有 `pg-ha.rewind_failed` 和 `pg-ha.rewind_check`；pg_rewind 成功但随后 PostgreSQL 起不来时只有 `pg-ha.rewind_failed`（`pg-ha.rewind_check` 在 rewind 成功后已删除）。两种情况都没有自动 pg_basebackup（日志里没有 `Running pg_basebackup`）。
+- `state_dir`（默认 `/var/lib/pg-ha/state`）里的标记文件：pg_rewind 失败时有 `pg-ha.rewind_failed` 和 `pg-ha.rewind_check`；pg_rewind 成功但随后 PostgreSQL 起不来时只有 `pg-ha.rewind_failed`（`pg-ha.rewind_check` 在 rewind 成功后已删除）。两种情况都没有自动 pg_basebackup（日志里没有 `Running pg_basebackup`）。
 - 其他节点正常服务。
 - 保持期间有人手工启动 PostgreSQL，pg-ha 会再把它停掉。
 - 备库连续 3 次启动失败也会到这里（`remove_data_directory_on_rewind_failure` 为 `true` 时则重建）。pg-ha 不会用单用户崩溃恢复或 `pg_rewind` 修复备库：备库的 WAL 是主库 WAL 的前缀，单用户恢复会在同一条 timeline 上本地写一个主库没有的 end-of-recovery checkpoint，之后备库再也无法回放过这一点，`pg_rewind` 看到 timeline 相同也不做任何事。此时保持文件以 `Clean shutdown before pg_rewind failed: standby in archive recovery cannot be crash-recovered locally` 开头。先根据 PostgreSQL 日志修复启动失败的原因，再删除 `pg-ha.rewind_failed` 或调用 `POST /reinitialize`。前任主库（pg_control 为 `in production`、`in crash recovery`、`shutting down`）仍然先做单用户崩溃恢复再 `pg_rewind`，因为它的 checkpoint 在自己的 timeline 上。
@@ -1579,10 +1579,10 @@ pg_rewind 和 pg_basebackup 不会无限等待。pg-ha 给传给它们的连接�
 **处理 3（暂时性原因，重试一次）：** 原因是暂时性的（网络中断、主库刚切换），且 pg_rewind 在改动目录之前就失败（例如连接错误）时，删除保持文件：
 
 ```bash
-sudo -u postgres rm /var/lib/postgresql/16/data/pg-ha.rewind_failed
+sudo -u postgres rm /var/lib/pg-ha/state/pg-ha.rewind_failed
 ```
 
-不用重启 pg-ha。日志出现 `Rewind hold file /var/lib/postgresql/16/data/pg-ha.rewind_failed was removed; pg-ha will retry pg_rewind`，pg-ha 以备库启动它。pg_rewind 失败的情况：在 leader 就绪后重试一次 pg_rewind，再失败就重新停库保持。pg_rewind 成功但 PostgreSQL 起不来的情况：pg-ha 先以备库重试启动，连续 3 次启动失败后才对 leader 再跑一次 pg_rewind。pg_rewind 在复制阶段失败时目录可能已不可用，这种情况用处理 1。
+不用重启 pg-ha。日志出现 `Rewind hold file /var/lib/pg-ha/state/pg-ha.rewind_failed was removed; pg-ha will retry pg_rewind`，pg-ha 以备库启动它。pg_rewind 失败的情况：在 leader 就绪后重试一次 pg_rewind，再失败就重新停库保持。pg_rewind 成功但 PostgreSQL 起不来的情况：pg-ha 先以备库重试启动，连续 3 次启动失败后才对 leader 再跑一次 pg_rewind。pg_rewind 在复制阶段失败时目录可能已不可用，这种情况用处理 1。
 
 **不算失败的情况**（pg-ha 不进入保持，不需要处理）：
 
@@ -1606,6 +1606,26 @@ sudo -u pgha pg_basebackup \
 # 重启 pg-ha
 sudo systemctl start pg-ha
 ```
+
+### 状态目录（`state_dir`）：pg-ha 自己的文件
+
+pg-ha 生成的、不是 PostgreSQL 定义的文件放在 `state_dir`，不放在 PGDATA：这样既不干扰数据库，也不被 pg_basebackup、pg_rewind 复制，也不会随 PGDATA 一起被删除。PostgreSQL 定义的文件（`standby.signal`、`recovery.signal`、`postgresql.auto.conf`、`pg_hba.conf`、`pg_log.log` 等）即使由 pg-ha 写入，仍在 PGDATA，归 PostgreSQL 的属主和权限管理。
+
+| 文件（在 `state_dir` 里） | 含义 |
+|---|---|
+| `pg-ha.rewind_check` | 本节点可能有越过分叉点的 WAL，跟随 leader 前要先用 pg_rewind 验证 |
+| `pg-ha.rewind_failed` | pg_rewind（或之后的启动）失败，节点保持停库，等运维处理 |
+| `pg-ha.accept_timeline_loss` | 运维覆盖：强制参选，接受丢失更新 timeline 上的数据 |
+| `pg-ha.generation` | 本节点数据的历史代，绑定数据库的系统标识符（`system_identifier`） |
+
+- 路径：配置项 `state_dir`；不设置时取 `raft.data_dir` 所在目录下的 `state`（文档里的布局是 `/var/lib/pg-ha/state`）。必须是绝对路径，不能在 PGDATA 或 Raft 数据目录之内，也不能包含它们（只做路径文字比较，不解析符号链接：不要把 `state_dir` 做成指向 PGDATA 或 Raft 目录的符号链接）。
+- 权限：属主是运行 pg-ha 的用户，模式 0700。启动时 pg-ha 会创建目录并检查；目录不可用时拒绝启动，错误里给出路径和属主 uid。默认路径要求 `raft.data_dir` 的上一级目录对 pg-ha 用户可写，或者提前建好 `state` 目录；容器要给它单独的卷（见部署指南）。
+- 备份：和 PGDATA 一样要保存、迁移。节点换机器时，`state_dir` 随节点走。
+- 升级：旧版本把这四个文件放在 PGDATA。新版本启动时（读任何状态之前）一次性迁移：把旧文件复制到 `state_dir`（fsync 后改名），再删掉 PGDATA 里的副本；两边都有时以 `state_dir` 为准，`pg-ha.generation` 取较大的数。日志 `Adopted legacy pg-ha file from the data directory`。无法迁移（文件内容读不懂、旧副本删不掉）时 pg-ha 拒绝启动并指出文件。所有节点要同一版本：旧版本节点克隆出的新节点会在 PGDATA 里带上旧的 `pg-ha.generation`，新版本启动时会按上面的规则合并。降级到旧版本前，要把 `state_dir` 里的四个文件复制回 PGDATA。
+- 运维规则：
+  1. **用 pg-ha 以外的方式替换 PGDATA**（手工 `rm -rf`、`pg_basebackup`、从备份恢复）之前，先清空 `state_dir` 里的这四个文件。pg-ha 自己的所有重建路径会自动清。
+  2. **把同一集群的旧备份恢复到较新的 `state_dir` 下**，pg-ha 无法发现：代文件的系统标识符和旧备份相同，会被当成有效。恢复旧备份前先删除 `<state_dir>/pg-ha.generation`（节点会按 0 处理，如果集群的代更高，它会被拒绝并要求 `POST /reinitialize`，这是预期的）。
+  3. 放置覆盖文件：`sudo -u <pg-ha 用户> touch <state_dir>/pg-ha.accept_timeline_loss`（见场景 4a）。
 
 ### 场景 4：所有节点同时崩溃（全集群恢复）
 
@@ -1650,17 +1670,17 @@ curl -s http://node1:8008/cluster | jq .
 2. 在选中的节点上执行：
 
    ```bash
-   sudo -u postgres touch /var/lib/postgresql/16/data/pg-ha.accept_timeline_loss
+   sudo -u postgres touch /var/lib/pg-ha/state/pg-ha.accept_timeline_loss
    ```
 
-   日志出现 WARN `pg-ha.accept_timeline_loss present and no other node may campaign: taking part in the election although ...`，随后 promote，并把集群的历史代加 1（`/timeline` 的 `generation`，以及该节点 PGDATA 下的 `pg-ha.generation`）。记录写入后，pg-ha 删除 `pg-ha.accept_timeline_loss`。如果还有别的节点可以参选，这个文件会被忽略（WARN `... present but <node> is on the latest timeline; ignoring the override`）。
+   日志出现 WARN `pg-ha.accept_timeline_loss present and no other node may campaign: taking part in the election although ...`，随后 promote，并把集群的历史代加 1（`/timeline` 的 `generation`，以及该节点 `state_dir` 里的 `pg-ha.generation`）。记录写入后，pg-ha 删除 `pg-ha.accept_timeline_loss`。如果还有别的节点可以参选，这个文件会被忽略（WARN `... present but <node> is on the latest timeline; ignoring the override`）。
 3. **其他所有旧节点**（包括之后才找回的节点）都属于旧的历史代：pg-ha 让它们保持停库，不参选、不跟随、不 rewind，`POST /restart` 会被拒绝，ERROR 为 `This node's data belongs to history generation <g>; the cluster is in generation <g+1> ...`。逐个执行：
 
    ```bash
    curl -u admin:secret -X POST http://<node>:8008/reinitialize
    ```
 
-   节点删除数据目录，从新主库重新克隆，克隆带上新的 `pg-ha.generation`，之后成为正常副本。
+   节点删除数据目录，从新主库重新克隆，克隆结束后 pg-ha 把新主库发布的代写进本节点的 `state_dir/pg-ha.generation`，之后成为正常副本。
 
 为什么不能 rewind：强制参选的节点落后，PostgreSQL 会再用一次已经存在的 timeline 编号。两条历史可能连起点 LSN 都相同（实测：两个 TL5 都从 0/402B5F0 开始），这时 pg_rewind 会当成同一条历史，副本数据被静默混写。历史代用来把它们区分开。
 
@@ -2100,7 +2120,7 @@ PG_HA_USERNAME=admin PG_HA_PASSWORD=secret pg-ha-ctl \
   pause
 ```
 
-`reinitialize` 对应 `POST /reinitialize`：拒绝在 leader 上执行；在副本上会 `pg_ctl stop -m immediate` 并删掉数据目录（包括 `pg-ha.rewind_check`、`pg-ha.rewind_failed`），下一个 HA cycle 再 clone。成功响应是 HTTP 202 加 `{"message": "Node reinitialized, will clone on next cycle"}`（clone 在回复之后进行）。它是 pg_rewind 失败后的标准处理（见「场景 3」）。节点上的 PostgreSQL 正以主库运行（不持锁）时，pg-ha 先写 `standby.signal` 和标记再停库；停库失败则返回错误 `Reinitialize: stopping PostgreSQL failed: <错误>; data directory not removed (pg-ha keeps fencing it)`，不删除数据目录。
+`reinitialize` 对应 `POST /reinitialize`：拒绝在 leader 上执行；在副本上会 `pg_ctl stop -m immediate` 并删掉数据目录（先清掉本节点 `state_dir` 里的 `pg-ha.rewind_check`、`pg-ha.rewind_failed`、`pg-ha.accept_timeline_loss`、`pg-ha.generation`），下一个 HA cycle 再 clone。成功响应是 HTTP 202 加 `{"message": "Node reinitialized, will clone on next cycle"}`（clone 在回复之后进行）。它是 pg_rewind 失败后的标准处理（见「场景 3」）。节点上的 PostgreSQL 正以主库运行（不持锁）时，pg-ha 先写 `standby.signal` 和标记再停库；停库失败则返回错误 `Reinitialize: stopping PostgreSQL failed: <错误>; data directory not removed (pg-ha keeps fencing it)`，不删除数据目录。
 
 `GET /history` 读 DCS 的 `/history` key，返回 JSON 数组，最旧的在前，所有节点返回同样的内容，节点重启后仍在。每条：`timestamp`（Unix 秒）、`event_type`（`failover`、`switchover` 或 `quorum_recovery`；枚举里还有 `promote`，当前不使用）、`old_leader`（switchover 取意图里的旧主，其他取 `/timeline` 记录的上一个主，不知道则为 null）、`new_leader`、`reason`、`timeline` 和 `lsn`（新主创建的 timeline 及其起点 LSN，即 promote LSN；旧条目或读不到时缺失为 null）。最多保留 100 条，超出时丢最旧的。
 

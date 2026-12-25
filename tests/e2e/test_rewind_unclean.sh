@@ -111,7 +111,7 @@ wait_nodes_settled() {
     done
 }
 has_hold_file() { # <node>
-    docker exec "pg-ha-$1" test -e "$PGDATA_DIR/pg-ha.rewind_failed" 2>/dev/null
+    [ "$(state_file_state "pg-ha-$1" pg-ha.rewind_failed)" = yes ]
 }
 controldata_state() { # <node> : "Database cluster state" of a running container
     docker exec "pg-ha-$1" bash -c 'for b in /usr/lib/postgresql/*/bin/pg_controldata; do "$b" -D '"$PGDATA_DIR"'; done' 2>/dev/null \
@@ -317,12 +317,7 @@ check_a_rejoined() { # <label>
         TESTS_FAILED=$((TESTS_FAILED + 1)); log_fail "[$label] $A is not a running replica after 180s (state='$state', /node: $(http_get "$url/node" | tr -d '\n' | cut -c1-200))"
         dump_node_log "$A"
     fi
-    TESTS_RUN=$((TESTS_RUN + 1))
-    if has_hold_file "$A"; then
-        TESTS_FAILED=$((TESTS_FAILED + 1)); log_fail "[$label] pg-ha.rewind_failed exists on $A: $(docker exec "pg-ha-$A" head -c 400 "$PGDATA_DIR/pg-ha.rewind_failed" 2>/dev/null | head -n 1)"
-    else
-        TESTS_PASSED=$((TESTS_PASSED + 1)); log_pass "[$label] no pg-ha.rewind_failed on $A"
-    fi
+    assert_state_file_absent "pg-ha-$A" pg-ha.rewind_failed "[$label] no pg-ha.rewind_failed in $STATE_DIR on $A"
     for i in $(seq 1 30); do
         stream=$(dpsql "$B" "select count(*) from pg_stat_replication where application_name='$A' and state='streaming'")
         [ "$stream" = "1" ] && break
@@ -384,7 +379,7 @@ test_unclean_kill() {
             docker exec "pg-ha-$A" test -f "$PGDATA_DIR/pg_wal/$tli.history" 2>/dev/null && { hist=yes; break; }
             sleep 0.2
         done
-        log_info "history file $tli.history on $A before the kill: ${hist:-no} (polled ${k}x0.2s); rewind-check marker: $(docker exec "pg-ha-$A" test -f "$PGDATA_DIR/pg-ha.rewind_check" 2>/dev/null && echo yes || echo no)"
+        log_info "history file $tli.history on $A before the kill: ${hist:-no} (polled ${k}x0.2s); rewind-check marker: $(state_file_state "pg-ha-$A" pg-ha.rewind_check)"
     fi
     before=$(single_user_marker_count)
     KILLED+=("pg-ha-$A")
