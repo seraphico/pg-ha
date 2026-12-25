@@ -2576,3 +2576,106 @@ mod standby_parameters {
         assert_eq!(merge_overrides(&configured, &lower, &got)[0].used, 120);
     }
 }
+
+// ─────────────────── pg_rewind / pg_basebackup child processes ───────────────────
+
+/// A directory with a fake `tool` script and a `Postgresql` that uses it.
+/// The script writes its pid to `<dir>/pid` and then runs `body`.
+fn fake_tool_pg(tag: &str, tool: &str, body: &str) -> (Postgresql, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("pg-ha-tool-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("data")).unwrap();
+    let path = dir.join(tool);
+    std::fs::write(
+        &path,
+        format!("#!/bin/sh\necho $$ > \"{}/pid\"\n{body}\n", dir.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut config = test_config();
+    config.bin_dir = dir.clone();
+    config.data_dir = dir.join("data");
+    (Postgresql::new(config), dir)
+}
+
+fn pid_alive(dir: &std::path::Path) -> bool {
+    let pid = std::fs::read_to_string(dir.join("pid")).unwrap();
+    std::process::Command::new("kill")
+        .args(["-0", pid.trim()])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap()
+        .success()
+}
+
+const SOURCE: &str = "host=peer port=5432 dbname=postgres user=postgres";
+
+/// A tool that connects and then stalls must not keep the caller waiting
+/// for ever. The outer timeout turns the hang into a test failure.
+#[tokio::test]
+async fn rewind_that_hangs_returns_an_error() {
+    let (pg, dir) = fake_tool_pg("rewind-hang", "pg_rewind", "exec sleep 300");
+    let got = tokio::time::timeout(Duration::from_secs(10), pg.rewind(SOURCE)).await;
+    if let Ok(pid) = std::fs::read_to_string(dir.join("pid")) {
+        let _ = std::process::Command::new("kill").arg(pid.trim()).status();
+    }
+    let result = got.expect("pg_rewind call never returned");
+    assert!(result.is_err(), "a stalled pg_rewind is a failure");
+    assert!(!pid_alive(&dir), "the stalled child must be gone on return");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn basebackup_that_hangs_returns_an_error() {
+    let (pg, dir) = fake_tool_pg("bb-hang", "pg_basebackup", "exec sleep 300");
+    let got = tokio::time::timeout(Duration::from_secs(10), pg.basebackup(SOURCE)).await;
+    if let Ok(pid) = std::fs::read_to_string(dir.join("pid")) {
+        let _ = std::process::Command::new("kill").arg(pid.trim()).status();
+    }
+    let result = got.expect("pg_basebackup call never returned");
+    assert!(result.is_err(), "a stalled pg_basebackup is a failure");
+    assert!(!pid_alive(&dir), "the stalled child must be gone on return");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Dropping the future (SIGTERM drops the HA future) must stop the child:
+/// it must not keep writing into PGDATA.
+async fn dropped_call_stops_the_child(tool: &str, rewind: bool) {
+    let body = "while true; do echo x >> \"$(dirname \"$0\")/marker\"; sleep 0.1; done";
+    let (pg, dir) = fake_tool_pg(&format!("drop-{tool}"), tool, body);
+    let call = async {
+        if rewind {
+            let _ = pg.rewind(SOURCE).await;
+        } else {
+            let _ = pg.basebackup(SOURCE).await;
+        }
+    };
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1000), call)
+            .await
+            .is_err(),
+        "the fake tool runs until it is stopped"
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let before = std::fs::metadata(dir.join("marker")).unwrap().len();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let after = std::fs::metadata(dir.join("marker")).unwrap().len();
+    let alive = pid_alive(&dir);
+    if let Ok(pid) = std::fs::read_to_string(dir.join("pid")) {
+        let _ = std::process::Command::new("kill").arg(pid.trim()).status();
+    }
+    assert_eq!(before, after, "the child kept writing after the drop");
+    assert!(!alive, "the child is still running after the drop");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn dropping_rewind_stops_the_child() {
+    dropped_call_stops_the_child("pg_rewind", true).await;
+}
+
+#[tokio::test]
+async fn dropping_basebackup_stops_the_child() {
+    dropped_call_stops_the_child("pg_basebackup", false).await;
+}
