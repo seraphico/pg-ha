@@ -123,7 +123,7 @@ sequenceDiagram
         P->>P: pg_ctl start (standby 模式)
         Note over P: 自动 streaming 追赶数据
     else pg_rewind 失败
-        P->>P: 停库, 保留数据目录, 写 pg-ha.rewind_failed
+        P->>P: 停库, 保留数据目录, 写 state_dir 里的 pg-ha.rewind_failed
         Note over P: 等运维: POST /reinitialize 或打开<br/>remove_data_directory_on_rewind_failure
     end
 ```

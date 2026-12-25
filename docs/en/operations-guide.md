@@ -405,7 +405,7 @@ An ineligible candidate An ineligible candidate (sync is on and the candidate is
 {"code": "command_rejected", "message": "Candidate 'node3' is not a synchronous standby (sync mode requires /sync membership)", "details": null}
 ```
 
-A candidate that does not exist, has `nofailover` or `failover_priority: 0`, or is not Running is also 409. (Candidates are checked against the tags each node publishes in its member record. A node that is itself the designated candidate also refuses to promote when its own config says `nofailover` or `failover_priority: 0`.) A candidate that carries a rewind-check marker (`pg-ha.rewind_check`, not yet verified with pg_rewind) is also 409, and the same applies to `POST /failover`:
+A candidate that does not exist, has `nofailover` or `failover_priority: 0`, or is not Running is also 409. (Candidates are checked against the tags each node publishes in its member record. A node that is itself the designated candidate also refuses to promote when its own config says `nofailover` or `failover_priority: 0`.) A candidate that carries a rewind-check marker (`pg-ha.rewind_check` in `state_dir`, not yet verified with pg_rewind) is also 409, and the same applies to `POST /failover`:
 
 ```json
 {"code": "command_rejected", "message": "Candidate 'node2' has a rewind-check marker (not yet verified with pg_rewind)", "details": null}
@@ -1560,7 +1560,7 @@ When pg_rewind fails (for example the WAL it needs has already been recycled on 
 
   When PostgreSQL fails to start, the line begins with `Starting PostgreSQL after pg_rewind failed; ...` and the rest is the same. Each cycle's result is `PostgreSQL stopped after a pg_rewind failure; operator action required (see the ERROR log)`. `Cause` is taken from the `error:` / `fatal:` lines of the pg_rewind output (the whole output when there is no such line). Multiple lines are joined with ` | `. The size is the sum of the files under the data directory, and the scan is limited to 2 seconds: on timeout it shows `size unknown`, and when a subdirectory cannot be read it shows `at least <size>`.
 - `/node`'s `state` is `stopped`. `/primary` and `/replica` are both 503. This node does not take part in the election.
-- Marker files in PGDATA: when pg_rewind fails, both `pg-ha.rewind_failed` and `pg-ha.rewind_check` are present. When pg_rewind succeeds but PostgreSQL then fails to start, only `pg-ha.rewind_failed` is present (`pg-ha.rewind_check` was already removed after the rewind succeeded). Neither case runs pg_basebackup automatically (the log does not contain `Running pg_basebackup`).
+- Marker files in `state_dir` (default `/var/lib/pg-ha/state`): when pg_rewind fails, both `pg-ha.rewind_failed` and `pg-ha.rewind_check` are present. When pg_rewind succeeds but PostgreSQL then fails to start, only `pg-ha.rewind_failed` is present (`pg-ha.rewind_check` was already removed after the rewind succeeded). Neither case runs pg_basebackup automatically (the log does not contain `Running pg_basebackup`).
 - The other nodes keep serving.
 - If someone starts PostgreSQL by hand during the hold, pg-ha stops it again.
 - A standby that fails to start three times ends up here too (or is recloned when `remove_data_directory_on_rewind_failure` is `true`). pg-ha never repairs a standby with single-user crash recovery or `pg_rewind`: a standby's WAL is a prefix of the primary's, and single-user recovery would add a local end-of-recovery checkpoint on the same timeline that the primary does not have, after which the standby could never replay past that point and `pg_rewind` would see equal timelines and do nothing. The hold file then starts with `Clean shutdown before pg_rewind failed: standby in archive recovery cannot be crash-recovered locally`. Fix the cause of the start failure (see the PostgreSQL log), then delete `pg-ha.rewind_failed` or call `POST /reinitialize`. A former primary (pg_control `in production`, `in crash recovery`, `shutting down`) still gets single-user crash recovery followed by `pg_rewind`, because its checkpoint is on its own timeline.
@@ -1585,10 +1585,10 @@ Then restart pg-ha. Once it is on, a failed pg_rewind makes pg-ha delete the dat
 **Handling 3 (a transient cause; retry once):** when the cause is transient (a network interruption, or the primary just switched) and pg_rewind failed before it changed the directory (for example a connection error), delete the hold file:
 
 ```bash
-sudo -u postgres rm /var/lib/postgresql/16/data/pg-ha.rewind_failed
+sudo -u postgres rm /var/lib/pg-ha/state/pg-ha.rewind_failed
 ```
 
-pg-ha does not need to be restarted. The log shows `Rewind hold file /var/lib/postgresql/16/data/pg-ha.rewind_failed was removed; pg-ha will retry pg_rewind`, and pg-ha starts the node as a standby. If this was a pg_rewind failure: after the leader is ready it retries pg_rewind once, and if that fails again it stops and holds again. If pg_rewind succeeded but PostgreSQL would not start: pg-ha first retries starting it as a standby, and runs pg_rewind against the leader again only after 3 consecutive start failures. If pg_rewind fails during the copy phase, the directory may already be unusable; use handling 1 for that case.
+pg-ha does not need to be restarted. The log shows `Rewind hold file /var/lib/pg-ha/state/pg-ha.rewind_failed was removed; pg-ha will retry pg_rewind`, and pg-ha starts the node as a standby. If this was a pg_rewind failure: after the leader is ready it retries pg_rewind once, and if that fails again it stops and holds again. If pg_rewind succeeded but PostgreSQL would not start: pg-ha first retries starting it as a standby, and runs pg_rewind against the leader again only after 3 consecutive start failures. If pg_rewind fails during the copy phase, the directory may already be unusable; use handling 1 for that case.
 
 **Cases that do not count as failure** (pg-ha does not enter the hold, and nothing needs to be done):
 
@@ -1612,6 +1612,26 @@ sudo -u pgha pg_basebackup \
 # Restart pg-ha
 sudo systemctl start pg-ha
 ```
+
+### State directory (`state_dir`): pg-ha's own files
+
+Files that pg-ha generates and that PostgreSQL does not define live in `state_dir`, not in PGDATA. They neither disturb the database nor get copied by pg_basebackup or pg_rewind, and they do not vanish when PGDATA is deleted. Files that PostgreSQL defines (`standby.signal`, `recovery.signal`, `postgresql.auto.conf`, `pg_hba.conf`, `pg_log.log`, ...) stay in PGDATA with PostgreSQL's ownership and permissions, even when pg-ha writes them.
+
+| File (in `state_dir`) | Meaning |
+|---|---|
+| `pg-ha.rewind_check` | This node may hold WAL beyond a fork point; verify it with pg_rewind before it follows a leader |
+| `pg-ha.rewind_failed` | pg_rewind (or the start after it) failed; the node stays stopped until the operator acts |
+| `pg-ha.accept_timeline_loss` | Operator override: take part in the election and accept losing the data on the newer timeline |
+| `pg-ha.generation` | The history generation of this node's data, bound to the database's system identifier (`system_identifier`) |
+
+- Path: the `state_dir` setting. When it is not set, pg-ha uses `state` in the parent of `raft.data_dir` (`/var/lib/pg-ha/state` in the documented layout). It must be an absolute path and must not be inside, or contain, PGDATA or the Raft data directory. The check compares path text only and does not resolve symlinks: do not make `state_dir` a symlink into PGDATA or the Raft directory.
+- Permissions: owned by the user pg-ha runs as, mode 0700. At startup pg-ha creates and checks the directory; when it is unusable pg-ha refuses to start, and the error names the path and the owner uid. The default path needs the parent of `raft.data_dir` to be writable by the pg-ha user, or the `state` directory to exist already. Containers need their own volume for it (see the Deployment Guide).
+- Backup: keep and move it together with PGDATA. When a node moves to another machine, its `state_dir` moves with it.
+- Upgrade: older versions kept these four files in PGDATA. At startup, before it reads any state, the new version moves them once: it copies each old file into `state_dir` (fsync, then rename) and then deletes the copy in PGDATA. When both exist, `state_dir` wins, and for `pg-ha.generation` the larger number wins. The log shows `Adopted legacy pg-ha file from the data directory`. When a file cannot be moved (unparseable content, the old copy cannot be deleted), pg-ha refuses to start and names the file. All nodes must run the same version: a new node cloned from an old-version source gets an old `pg-ha.generation` in PGDATA, and the new version merges it by the rules above. Before a downgrade, copy the four files from `state_dir` back into PGDATA.
+- Operator rules:
+  1. **Before replacing PGDATA by anything other than pg-ha** (a manual `rm -rf`, `pg_basebackup`, a restore from backup), empty the four files in `state_dir`. pg-ha's own rebuild paths clear them automatically.
+  2. **Restoring an older backup of the same cluster under a newer `state_dir`** is not detected: the generation file carries the same system identifier as the backup and counts as valid. Delete `<state_dir>/pg-ha.generation` before restoring the backup (the node then reads 0; if the cluster's generation is higher, the node is refused and asks for `POST /reinitialize`, which is expected).
+  3. To place the override: `sudo -u <pg-ha user> touch <state_dir>/pg-ha.accept_timeline_loss` (see scenario 4a).
 
 ### Scenario 4: Every node crashes at once (whole-cluster recovery)
 
@@ -1659,17 +1679,17 @@ Force a node to take part only after you have confirmed that the node the table 
 2. On the chosen node, run:
 
    ```bash
-   sudo -u postgres touch /var/lib/postgresql/16/data/pg-ha.accept_timeline_loss
+   sudo -u postgres touch /var/lib/pg-ha/state/pg-ha.accept_timeline_loss
    ```
 
-   The log shows WARN `pg-ha.accept_timeline_loss present and no other node may campaign: taking part in the election although ...`, then the node promotes and increments the cluster's history generation by 1 (`generation` in `/timeline`, and `pg-ha.generation` under that node's PGDATA). After the record is written, pg-ha deletes `pg-ha.accept_timeline_loss`. If some other node can still take part, this file is ignored (WARN `... present but <node> is on the latest timeline; ignoring the override`).
+   The log shows WARN `pg-ha.accept_timeline_loss present and no other node may campaign: taking part in the election although ...`, then the node promotes and increments the cluster's history generation by 1 (`generation` in `/timeline`, and `pg-ha.generation` in that node's `state_dir`). After the record is written, pg-ha deletes `pg-ha.accept_timeline_loss`. If some other node can still take part, this file is ignored (WARN `... present but <node> is on the latest timeline; ignoring the override`).
 3. **Every other old node** (including nodes recovered later) belongs to the old history generation. pg-ha keeps them stopped. They do not take part, do not follow, and do not rewind, and `POST /restart` is rejected with the ERROR `This node's data belongs to history generation <g>; the cluster is in generation <g+1> ...`. On each of them, run:
 
    ```bash
    curl -u admin:secret -X POST http://<node>:8008/reinitialize
    ```
 
-   The node deletes its data directory and clones again from the new primary. The clone carries the new `pg-ha.generation`, and the node then becomes a normal replica.
+   The node deletes its data directory and clones again from the new primary. After the clone, pg-ha writes the generation the new primary published into this node's `state_dir/pg-ha.generation`, and the node then becomes a normal replica.
 
 Why rewind cannot be used: the node that was forced to take part is behind, and PostgreSQL reuses a timeline number that already exists. The two histories can even share the same starting LSN (observed: two TL5 histories both start at `0/402B5F0`). pg_rewind then treats them as one history, and replica data is mixed in silently. The history generation is what keeps them apart.
 
@@ -2113,7 +2133,7 @@ PG_HA_USERNAME=admin PG_HA_PASSWORD=secret pg-ha-ctl \
   pause
 ```
 
-`reinitialize` is `POST /reinitialize`. It refuses to run on the leader. On a replica it runs `pg_ctl stop -m immediate` and deletes the data directory (including `pg-ha.rewind_check` and `pg-ha.rewind_failed`); the next HA cycle clones again. The success response is HTTP 202 with `{"message": "Node reinitialized, will clone on next cycle"}` (the clone runs after the reply). This is the standard handling after pg_rewind fails (see "Scenario 3"). When PostgreSQL on the node is running as a primary (and the node does not hold the lock), pg-ha writes `standby.signal` and the marker before it stops PostgreSQL. If the stop fails, it returns the error `Reinitialize: stopping PostgreSQL failed: <error>; data directory not removed (pg-ha keeps fencing it)` and does not delete the data directory.
+`reinitialize` is `POST /reinitialize`. It refuses to run on the leader. On a replica it runs `pg_ctl stop -m immediate` and deletes the data directory (it first clears this node's `pg-ha.rewind_check`, `pg-ha.rewind_failed`, `pg-ha.accept_timeline_loss` and `pg-ha.generation` in `state_dir`); the next HA cycle clones again. The success response is HTTP 202 with `{"message": "Node reinitialized, will clone on next cycle"}` (the clone runs after the reply). This is the standard handling after pg_rewind fails (see "Scenario 3"). When PostgreSQL on the node is running as a primary (and the node does not hold the lock), pg-ha writes `standby.signal` and the marker before it stops PostgreSQL. If the stop fails, it returns the error `Reinitialize: stopping PostgreSQL failed: <error>; data directory not removed (pg-ha keeps fencing it)` and does not delete the data directory.
 
 `GET /history` reads the DCS `/history` key and returns a JSON array, oldest first. Every node returns the same content, and it is still there after a node restart. Each entry has `timestamp` (Unix seconds), `event_type` (`failover`, `switchover` or `quorum_recovery`; the enum also has `promote`, which is not used currently), `old_leader` (for a switchover, the old primary from the intent; otherwise the previous primary recorded in `/timeline`; null when it is unknown), `new_leader`, `reason`, `timeline`, and `lsn` (the timeline the new primary created and its starting LSN, that is the promote LSN; missing, and null, for an old entry or when it cannot be read). At most 100 entries are kept. Past that, the oldest are dropped.
 

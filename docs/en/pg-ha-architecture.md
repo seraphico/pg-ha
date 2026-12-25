@@ -123,7 +123,7 @@ sequenceDiagram
         P->>P: pg_ctl start, standby mode
         Note over P: automatic streaming catches up
     else pg_rewind fails
-        P->>P: stop the database, keep the data directory, write pg-ha.rewind_failed
+        P->>P: stop the database, keep the data directory, write pg-ha.rewind_failed in state_dir
         Note over P: wait for operations: POST /reinitialize or enable<br/>remove_data_directory_on_rewind_failure
     end
 ```

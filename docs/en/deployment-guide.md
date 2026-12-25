@@ -88,8 +88,9 @@ ls /usr/lib/postgresql/18/bin/pg_ctl
 
 # Create the pg-ha user and directories
 sudo useradd -r -m -s /bin/bash pgha
-sudo mkdir -p /var/lib/pg-ha/raft /var/lib/postgresql/18/data /etc/pg-ha
-sudo chown pgha:pgha /var/lib/pg-ha/raft /var/lib/postgresql/18/data
+sudo mkdir -p /var/lib/pg-ha/raft /var/lib/pg-ha/state /var/lib/postgresql/18/data /etc/pg-ha
+sudo chown pgha:pgha /var/lib/pg-ha/raft /var/lib/pg-ha/state /var/lib/postgresql/18/data
+sudo chmod 0700 /var/lib/pg-ha/state
 ```
 
 Set `kernel.core_pattern` to an absolute path outside PGDATA (or disable core files with `LimitCORE=0` / `ulimit -c 0`). A relative pattern writes a core file into the data directory, and a `pg_basebackup` clone then copies it. Delete any stray `core*` files from PGDATA before taking a base backup.
@@ -170,6 +171,7 @@ restapi:
   # Basic Auth credentials are sent in the clear on the network until TLS is enabled. When tls is not configured the port is still plaintext HTTP;
   # do not expose it to the public internet.
 
+state_dir: /var/lib/pg-ha/state  # optional: pg-ha's own files (rewind markers, history generation); default: "state" next to raft.data_dir
 raft:
   self_addr: "10.0.1.1:2380"  # different on each node: .1, .2, .3
   partner_addrs:
@@ -315,6 +317,8 @@ restapi:
     require_client_cert: <bool>    # when true, force mTLS (ca_cert must be set) and reject connections with no certificate or an external CA; default false is server-only TLS
   # Basic Auth credentials are protected in transit only after TLS is enabled; over plaintext HTTP the credentials are transmitted in the clear.
 
+# ─── pg-ha state directory (optional) ───
+state_dir: <path>                  # absolute path, owned by the pg-ha user, mode 0700, outside PGDATA and the Raft directory; default: "state" next to raft.data_dir. See "State directory" in the Operations Guide
 # ─── Raft DCS configuration (required) ───
 raft:
   self_addr: <string>              # this node's Raft RPC address, host:port (required)
@@ -595,6 +599,7 @@ services:
       - "6433:6433"
     volumes:
       - node1-raft:/var/lib/pg-ha/raft
+      - node1-state:/var/lib/pg-ha/state
       - node1-pgdata:/var/lib/postgresql/data
       - ./docker/tls:/etc/pg-ha/tls:ro
     networks:
@@ -635,6 +640,7 @@ services:
       - "6435:6433"
     volumes:
       - node2-raft:/var/lib/pg-ha/raft
+      - node2-state:/var/lib/pg-ha/state
       - node2-pgdata:/var/lib/postgresql/data
       - ./docker/tls:/etc/pg-ha/tls:ro
     networks:
@@ -675,6 +681,7 @@ services:
       - "6437:6433"
     volumes:
       - node3-raft:/var/lib/pg-ha/raft
+      - node3-state:/var/lib/pg-ha/state
       - node3-pgdata:/var/lib/postgresql/data
       - ./docker/tls:/etc/pg-ha/tls:ro
     networks:
@@ -699,6 +706,9 @@ volumes:
   node1-raft:
   node2-raft:
   node3-raft:
+  node1-state:
+  node2-state:
+  node3-state:
   node1-pgdata:
   node2-pgdata:
   node3-pgdata:
