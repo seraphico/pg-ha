@@ -117,9 +117,32 @@ pub(crate) fn rewrite_auto_conf(existing: &str, primary_conninfo: Option<&str>) 
     out
 }
 
-/// Create/truncate standby.signal, fsync it and the data directory.
+/// File mode PostgreSQL gives the files of this data directory: the mode of
+/// `PG_VERSION` (0600, or 0640 with group access), else derived from the
+/// directory's own mode like PostgreSQL does (0700 -> 0600, 0750 -> 0640).
+fn data_file_mode(data_dir: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    let mode_of = |path: std::path::PathBuf| {
+        std::fs::metadata(path)
+            .ok()
+            .map(|m| m.permissions().mode() & 0o777)
+    };
+    mode_of(data_dir.join("PG_VERSION"))
+        .or_else(|| mode_of(data_dir.to_path_buf()).map(|m| m & 0o660))
+        .unwrap_or(0o600)
+}
+
+/// Create/truncate standby.signal, fsync it and the data directory. A new
+/// file gets the mode of the data directory's own files, not the umask
+/// default (a file PostgreSQL defines keeps PostgreSQL's permissions).
 pub(crate) fn ensure_standby_signal(data_dir: &Path) -> std::io::Result<()> {
-    let file = File::create(data_dir.join(STANDBY_SIGNAL))?;
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(data_file_mode(data_dir))
+        .open(data_dir.join(STANDBY_SIGNAL))?;
     file.sync_all()?;
     drop(file);
     fsync_dir(data_dir)
@@ -132,19 +155,30 @@ pub(crate) fn write_standby_config(
     data_dir: &Path,
     primary_conninfo: Option<&str>,
 ) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
     ensure_standby_signal(data_dir)?;
 
     let auto_conf = data_dir.join(AUTO_CONF);
     let (existing, permissions) = match std::fs::read_to_string(&auto_conf) {
         Ok(content) => (content, Some(std::fs::metadata(&auto_conf)?.permissions())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (String::new(), None),
+        // initdb always creates the file; on a hand-made data directory it
+        // is created private like PostgreSQL's own configuration files.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (
+            String::new(),
+            Some(std::os::unix::fs::PermissionsExt::from_mode(0o600)),
+        ),
         Err(e) => return Err(e),
     };
     let content = rewrite_auto_conf(&existing, primary_conninfo);
 
     let tmp = data_dir.join(AUTO_CONF_TMP);
     let result = (|| {
-        let mut file = File::create(&tmp)?;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)?;
         file.write_all(content.as_bytes())?;
         file.sync_all()?;
         drop(file);
@@ -650,6 +684,111 @@ mod tests {
 
         let mode = std::fs::metadata(&auto_conf).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn auto_conf_created_with_mode_0600_when_it_did_not_exist() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_data_dir("write-new-auto-conf");
+        assert!(!dir.join(AUTO_CONF).exists());
+        write_standby_config(&dir, Some("host=n")).unwrap();
+        let mode = std::fs::metadata(dir.join(AUTO_CONF))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+        assert!(!dir.join(AUTO_CONF_TMP).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn auto_conf_keeps_an_existing_group_readable_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_data_dir("write-keep-0640");
+        let auto_conf = dir.join(AUTO_CONF);
+        std::fs::write(&auto_conf, "work_mem = '4MB'\n").unwrap();
+        std::fs::set_permissions(&auto_conf, std::fs::Permissions::from_mode(0o640)).unwrap();
+        write_standby_config(&dir, Some("host=n")).unwrap();
+        let mode = std::fs::metadata(&auto_conf).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o640);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn standby_signal_takes_the_mode_of_the_data_directory_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode_of = |dir: &Path| {
+            std::fs::metadata(dir.join(STANDBY_SIGNAL))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777
+        };
+        // Group access: PG_VERSION is 0640, so is standby.signal.
+        let dir = temp_data_dir("signal-0640");
+        std::fs::write(dir.join("PG_VERSION"), "18\n").unwrap();
+        std::fs::set_permissions(
+            dir.join("PG_VERSION"),
+            std::fs::Permissions::from_mode(0o640),
+        )
+        .unwrap();
+        ensure_standby_signal(&dir).unwrap();
+        assert_eq!(mode_of(&dir), 0o640);
+        let _ = std::fs::remove_dir_all(&dir);
+        // Default: 0600, whatever the umask is.
+        let dir = temp_data_dir("signal-0600");
+        std::fs::write(dir.join("PG_VERSION"), "18\n").unwrap();
+        std::fs::set_permissions(
+            dir.join("PG_VERSION"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        ensure_standby_signal(&dir).unwrap();
+        assert_eq!(mode_of(&dir), 0o600);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn standby_signal_mode_falls_back_to_the_directory_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        for (dir_mode, expected) in [(0o700, 0o600), (0o750, 0o640)] {
+            let dir = temp_data_dir(&format!("signal-dir-{dir_mode:o}"));
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(dir_mode)).unwrap();
+            ensure_standby_signal(&dir).unwrap();
+            let mode = std::fs::metadata(dir.join(STANDBY_SIGNAL))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, expected, "directory mode {dir_mode:o}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_existing_standby_signal_keeps_its_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_data_dir("signal-existing");
+        std::fs::write(dir.join(STANDBY_SIGNAL), "").unwrap();
+        std::fs::set_permissions(
+            dir.join(STANDBY_SIGNAL),
+            std::fs::Permissions::from_mode(0o640),
+        )
+        .unwrap();
+        ensure_standby_signal(&dir).unwrap();
+        let mode = std::fs::metadata(dir.join(STANDBY_SIGNAL))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o640);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
