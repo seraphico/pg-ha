@@ -183,6 +183,11 @@ pub struct PostgresqlConfig {
     /// is stopped and left to the operator (same name as Patroni's option).
     #[serde(default)]
     pub remove_data_directory_on_rewind_failure: bool,
+    /// Seconds `pg_rewind` / `pg_basebackup` may write no output before pg-ha
+    /// kills them and treats the run as failed. Not a total limit: a copy
+    /// that keeps printing progress runs as long as it needs.
+    #[serde(default = "default_tool_stall_timeout")]
+    pub tool_stall_timeout: u64,
     /// Additional PostgreSQL parameters to set in postgresql.conf
     #[serde(default)]
     pub parameters: HashMap<String, String>,
@@ -501,6 +506,9 @@ fn default_retry_timeout() -> u64 {
     10
 }
 
+fn default_tool_stall_timeout() -> u64 {
+    600
+}
 fn default_pg_listen() -> String {
     "0.0.0.0".to_string()
 }
@@ -638,6 +646,11 @@ impl Config {
                 "ttl ({}) must be greater than loop_wait ({})",
                 self.ttl, self.loop_wait
             )));
+        }
+        if self.postgresql.tool_stall_timeout == 0 {
+            return Err(crate::Error::Config(
+                "postgresql.tool_stall_timeout must be at least 1 second".into(),
+            ));
         }
         self.lease_timing().check()?;
         if self.restapi.username.is_some() != self.restapi.password.is_some() {
@@ -828,6 +841,7 @@ impl Config {
                     dbname: "postgres".to_string(),
                 },
                 remove_data_directory_on_rewind_failure: false,
+                tool_stall_timeout: default_tool_stall_timeout(),
                 parameters: HashMap::from([
                     ("max_connections".to_string(), "100".to_string()),
                     ("wal_level".to_string(), "replica".to_string()),

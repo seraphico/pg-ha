@@ -22,6 +22,7 @@ fn test_config() -> PostgresqlConfig {
             dbname: "postgres".to_string(),
         },
         remove_data_directory_on_rewind_failure: false,
+        tool_stall_timeout: 600,
         parameters: Default::default(),
     }
 }
@@ -313,7 +314,8 @@ async fn recovery_commands_get_pgpassword_from_env_not_argv() {
         "pg_rewind must receive the local superuser password via PGPASSWORD"
     );
     let rewind_connstr = std::fs::read_to_string(data_dir.join("rewind.connstr")).unwrap();
-    assert_eq!(rewind_connstr, source);
+    assert_eq!(rewind_connstr, with_tool_connection_options(source));
+    assert!(rewind_connstr.starts_with(source), "{rewind_connstr}");
     assert!(
         !rewind_connstr.contains("password="),
         "the source connstr argv must not carry a password: {rewind_connstr}"
@@ -2596,6 +2598,7 @@ fn fake_tool_pg(tag: &str, tool: &str, body: &str) -> (Postgresql, PathBuf) {
     let mut config = test_config();
     config.bin_dir = dir.clone();
     config.data_dir = dir.join("data");
+    config.tool_stall_timeout = 1;
     (Postgresql::new(config), dir)
 }
 
@@ -2618,7 +2621,10 @@ async fn rewind_that_hangs_returns_an_error() {
     let (pg, dir) = fake_tool_pg("rewind-hang", "pg_rewind", "exec sleep 300");
     let got = tokio::time::timeout(Duration::from_secs(10), pg.rewind(SOURCE)).await;
     if let Ok(pid) = std::fs::read_to_string(dir.join("pid")) {
-        let _ = std::process::Command::new("kill").arg(pid.trim()).status();
+        let _ = std::process::Command::new("kill")
+            .arg(pid.trim())
+            .stderr(std::process::Stdio::null())
+            .status();
     }
     let result = got.expect("pg_rewind call never returned");
     assert!(result.is_err(), "a stalled pg_rewind is a failure");
@@ -2631,7 +2637,10 @@ async fn basebackup_that_hangs_returns_an_error() {
     let (pg, dir) = fake_tool_pg("bb-hang", "pg_basebackup", "exec sleep 300");
     let got = tokio::time::timeout(Duration::from_secs(10), pg.basebackup(SOURCE)).await;
     if let Ok(pid) = std::fs::read_to_string(dir.join("pid")) {
-        let _ = std::process::Command::new("kill").arg(pid.trim()).status();
+        let _ = std::process::Command::new("kill")
+            .arg(pid.trim())
+            .stderr(std::process::Stdio::null())
+            .status();
     }
     let result = got.expect("pg_basebackup call never returned");
     assert!(result.is_err(), "a stalled pg_basebackup is a failure");
@@ -2663,7 +2672,10 @@ async fn dropped_call_stops_the_child(tool: &str, rewind: bool) {
     let after = std::fs::metadata(dir.join("marker")).unwrap().len();
     let alive = pid_alive(&dir);
     if let Ok(pid) = std::fs::read_to_string(dir.join("pid")) {
-        let _ = std::process::Command::new("kill").arg(pid.trim()).status();
+        let _ = std::process::Command::new("kill")
+            .arg(pid.trim())
+            .stderr(std::process::Stdio::null())
+            .status();
     }
     assert_eq!(before, after, "the child kept writing after the drop");
     assert!(!alive, "the child is still running after the drop");
@@ -2678,4 +2690,56 @@ async fn dropping_rewind_stops_the_child() {
 #[tokio::test]
 async fn dropping_basebackup_stops_the_child() {
     dropped_call_stops_the_child("pg_basebackup", false).await;
+}
+
+/// The stall limit is not a total limit: a tool that keeps printing
+/// progress runs past it.
+#[tokio::test]
+async fn tool_that_keeps_printing_progress_is_not_killed() {
+    let body = "for i in 1 2 3 4 5 6; do echo progress >&2; sleep 0.4; done";
+    let (pg, dir) = fake_tool_pg("progress", "pg_basebackup", body);
+    pg.basebackup(SOURCE)
+        .await
+        .expect("progress keeps it alive");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn failing_tool_reports_its_stderr() {
+    let (pg, dir) = fake_tool_pg("fail", "pg_rewind", "echo 'no wal' >&2; exit 1");
+    let err = pg.rewind(SOURCE).await.unwrap_err().to_string();
+    assert!(err.contains("no wal"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tool_connection_options_are_added_without_overriding_the_user() {
+    let all = "connect_timeout=10 keepalives=1 keepalives_idle=30 keepalives_interval=10 keepalives_count=3";
+    assert_eq!(
+        with_tool_connection_options("host=a port=5432"),
+        format!("host=a port=5432 {all}")
+    );
+    // User values stay, only the missing ones are added.
+    let got = with_tool_connection_options("host=a connect_timeout=3 keepalives = 0");
+    assert!(
+        got.starts_with("host=a connect_timeout=3 keepalives = 0 "),
+        "{got}"
+    );
+    assert!(!got.contains("connect_timeout=10"), "{got}");
+    assert!(!got.contains("keepalives=1 "), "{got}");
+    assert!(got.contains("keepalives_idle=30"), "{got}");
+    // A quoted value containing a key-like word does not count as the key.
+    let got = with_tool_connection_options("host=a options='-c connect_timeout=1'");
+    assert!(got.ends_with(all), "{got}");
+    // URI forms.
+    assert_eq!(
+        with_tool_connection_options("postgresql://u@h:5432/db"),
+        "postgresql://u@h:5432/db?connect_timeout=10&keepalives=1&keepalives_idle=30&keepalives_interval=10&keepalives_count=3"
+    );
+    let got = with_tool_connection_options("postgres://u@h/db?sslmode=require&connect_timeout=2");
+    assert!(
+        got.starts_with("postgres://u@h/db?sslmode=require&connect_timeout=2&keepalives=1"),
+        "{got}"
+    );
+    assert!(!got.contains("connect_timeout=10"), "{got}");
 }

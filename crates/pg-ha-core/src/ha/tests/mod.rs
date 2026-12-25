@@ -532,6 +532,7 @@ fn test_config(name: &str) -> Config {
                 dbname: "postgres".to_string(),
             },
             remove_data_directory_on_rewind_failure: false,
+            tool_stall_timeout: 600,
             parameters: HashMap::new(),
         },
         restapi: RestApiConfig {

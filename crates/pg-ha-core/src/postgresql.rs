@@ -102,6 +102,156 @@ fn libpq_value_len(value: &str) -> usize {
     value.len()
 }
 
+/// Connection options added to the source connection string of `pg_rewind`
+/// and `pg_basebackup`, unless the string already sets them: a connect
+/// bound, and TCP keepalives so a peer that vanished mid-transfer ends the
+/// connection in about a minute (30 s idle + 3 probes 10 s apart).
+const TOOL_CONNECTION_OPTIONS: [(&str, &str); 5] = [
+    ("connect_timeout", "10"),
+    ("keepalives", "1"),
+    ("keepalives_idle", "30"),
+    ("keepalives_interval", "10"),
+    ("keepalives_count", "3"),
+];
+
+/// `connstr` plus the `TOOL_CONNECTION_OPTIONS` it does not set itself.
+/// Handles both libpq forms: `key=value` lists and `postgresql://` URIs.
+/// Options the user wrote are kept as they are.
+pub(crate) fn with_tool_connection_options(connstr: &str) -> String {
+    let trimmed = connstr.trim();
+    let is_uri = trimmed.starts_with("postgresql://") || trimmed.starts_with("postgres://");
+    if is_uri {
+        let query = trimmed.split_once('?').map(|(_, q)| q).unwrap_or("");
+        let set: Vec<&str> = query
+            .split('&')
+            .filter_map(|kv| kv.split('=').next())
+            .collect();
+        let mut out = trimmed.to_string();
+        let mut sep = if trimmed.contains('?') { '&' } else { '?' };
+        if trimmed.ends_with('?') || trimmed.ends_with('&') {
+            sep = '\0';
+        }
+        for (k, v) in TOOL_CONNECTION_OPTIONS {
+            if !set.contains(&k) {
+                if sep != '\0' {
+                    out.push(sep);
+                }
+                out.push_str(&format!("{k}={v}"));
+                sep = '&';
+            }
+        }
+        return out;
+    }
+    let mut set: Vec<&str> = Vec::new();
+    let mut rest = trimmed;
+    while !rest.is_empty() {
+        let key_len = rest
+            .find(|c: char| c == '=' || c.is_whitespace())
+            .unwrap_or(rest.len());
+        let (key, after_key) = rest.split_at(key_len);
+        let Some(after_eq) = after_key.trim_start().strip_prefix('=') else {
+            rest = after_key.trim_start();
+            continue;
+        };
+        set.push(key);
+        let value = after_eq.trim_start();
+        rest = value[libpq_value_len(value)..].trim_start();
+    }
+    let mut out = trimmed.to_string();
+    for (k, v) in TOOL_CONNECTION_OPTIONS {
+        if !set.contains(&k) {
+            out.push_str(&format!(" {k}={v}"));
+        }
+    }
+    out
+}
+
+/// How a tool run ended when it was not stopped by the watchdog.
+enum ToolResult {
+    Done,
+    /// Non-zero exit; the tail of stderr.
+    Failed(String),
+}
+
+/// Last part of a tool's stderr that is kept for the error message.
+const TOOL_STDERR_TAIL: usize = 8192;
+/// How long output still in the pipe is read after the tool exited.
+const TOOL_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Run a long child tool (`pg_rewind`, `pg_basebackup`) to completion.
+///
+/// The child is killed when this future is dropped. There is no total time
+/// limit, because a healthy copy of a large database takes as long as it
+/// takes. Instead a watchdog kills the child when it writes nothing to
+/// stdout or stderr for `stall` (both tools are started with
+/// `--progress`, which prints about once a second while data moves). On a stall the child is killed and waited for before this
+/// returns, so nothing writes to PGDATA afterwards.
+async fn run_tool(mut command: Command, name: &str, stall: Duration) -> Result<ToolResult> {
+    use std::process::Stdio;
+    use tokio::io::AsyncReadExt;
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = command.spawn()?;
+    let mut out = child.stdout.take().expect("stdout is piped");
+    let mut err = child.stderr.take().expect("stderr is piped");
+    let mut tail: Vec<u8> = Vec::new();
+    let mut keep = |chunk: &[u8]| {
+        tail.extend_from_slice(chunk);
+        if tail.len() > TOOL_STDERR_TAIL {
+            tail.drain(..tail.len() - TOOL_STDERR_TAIL);
+        }
+    };
+    let mut obuf = [0u8; 4096];
+    let mut ebuf = [0u8; 4096];
+    let (mut out_open, mut err_open) = (true, true);
+    let mut deadline = tokio::time::Instant::now() + stall;
+    let status = loop {
+        tokio::select! {
+            status = child.wait() => break status?,
+            n = out.read(&mut obuf), if out_open => match n {
+                Ok(0) | Err(_) => out_open = false,
+                Ok(_) => deadline = tokio::time::Instant::now() + stall,
+            },
+            n = err.read(&mut ebuf), if err_open => match n {
+                Ok(0) | Err(_) => err_open = false,
+                Ok(n) => {
+                    keep(&ebuf[..n]);
+                    deadline = tokio::time::Instant::now() + stall;
+                }
+            },
+            _ = tokio::time::sleep_until(deadline) => {
+                warn!(tool = name, ?stall, "No output from the tool; killing it");
+                // kill() sends SIGKILL and waits for the exit.
+                let _ = child.kill().await;
+                return Err(Error::Postgres(format!(
+                    "{name} made no progress for {}s and was killed",
+                    stall.as_secs()
+                )));
+            }
+        }
+    };
+    // Output written just before the exit is still in the pipes.
+    let _ = tokio::time::timeout(TOOL_DRAIN_TIMEOUT, async {
+        while err_open {
+            match err.read(&mut ebuf).await {
+                Ok(0) | Err(_) => err_open = false,
+                Ok(n) => keep(&ebuf[..n]),
+            }
+        }
+    })
+    .await;
+    if status.success() {
+        Ok(ToolResult::Done)
+    } else {
+        Ok(ToolResult::Failed(
+            String::from_utf8_lossy(&tail).into_owned(),
+        ))
+    }
+}
+
 /// Longest the voter's fence (config write, reload, confirmation) may take.
 /// With the WAL read (`LIVE_WAL_READ_TIMEOUT`) it stays inside the 2 s a
 /// candidate waits for one voter.
@@ -1544,9 +1694,13 @@ impl Postgresql {
         self.config.superuser.password.as_deref()
     }
 
+    fn tool_stall_timeout(&self) -> Duration {
+        Duration::from_secs(self.config.tool_stall_timeout)
+    }
     /// Clone from another node using pg_basebackup
     pub async fn basebackup(&self, source_connstr: &str) -> Result<()> {
         info!(source = %redact_connstr(source_connstr), "Running pg_basebackup");
+        let source_connstr = &with_tool_connection_options(source_connstr);
 
         let mut command = Command::new(self.pg_basebackup_bin());
         command.args([
@@ -1557,25 +1711,27 @@ impl Postgresql {
             "--checkpoint=fast",
             "--wal-method=stream",
             "--no-password",
+            "--progress",
         ]);
         if let Some(pw) = self.superuser_pgpassword() {
             command.env("PGPASSWORD", pw);
         }
-        let output = command.output().await?;
-
-        if output.status.success() {
-            info!("pg_basebackup completed successfully");
-            Ok(())
-        } else {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            error!(%stderr, "pg_basebackup failed");
-            Err(Error::Postgres(format!("pg_basebackup failed: {stderr}")))
+        match run_tool(command, "pg_basebackup", self.tool_stall_timeout()).await? {
+            ToolResult::Done => {
+                info!("pg_basebackup completed successfully");
+                Ok(())
+            }
+            ToolResult::Failed(stderr) => {
+                error!(%stderr, "pg_basebackup failed");
+                Err(Error::Postgres(format!("pg_basebackup failed: {stderr}")))
+            }
         }
     }
 
     /// Run pg_rewind to resync a diverged former primary
     pub async fn rewind(&self, source_connstr: &str) -> Result<()> {
         info!(source = %redact_connstr(source_connstr), "Running pg_rewind");
+        let source_connstr = &with_tool_connection_options(source_connstr);
 
         let mut command = Command::new(self.pg_rewind_bin());
         command.args([
@@ -1588,15 +1744,15 @@ impl Postgresql {
         if let Some(pw) = self.superuser_pgpassword() {
             command.env("PGPASSWORD", pw);
         }
-        let output = command.output().await?;
-
-        if output.status.success() {
-            info!("pg_rewind completed successfully");
-            Ok(())
-        } else {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            error!(%stderr, "pg_rewind failed");
-            Err(Error::Postgres(format!("pg_rewind failed: {stderr}")))
+        match run_tool(command, "pg_rewind", self.tool_stall_timeout()).await? {
+            ToolResult::Done => {
+                info!("pg_rewind completed successfully");
+                Ok(())
+            }
+            ToolResult::Failed(stderr) => {
+                error!(%stderr, "pg_rewind failed");
+                Err(Error::Postgres(format!("pg_rewind failed: {stderr}")))
+            }
         }
     }
 

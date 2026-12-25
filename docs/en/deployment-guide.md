@@ -294,6 +294,7 @@ postgresql:
     password: <string>             # password (optional)
     dbname: <string>               # database name (default: "postgres")
   remove_data_directory_on_rewind_failure: <bool>  # on pg_rewind failure, delete the data directory and rebuild with pg_basebackup (default: false; when false the node stops PostgreSQL and waits for an operator, see Operations Guide scenario 3)
+  tool_stall_timeout: <u64>        # seconds pg_rewind / pg_basebackup may print nothing before pg-ha kills it and treats the run as failed (default: 600; not a total limit: a large copy that keeps printing progress is not affected, see Operations Guide scenario 3)
   parameters:                      # PG parameters (optional, map<string, string>)
     <param_name>: <value>
 ```

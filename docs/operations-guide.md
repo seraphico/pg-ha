@@ -1574,6 +1574,7 @@ postgresql:
 ```
 
 然后重启 pg-ha。打开后，pg_rewind 失败时 pg-ha 删除数据目录并 pg_basebackup（WARN `pg_rewind failed: <错误> — remove_data_directory_on_rewind_failure is enabled, rebuilding with pg_basebackup`；pg_rewind 成功但随后 PostgreSQL 起不来时是 `PostgreSQL failed to start after pg_rewind: <错误> — remove_data_directory_on_rewind_failure is enabled, rebuilding with pg_basebackup`）。已经处于保持状态的节点在打开选项并重启 pg-ha 后，等 leader 以主库运行时先再试一次 pg_rewind，失败再重建。默认 `false`，因为全量重建会删除本地数据、耗时与库大小成正比，自动执行可能在业务高峰把一次暂时性故障变成长时间的复制。配置项说明见部署指南。
+pg_rewind 和 pg_basebackup 不会无限等待。pg-ha 给传给它们的连接串补上 `connect_timeout=10` 和 TCP keepalive（`keepalives_idle=30`、`keepalives_interval=10`、`keepalives_count=3`，对端消失后约 1 分钟断开）；连接串里已经写了的同名选项保持不变。pg-ha 用 `--progress` 运行这两个工具，连续 `postgresql.tool_stall_timeout` 秒（默认 600）没有任何输出时，pg-ha 终止子进程并等它退出，再按该工具的失败处理（pg_rewind 失败：保持，或在打开 `remove_data_directory_on_rewind_failure` 时重建；pg_basebackup 失败：与其他克隆失败相同）。这不是总时限：持续输出进度的大库复制不会被终止。pg-ha 停止或取消该调用时，子进程同时被终止。
 
 **处理 3（暂时性原因，重试一次）：** 原因是暂时性的（网络中断、主库刚切换），且 pg_rewind 在改动目录之前就失败（例如连接错误）时，删除保持文件：
 
