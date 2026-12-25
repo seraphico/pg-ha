@@ -529,6 +529,10 @@ impl Ha {
         failed: &str,
         e: &crate::error::Error,
     ) -> CycleResult {
+        // The history generation the clone will have: the source's, read
+        // before pg_basebackup starts. It only grows, so it can only be too
+        // low (the node is then held as stale), never too high.
+        let source_generation = self.published_generation(leader_name);
         if let Err(re) = self.wipe_data_directory() {
             error!("Failed to remove data directory for fresh clone: {re}");
             return CycleResult::Error(format!("Rejoin failed: {failed}={e}, cleanup={re}"));
@@ -537,6 +541,18 @@ impl Ha {
             return CycleResult::Error(format!("Rejoin failed: {failed}={e}, basebackup={be}"));
         }
         info!("pg_basebackup fallback succeeded");
+        if let Err(se) = crate::node_state::write_generation(
+            &self.config.state_dir(),
+            &self.config.postgresql.data_dir,
+            source_generation,
+        ) {
+            error!(
+                "Failed to record history generation {source_generation} after the clone: {se}; not starting PostgreSQL"
+            );
+            return CycleResult::Error(format!(
+                "Rejoin: not starting PostgreSQL, the history generation of the clone could not be written: {se}"
+            ));
+        }
         self.clear_rewind_hold();
 
         if let Err(e) = self.write_standby_config(Some(leader_connstr)).await {

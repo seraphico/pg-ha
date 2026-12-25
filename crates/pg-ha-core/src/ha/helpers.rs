@@ -1061,7 +1061,7 @@ impl Ha {
                 timeline_begin,
                 history: Some(history),
                 postmaster_start: timeline_files::server_run(data_dir)?,
-                generation: timeline_files::read_generation(data_dir)?,
+                generation: node_state::read_generation(&self.config.state_dir(), data_dir)?,
             })
         };
         match read() {
@@ -1144,9 +1144,18 @@ impl Ha {
             .remove_data_directory()
             .map_err(|e| e.to_string())
     }
+    /// The history generation member `name` publishes (0 when it publishes
+    /// no evidence or is not in the cluster snapshot): what a clone from it
+    /// is stamped with.
+    pub(super) fn published_generation(&self, name: &str) -> u64 {
+        self.cluster
+            .get_member(name)
+            .and_then(|m| m.lineage.as_ref())
+            .map_or(0, |l| l.generation)
+    }
     /// Generation of the local data directory.
     pub(super) fn local_generation(&self) -> std::result::Result<u64, String> {
-        timeline_files::read_generation(&self.config.postgresql.data_dir)
+        node_state::read_generation(&self.config.state_dir(), &self.config.postgresql.data_dir)
     }
 
     /// Check if standby.signal file exists in the data directory.
@@ -1442,7 +1451,8 @@ impl Ha {
             }
         };
         if pending.generation > self.cluster.timeline.generation()
-            && let Err(e) = timeline_files::write_generation(
+            && let Err(e) = node_state::write_generation(
+                &self.config.state_dir(),
                 &self.config.postgresql.data_dir,
                 pending.generation,
             )
@@ -1451,7 +1461,10 @@ impl Ha {
                 "Promoted on the operator override, but could not write history generation {} \
                  to {}: {e}; not recording the timeline",
                 pending.generation,
-                timeline_files::GENERATION_FILE
+                self.config
+                    .state_dir()
+                    .join(node_state::GENERATION_FILE)
+                    .display()
             ));
             return;
         }

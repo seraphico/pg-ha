@@ -12,14 +12,30 @@
 //! - `pg-ha.rewind_failed`: pg_rewind (or the start after it) failed and the
 //!   node stays stopped until the operator acts.
 //! - `pg-ha.accept_timeline_loss`: operator override for a forced election.
+//! - `pg-ha.generation`: the history generation of the data in PGDATA (see
+//!   below).
+//!
+//! The generation counts operator-forced elections. A forced election reuses a
+//! timeline number, so only a counter can tell the two histories apart. It
+//! used to travel inside PGDATA with pg_basebackup; now it is bound to the
+//! database instead: the file holds the number and the system identifier of
+//! the database it describes, and reads as 0 (with a warning) when the
+//! identifier does not match PGDATA. After every clone or rebuild pg-ha writes
+//! the clone source's generation itself, read before pg_basebackup started. A
+//! pg_rewind does not change it (a node of an older generation is never
+//! rewound). Replacing PGDATA by hand with an older backup of the same cluster
+//! is not detected: empty the state directory first (see the operations guide).
 //!
 //! A marker or hold describes a database. When PGDATA holds no database
 //! (`global/pg_control` is missing) it is ignored, so a leftover from a wiped
 //! node cannot block the clone that replaces it.
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use tracing::warn;
 
 /// Rewind-check marker: this node may hold WAL beyond a fork point and
 /// must be verified with pg_rewind before it follows a leader.
@@ -30,6 +46,12 @@ pub(crate) const REWIND_HOLD_FILE: &str = "pg-ha.rewind_failed";
 /// Operator override: this node may campaign although it is not on the
 /// latest timeline, accepting the loss of the newer history.
 pub(crate) const ACCEPT_TIMELINE_LOSS_FILE: &str = "pg-ha.accept_timeline_loss";
+
+/// History generation of the data in PGDATA (see the module comment).
+pub(crate) const GENERATION_FILE: &str = "pg-ha.generation";
+const GENERATION_TMP_FILE: &str = "pg-ha.generation.tmp";
+/// Key of the system identifier line in the generation file.
+const SYSTEM_IDENTIFIER_KEY: &str = "system_identifier:";
 
 /// Create `state_dir` when missing and check that pg-ha can use it: a
 /// directory owned by the user pg-ha runs as, mode 0700, writable (probed
@@ -86,6 +108,26 @@ pub fn prepare_state_dir(dir: &Path) -> Result<(), String> {
 /// Whether PGDATA holds a database: `global/pg_control` exists as a file.
 pub(crate) fn has_database(data_dir: &Path) -> bool {
     std::fs::metadata(data_dir.join("global").join("pg_control")).is_ok_and(|m| m.is_file())
+}
+
+/// System identifier of the database in `data_dir`: the first 8 bytes of
+/// `global/pg_control` (`ControlFileData.system_identifier`, native byte
+/// order; read with a PostgreSQL 18 `initdb` and compared with
+/// `pg_controldata`). `Ok(None)` when there is no `pg_control`; an error when
+/// it exists but cannot be read. Cheap enough to call every cycle, unlike
+/// running `pg_controldata`.
+pub(crate) fn system_identifier(data_dir: &Path) -> Result<Option<u64>, String> {
+    use std::io::Read;
+    let path = data_dir.join("global").join("pg_control");
+    let mut file = match File::open(&path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let mut bytes = [0u8; 8];
+    file.read_exact(&mut bytes)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(Some(u64::from_ne_bytes(bytes)))
 }
 
 /// A regular file of this name (a directory or symlink does not count).
@@ -182,8 +224,8 @@ pub(crate) fn clear_rewind_markers(state_dir: &Path) -> std::io::Result<()> {
     remove_file(state_dir, REWIND_HOLD_FILE)
 }
 
-/// Remove every file that describes the database in PGDATA: the markers and
-/// the operator override. Run before PGDATA is deleted or replaced, state
+/// Remove every file that describes the database in PGDATA: the markers, the
+/// operator override and the generation. Run before PGDATA is deleted or replaced, state
 /// files first, so a crash in between leaves data without state (safe), never
 /// state without data. Every file is tried; the first error is returned.
 pub(crate) fn clear_state_files(state_dir: &Path) -> std::io::Result<()> {
@@ -192,6 +234,8 @@ pub(crate) fn clear_state_files(state_dir: &Path) -> std::io::Result<()> {
         REWIND_CHECK_MARKER,
         REWIND_HOLD_FILE,
         ACCEPT_TIMELINE_LOSS_FILE,
+        GENERATION_FILE,
+        GENERATION_TMP_FILE,
     ] {
         if let Err(e) = remove_file(state_dir, name) {
             first.get_or_insert(e);
@@ -210,6 +254,104 @@ pub(crate) fn has_accept_timeline_loss(state_dir: &Path) -> bool {
 
 pub(crate) fn remove_accept_timeline_loss(state_dir: &Path) -> std::io::Result<()> {
     remove_file(state_dir, ACCEPT_TIMELINE_LOSS_FILE)
+}
+
+/// The generation file's content: the number, then the identifier of the
+/// database it describes.
+fn generation_content(generation: u64, system_identifier: u64) -> String {
+    format!("{generation}\n{SYSTEM_IDENTIFIER_KEY} {system_identifier}\n")
+}
+
+/// Parse a generation file into (generation, system identifier when bound).
+fn parse_generation(content: &str) -> Option<(u64, Option<u64>)> {
+    let mut lines = content.lines();
+    let generation = lines.next()?.trim().parse().ok()?;
+    let bound = lines
+        .filter_map(|l| l.trim().strip_prefix(SYSTEM_IDENTIFIER_KEY))
+        .find_map(|v| v.trim().parse().ok());
+    Some((generation, bound))
+}
+
+/// Warn about `message` for `state_dir` only when it differs from the last
+/// warning for that directory: the generation is read several times a cycle.
+fn warn_once(state_dir: &Path, message: String) {
+    static LAST: OnceLock<Mutex<HashMap<PathBuf, String>>> = OnceLock::new();
+    let mut last = LAST
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if last.get(state_dir) != Some(&message) {
+        warn!("{message}");
+        last.insert(state_dir.to_path_buf(), message);
+    }
+}
+
+/// History generation of the database in `data_dir` (see the module
+/// comment). 0 when there is no generation file, when PGDATA holds no
+/// database, or (with a warning) when the file belongs to another database.
+/// A generation file that cannot be read or parsed, or a `pg_control` that
+/// cannot be read, is an error: never assumed current.
+pub(crate) fn read_generation(state_dir: &Path, data_dir: &Path) -> Result<u64, String> {
+    let path = state_dir.join(GENERATION_FILE);
+    let content = match std::fs::read_to_string(&path) {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let Some(actual) = system_identifier(data_dir)? else {
+        return Ok(0);
+    };
+    let (generation, bound) =
+        parse_generation(&content).ok_or_else(|| format!("{}: not a number", path.display()))?;
+    if bound != Some(actual) {
+        warn_once(
+            state_dir,
+            format!(
+                "{} describes {} but the database in {} has system identifier {actual}: \
+                 reading history generation 0. If this node is behind an operator override, \
+                 it is held as stale: reinitialize it",
+                path.display(),
+                bound.map_or_else(
+                    || "no database (no system identifier)".to_string(),
+                    |id| format!("system identifier {id}")
+                ),
+                data_dir.display()
+            ),
+        );
+        return Ok(0);
+    }
+    Ok(generation)
+}
+
+/// Write the generation of the database in `data_dir` durably: temp file,
+/// fsync, rename, fsync the directory. Fails when PGDATA holds no database to
+/// bind it to.
+pub(crate) fn write_generation(
+    state_dir: &Path,
+    data_dir: &Path,
+    generation: u64,
+) -> std::io::Result<()> {
+    let id = system_identifier(data_dir)
+        .map_err(std::io::Error::other)?
+        .ok_or_else(|| {
+            std::io::Error::other(format!(
+                "{} has no global/pg_control: no database to bind the generation to",
+                data_dir.display()
+            ))
+        })?;
+    let tmp = state_dir.join(GENERATION_TMP_FILE);
+    let result = (|| {
+        let mut file = create_private(&tmp)?;
+        file.write_all(generation_content(generation, id).as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, state_dir.join(GENERATION_FILE))?;
+        fsync_dir(state_dir)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
 }
 
 #[cfg(test)]
@@ -457,5 +599,160 @@ mod tests {
             "a directory does not count"
         );
         let _ = std::fs::remove_dir_all(&state);
+    }
+
+    /// A data directory that holds database `id`.
+    fn data_dir_of_database(label: &str, id: u64) -> PathBuf {
+        let dir = temp(label);
+        std::fs::create_dir_all(dir.join("global")).unwrap();
+        std::fs::write(dir.join("global").join("pg_control"), id.to_ne_bytes()).unwrap();
+        dir
+    }
+
+    #[test]
+    fn system_identifier_is_the_first_eight_bytes_of_pg_control() {
+        let empty = temp("sysid-none");
+        assert_eq!(system_identifier(&empty), Ok(None));
+        let data = data_dir_of_database("sysid", 7_723_143_839_771_611_154);
+        assert_eq!(
+            system_identifier(&data),
+            Ok(Some(7_723_143_839_771_611_154))
+        );
+        // A truncated pg_control is an error, not "no database".
+        std::fs::write(data.join("global").join("pg_control"), [1u8, 2, 3]).unwrap();
+        assert!(system_identifier(&data).is_err());
+        let _ = std::fs::remove_dir_all(&empty);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn generation_round_trip_with_the_identifier_and_mode() {
+        let state = temp("gen-state");
+        let data = data_dir_of_database("gen-data", 42);
+        assert_eq!(read_generation(&state, &data), Ok(0), "no file: 0");
+        write_generation(&state, &data, 3).unwrap();
+        assert_eq!(read_generation(&state, &data), Ok(3));
+        let content = std::fs::read_to_string(state.join(GENERATION_FILE)).unwrap();
+        assert_eq!(content, "3\nsystem_identifier: 42\n");
+        assert!(!state.join(GENERATION_TMP_FILE).exists());
+        let mode = std::fs::metadata(state.join(GENERATION_FILE))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+        write_generation(&state, &data, 4).unwrap();
+        assert_eq!(read_generation(&state, &data), Ok(4), "overwrites");
+        let _ = std::fs::remove_dir_all(&state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn generation_of_another_database_reads_as_zero() {
+        let state = temp("gen-bind-state");
+        let data = data_dir_of_database("gen-bind-data", 42);
+        write_generation(&state, &data, 5).unwrap();
+        assert_eq!(read_generation(&state, &data), Ok(5), "positive control");
+        // PGDATA replaced by another database (initdb or another cluster).
+        let other = data_dir_of_database("gen-bind-other", 43);
+        assert_eq!(read_generation(&state, &other), Ok(0));
+        // The file is kept: the original database reads it again.
+        assert_eq!(read_generation(&state, &data), Ok(5));
+        let _ = std::fs::remove_dir_all(&state);
+        let _ = std::fs::remove_dir_all(&data);
+        let _ = std::fs::remove_dir_all(&other);
+    }
+
+    #[test]
+    fn a_generation_file_without_an_identifier_is_not_trusted() {
+        let state = temp("gen-legacy-state");
+        let data = data_dir_of_database("gen-legacy-data", 42);
+        std::fs::write(state.join(GENERATION_FILE), "7\n").unwrap();
+        assert_eq!(read_generation(&state, &data), Ok(0));
+        std::fs::write(state.join(GENERATION_FILE), "7\nsystem_identifier: 42\n").unwrap();
+        assert_eq!(read_generation(&state, &data), Ok(7), "positive control");
+        let _ = std::fs::remove_dir_all(&state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn generation_reads_zero_without_a_database() {
+        let state = temp("gen-nodb-state");
+        let data = data_dir_of_database("gen-nodb-data", 42);
+        write_generation(&state, &data, 2).unwrap();
+        let empty = temp("gen-nodb-empty");
+        assert_eq!(read_generation(&state, &empty), Ok(0));
+        // Even a damaged file does not matter for a node with no data.
+        std::fs::write(state.join(GENERATION_FILE), "junk").unwrap();
+        assert_eq!(read_generation(&state, &empty), Ok(0));
+        let _ = std::fs::remove_dir_all(&state);
+        let _ = std::fs::remove_dir_all(&data);
+        let _ = std::fs::remove_dir_all(&empty);
+    }
+
+    #[test]
+    fn an_unreadable_generation_is_an_error_when_there_is_a_database() {
+        let state = temp("gen-junk-state");
+        let data = data_dir_of_database("gen-junk-data", 42);
+        std::fs::write(state.join(GENERATION_FILE), "junk").unwrap();
+        let err = read_generation(&state, &data).unwrap_err();
+        assert!(err.contains("not a number"), "{err}");
+        assert!(err.contains(GENERATION_FILE), "{err}");
+        // A directory of that name cannot be read either.
+        std::fs::remove_file(state.join(GENERATION_FILE)).unwrap();
+        std::fs::create_dir(state.join(GENERATION_FILE)).unwrap();
+        assert!(read_generation(&state, &data).is_err());
+        // A pg_control that cannot be read is an error too.
+        std::fs::remove_dir(state.join(GENERATION_FILE)).unwrap();
+        write_generation(&state, &data, 1).unwrap();
+        std::fs::write(data.join("global").join("pg_control"), [0u8; 2]).unwrap();
+        assert!(read_generation(&state, &data).is_err());
+        let _ = std::fs::remove_dir_all(&state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn write_generation_needs_a_database_and_leaves_no_temp_file() {
+        let state = temp("gen-write-state");
+        let empty = temp("gen-write-empty");
+        let err = write_generation(&state, &empty, 1).unwrap_err().to_string();
+        assert!(err.contains("no database"), "{err}");
+        assert!(!state.join(GENERATION_FILE).exists());
+        // A rename that fails removes the temp file: the target is a
+        // non-empty directory.
+        let data = data_dir_of_database("gen-write-data", 42);
+        std::fs::create_dir_all(state.join(GENERATION_FILE).join("x")).unwrap();
+        assert!(write_generation(&state, &data, 1).is_err());
+        assert!(!state.join(GENERATION_TMP_FILE).exists());
+        let _ = std::fs::remove_dir_all(&state);
+        let _ = std::fs::remove_dir_all(&empty);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn clear_state_files_removes_the_generation_and_its_temp_file() {
+        let state = temp("gen-clear-state");
+        let data = data_dir_of_database("gen-clear-data", 42);
+        write_generation(&state, &data, 2).unwrap();
+        std::fs::write(state.join(GENERATION_TMP_FILE), "2\n").unwrap();
+        assert_eq!(read_generation(&state, &data), Ok(2), "positive control");
+        clear_state_files(&state).unwrap();
+        assert!(!state.join(GENERATION_FILE).exists());
+        assert!(!state.join(GENERATION_TMP_FILE).exists());
+        assert_eq!(read_generation(&state, &data), Ok(0));
+        let _ = std::fs::remove_dir_all(&state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn clear_rewind_markers_keeps_the_generation() {
+        let state = temp("gen-keep-state");
+        let data = data_dir_of_database("gen-keep-data", 42);
+        write_generation(&state, &data, 2).unwrap();
+        create_rewind_check_marker(&state, "x").unwrap();
+        clear_rewind_markers(&state).unwrap();
+        assert_eq!(read_generation(&state, &data), Ok(2));
+        let _ = std::fs::remove_dir_all(&state);
+        let _ = std::fs::remove_dir_all(&data);
     }
 }

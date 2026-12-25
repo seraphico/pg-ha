@@ -2,7 +2,9 @@
 //! written, when they are cleared (state files first, then the data
 //! directory) and when they are ignored.
 use super::*;
-use crate::node_state::{ACCEPT_TIMELINE_LOSS_FILE, REWIND_CHECK_MARKER, REWIND_HOLD_FILE};
+use crate::node_state::{
+    ACCEPT_TIMELINE_LOSS_FILE, GENERATION_FILE, REWIND_CHECK_MARKER, REWIND_HOLD_FILE,
+};
 
 const STATE_FILES: [&str; 3] = [
     REWIND_CHECK_MARKER,
@@ -277,6 +279,129 @@ async fn the_override_file_is_read_from_the_state_directory() {
     assert!(!crate::node_state::has_accept_timeline_loss(&config_state));
     std::fs::write(config_state.join(ACCEPT_TIMELINE_LOSS_FILE), "").unwrap();
     assert!(crate::node_state::has_accept_timeline_loss(&config_state));
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(state_of(&dir));
+}
+
+// ─────────────────── history generation ───────────────────
+
+/// Set the history generation node `name` publishes in the cluster snapshot.
+fn publish_generation(ha: &mut Ha, name: &str, generation: u64) {
+    let member = ha
+        .cluster
+        .members
+        .iter_mut()
+        .find(|m| m.name == name)
+        .expect("member");
+    member.lineage.as_mut().expect("lineage").generation = generation;
+}
+
+#[tokio::test]
+async fn rebuild_stamps_the_source_generation_on_the_new_data() {
+    let (mut ha, dir, _tx) = rewind_test_ha("sf-gen-rebuild", FakeBin::BasebackupCopies);
+    // This node was in generation 1 with its old data (database id FAKE_...).
+    crate::node_state::write_generation(&state_of(&dir), &dir, 1).unwrap();
+    publish_generation(&mut ha, "node1", 3);
+    // The cluster-wide generation differs from the source's own: the stamp
+    // is what the source publishes, not the cluster value.
+    ha.cluster.timeline = generation_record(1, 5);
+    ha.config.postgresql.remove_data_directory_on_rewind_failure = true;
+    let _ = ha.rejoin_as_replica("node1").await;
+    assert_eq!(
+        crate::node_state::system_identifier(&dir),
+        Ok(Some(u64::from_ne_bytes(*b"BACKUPID"))),
+        "the data directory is the clone"
+    );
+    assert_eq!(
+        crate::node_state::read_generation(&state_of(&dir), &dir),
+        Ok(3)
+    );
+    assert!(!dir.join(GENERATION_FILE).exists(), "nothing in PGDATA");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(state_of(&dir));
+}
+
+#[tokio::test]
+async fn rebuild_from_a_source_without_evidence_stamps_zero() {
+    let (mut ha, dir, _tx) = rewind_test_ha("sf-gen-rebuild-none", FakeBin::BasebackupCopies);
+    crate::node_state::write_generation(&state_of(&dir), &dir, 2).unwrap();
+    ha.cluster
+        .members
+        .iter_mut()
+        .find(|m| m.name == "node1")
+        .unwrap()
+        .lineage = None;
+    ha.config.postgresql.remove_data_directory_on_rewind_failure = true;
+    let _ = ha.rejoin_as_replica("node1").await;
+    assert_eq!(
+        crate::node_state::read_generation(&state_of(&dir), &dir),
+        Ok(0)
+    );
+    let content = std::fs::read_to_string(state_of(&dir).join(GENERATION_FILE)).unwrap();
+    assert!(content.starts_with("0\n"), "stamped, not absent: {content}");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(state_of(&dir));
+}
+
+#[tokio::test]
+async fn clone_stamps_the_generation_the_source_published_before_pg_basebackup() {
+    let (mut ha, dir, _tx) = stopped_pg_test_ha(
+        "node2",
+        "sf-gen-clone",
+        Arc::new(MockDcs::with_leader("node1")),
+        Some(fake_pg_bin(FakeBin::BasebackupCopies)),
+    );
+    // A generation left from an earlier database of this node.
+    crate::node_state::write_generation(&state_of(&dir), &dir, 9).unwrap();
+    empty_data_dir(&dir);
+    ha.cluster = ready_cluster();
+    publish_generation(&mut ha, "node1", 2);
+    let _ = ha.handle_empty_data_dir().await;
+    assert_eq!(
+        crate::node_state::system_identifier(&dir),
+        Ok(Some(u64::from_ne_bytes(*b"BACKUPID")))
+    );
+    assert_eq!(
+        crate::node_state::read_generation(&state_of(&dir), &dir),
+        Ok(2)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(state_of(&dir));
+}
+
+#[tokio::test]
+async fn a_successful_pg_rewind_leaves_the_generation_alone() {
+    let (mut ha, dir, _tx) = rewind_test_ha("sf-gen-rewind", FakeBin::RewindOk);
+    crate::node_state::write_generation(&state_of(&dir), &dir, 2).unwrap();
+    ha.cluster.timeline = generation_record(1, 2);
+    let _ = ha.rejoin_as_replica("node1").await;
+    assert!(rewind_called(&dir), "pg_rewind ran");
+    assert_eq!(
+        crate::node_state::read_generation(&state_of(&dir), &dir),
+        Ok(2)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(state_of(&dir));
+}
+
+#[tokio::test]
+async fn replaced_pgdata_does_not_inherit_the_old_generation() {
+    let (mut ha, dir, _tx) = stopped_pg_test_ha(
+        "node2",
+        "sf-gen-replaced",
+        Arc::new(MockDcs::with_leader("node1")),
+        None,
+    );
+    ha.cluster.timeline = generation_record(1, 1);
+    // Current: this database is in generation 1 like the cluster.
+    crate::node_state::write_generation(&state_of(&dir), &dir, 1).unwrap();
+    assert_eq!(ha.local_generation(), Ok(1));
+    assert!(!ha.data_generation_is_stale());
+    // PGDATA replaced by another database (a restore, a manual clone): the
+    // file no longer describes it, so it reads as 0 and the node is stale.
+    put_pg_control(&dir, FAKE_SYSTEM_IDENTIFIER + 1);
+    assert_eq!(ha.local_generation(), Ok(0));
+    assert!(ha.data_generation_is_stale());
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(state_of(&dir));
 }

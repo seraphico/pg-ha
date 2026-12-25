@@ -148,6 +148,10 @@ impl<'a> Bootstrap<'a> {
             }
         };
 
+        // The history generation the clone will have: the source's published
+        // value, read before pg_basebackup starts (it only grows, so the stamp
+        // can only be too low, which holds the node as stale, never too high).
+        let source_generation = source.lineage.as_ref().map_or(0, |l| l.generation);
         info!(source = %source.name, "Cloning from existing member");
         // The clone replaces the data directory: state files that described
         // the old data go first.
@@ -162,7 +166,7 @@ impl<'a> Bootstrap<'a> {
                 self.write_pg_config();
                 // D1: the caller starts PostgreSQL only on ClonedAsReplica, so
                 // without a standby configuration the clone is a failure.
-                if let Err(e) = Self::configure_clone(self.config, &source) {
+                if let Err(e) = Self::configure_clone(self.config, &source, source_generation) {
                     error!("Standby configuration after clone failed: {e}");
                     self.cleanup_on_failure();
                     return BootstrapResult::Failed(format!(
@@ -186,12 +190,19 @@ impl<'a> Bootstrap<'a> {
         node_state::clear_state_files(&self.config.state_dir())
             .map_err(|e| format!("could not remove this node's state files: {e}"))
     }
-    /// Configure a fresh clone as a streaming standby of `source`: write
-    /// standby.signal and primary_conninfo (other postgresql.auto.conf lines
-    /// are kept). A source conn_url without `host=` is an error: the clone
-    /// would have no upstream (A26).
-    fn configure_clone(config: &Config, source: &Member) -> std::result::Result<(), String> {
+    /// Configure a fresh clone as a streaming standby of `source`: record the
+    /// history generation of the data it copied (`source_generation`), then
+    /// write standby.signal and primary_conninfo (other postgresql.auto.conf
+    /// lines are kept). A source conn_url without `host=` is an error: the
+    /// clone would have no upstream (A26).
+    fn configure_clone(
+        config: &Config,
+        source: &Member,
+        source_generation: u64,
+    ) -> std::result::Result<(), String> {
         let data_dir = &config.postgresql.data_dir;
+        node_state::write_generation(&config.state_dir(), data_dir, source_generation)
+            .map_err(|e| format!("could not record the history generation of the clone: {e}"))?;
         let conninfo = standby_config::build_primary_conninfo(
             &source.conn_url,
             &config.postgresql.replication,

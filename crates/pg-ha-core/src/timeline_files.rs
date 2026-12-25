@@ -8,18 +8,9 @@
 //! (`XLogInitNewTimeline`), and a WAL receiver names the segments it writes
 //! with the timeline it streams; a WAL segment named with a timeline means
 //! the node has WAL on it, not only its history file.
-//!
-//! Also the `pg-ha.generation` file that belongs to the data directory's
-//! history.
 
 use crate::cluster::HistoryEvidence;
-use std::io::Write;
 use std::path::Path;
-
-/// History generation of this data directory (missing = 0). Copied with the
-/// data by pg_basebackup and pg_rewind, which is right: it describes the
-/// history, which the copy shares with its source.
-pub(crate) const GENERATION_FILE: &str = "pg-ha.generation";
 
 /// One line of a timeline history file: `parent` ended at `switchpoint`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -262,36 +253,6 @@ pub(crate) fn local_fork(
         local.newest_history,
         &ancestors,
     ))
-}
-
-/// Generation of the data directory. A missing file is generation 0; an
-/// unreadable one is an error (never assumed current).
-pub(crate) fn read_generation(data_dir: &Path) -> Result<u64, String> {
-    let path = data_dir.join(GENERATION_FILE);
-    match std::fs::read_to_string(&path) {
-        Ok(s) => s
-            .trim()
-            .parse()
-            .map_err(|_| format!("{}: not a number", path.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
-        Err(e) => Err(format!("{}: {e}", path.display())),
-    }
-}
-
-/// Write the generation durably: temp file, fsync, rename, fsync the dir.
-pub(crate) fn write_generation(data_dir: &Path, generation: u64) -> std::io::Result<()> {
-    let tmp = data_dir.join(format!("{GENERATION_FILE}.tmp"));
-    let result = (|| {
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(format!("{generation}\n").as_bytes())?;
-        f.sync_all()?;
-        std::fs::rename(&tmp, data_dir.join(GENERATION_FILE))?;
-        std::fs::File::open(data_dir)?.sync_all()
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    result
 }
 
 /// Identity of the running server: PID and start time from the first and
@@ -633,18 +594,6 @@ mod tests {
                 highest_segment: 2
             }
         );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn generation_file_round_trip() {
-        let dir = temp_data_dir("gen");
-        assert_eq!(read_generation(&dir).unwrap(), 0);
-        write_generation(&dir, 3).unwrap();
-        assert_eq!(read_generation(&dir).unwrap(), 3);
-        assert!(!dir.join(format!("{GENERATION_FILE}.tmp")).exists());
-        std::fs::write(dir.join(GENERATION_FILE), "junk").unwrap();
-        assert!(read_generation(&dir).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
