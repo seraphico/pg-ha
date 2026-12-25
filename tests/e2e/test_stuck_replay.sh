@@ -81,6 +81,7 @@ setup_scenario() {
     done
     S="${replicas[0]}"; H="${replicas[1]}"
     log_info "primary P=$P, stuck standby S=$S (lowest name), healthy standby H=$H, synchronous_mode=$SYNC_MODE"
+    SCENARIO_SINCE=$(date -u +%FT%TZ)
     dpsql "$P" "drop table if exists stuck_rows; create table stuck_rows(id serial primary key, v text)" > /dev/null
     dpsql "$P" "insert into stuck_rows(v) select 'base' from generate_series(1,$ROWS_BASE)" > /dev/null
     local i
@@ -159,7 +160,7 @@ kill_primary_and_check() {
     sleep 30
     s_primary=$(http_get_status "$(name_to_url "$S")/primary")
     TESTS_RUN=$((TESTS_RUN + 1))
-    if [ "$s_primary" != "200" ] && ! docker logs "pg-ha-$S" 2>&1 | grep -q "Promoting"; then
+    if [ "$s_primary" != "200" ] && ! docker logs --since "$SCENARIO_SINCE" "pg-ha-$S" 2>&1 | grep -q "Promoting"; then
         TESTS_PASSED=$((TESTS_PASSED + 1)); log_pass "$S never took the lock or promoted"
     else
         TESTS_FAILED=$((TESTS_FAILED + 1)); log_fail "$S was elected or promoted (/primary=$s_primary): the stuck standby won"

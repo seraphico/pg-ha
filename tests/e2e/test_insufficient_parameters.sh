@@ -142,12 +142,26 @@ phase_c() {
     no_destructive_repair "$S" "$since"
 }
 
+phase_restore() { # leave every node at $LOW with nothing pending
+    local n
+    for n in node1 node2 node3; do
+        [ "$(show_mc "$n")" = "$LOW" ] && continue
+        assert_eq "200" "$(restart_node "$n")" "restore: restart $n at $LOW"
+        wait_for 90 mc_is "$n" "$LOW" || true
+        [ "$n" = "$P" ] || wait_for 60 replica_ok "$n" || true
+    done
+    for n in node1 node2 node3; do
+        assert_eq "$LOW" "$(show_mc "$n")" "restore: $n runs $LOW"
+        assert_eq "false" "$(node_json "$n" | jq -r .pending_restart)" "restore: $n is not pending_restart"
+    done
+}
 if phase_a; then
     phase_b restart
     # Put the standby back at $LOW is not possible while the primary runs $HIGH:
     # the second run (killed postmaster) starts from the override state of the first.
     phase_b kill
     phase_c
+    phase_restore
 else
     TESTS_RUN=$((TESTS_RUN + 1)); TESTS_FAILED=$((TESTS_FAILED + 1)); log_fail "INVALID: phase A failed, the checks were not run"
 fi

@@ -355,6 +355,8 @@ const FAKE_SINGLE_USER_BODIES: [&str; 4] = [
     FAKE_SINGLE_LEAVES_STATE,
 ];
 
+/// A source the fake psql cannot answer for (no canned answer there).
+const NO_SOURCE: &str = "/nonexistent-pg-ha-source";
 struct CleanShutdownFixture {
     root: PathBuf,
     data: PathBuf,
@@ -381,7 +383,12 @@ fn fake_pg_bin_dir(single: &str, with_controldata: bool) -> PathBuf {
         let _ = std::fs::remove_dir_all(&root);
         // -D <dir>: $2 is the data directory.
         let controldata = "echo controldata >> \"$2/pg-ha-test.calls\"\n\
-             echo \"Database cluster state:               $(cat \"$2/pg-ha-test.state\")\"\n";
+             echo \"Database cluster state:               $(cat \"$2/pg-ha-test.state\")\"\n\
+             cat \"$2/pg-ha-test.controldata_extra\" 2>/dev/null\n\
+             exit 0\n";
+        // -X -tAq -w -d <source> -c <sql>: `$5` is the source, here a directory
+        // holding the canned answer (no file: the query fails).
+        let psql = "cat \"$5/pg-ha-test.source\" 2>/dev/null || exit 2\n";
         for (i, body) in FAKE_SINGLE_USER_BODIES.iter().enumerate() {
             let postgres = format!(
                 "d=\"$4\"\necho \"postgres $*\" >> \"$d/pg-ha-test.calls\"\necho $$ > \"$d/pg-ha-test.postgres_pid\"\n\
@@ -391,7 +398,7 @@ fn fake_pg_bin_dir(single: &str, with_controldata: bool) -> PathBuf {
             for with_cd in [false, true] {
                 let bin = root.join(format!("{i}-{with_cd}"));
                 std::fs::create_dir_all(&bin).unwrap();
-                let mut tools = vec![("postgres", postgres.as_str())];
+                let mut tools = vec![("postgres", postgres.as_str()), ("psql", psql)];
                 if with_cd {
                     tools.push(("pg_controldata", controldata));
                 }
@@ -442,6 +449,31 @@ impl CleanShutdownFixture {
 
     fn put(&self, name: &str, content: &str) {
         std::fs::write(self.data.join(name), content).unwrap();
+    }
+    /// What `pg_controldata` of this standby says besides its state.
+    fn set_local_wal(&self, checkpoint_tli: u64, min_recovery: &str, min_recovery_tli: u64) {
+        std::fs::create_dir_all(self.data.join("pg_wal")).unwrap();
+        self.put(
+            "pg-ha-test.controldata_extra",
+            &format!(
+                "Latest checkpoint's TimeLineID:       {checkpoint_tli}\n\
+                 Minimum recovery ending location:     {min_recovery}\n\
+                 Min recovery ending loc's timeline:   {min_recovery_tli}\n"
+            ),
+        );
+    }
+    /// The primary the fake psql answers for: its timeline and the content
+    /// of its `<tli>.history` file (empty: no such file).
+    fn source(&self, timeline: u64, history: &str) -> String {
+        let dir = self.root.join("source");
+        std::fs::create_dir_all(&dir).unwrap();
+        let hex: String = history.bytes().map(|b| format!("{b:02x}")).collect();
+        std::fs::write(
+            dir.join("pg-ha-test.source"),
+            format!("{timeline:08X} {hex}\n"),
+        )
+        .unwrap();
+        dir.to_string_lossy().into_owned()
     }
 
     fn read(&self, name: &str) -> Option<String> {
@@ -497,7 +529,10 @@ async fn clean_states_change_nothing_and_never_run_postgres() {
         let fx = CleanShutdownFixture::new(&format!("clean{i}"), Some(state), FAKE_SINGLE_OK);
         fx.put("standby.signal", "");
         fx.put("recovery.signal", "r");
-        fx.pg.ensure_clean_shutdown_for_rewind().await.unwrap();
+        fx.pg
+            .ensure_clean_shutdown_for_rewind(NO_SOURCE)
+            .await
+            .unwrap();
         assert_eq!(fx.calls(), ["controldata"], "{state}");
         assert_eq!(fx.read("pg-ha-test.postgres_pid"), None, "{state}");
         assert_eq!(fx.read("standby.signal").as_deref(), Some(""), "{state}");
@@ -517,7 +552,10 @@ async fn unclean_state_runs_single_user_without_signals_in_order() {
         let fx = CleanShutdownFixture::new(&format!("unclean{i}"), Some(state), FAKE_SINGLE_OK);
         fx.put("standby.signal", "");
         fx.put("recovery.signal", "recovery-content");
-        fx.pg.ensure_clean_shutdown_for_rewind().await.unwrap();
+        fx.pg
+            .ensure_clean_shutdown_for_rewind(NO_SOURCE)
+            .await
+            .unwrap();
         assert_eq!(
             fx.calls(),
             [
@@ -549,7 +587,7 @@ async fn archive_recovery_state_is_refused_without_touching_anything() {
         fx.put("recovery.signal", "rc");
         let err = fx
             .pg
-            .ensure_clean_shutdown_for_rewind()
+            .ensure_clean_shutdown_for_rewind(NO_SOURCE)
             .await
             .expect_err("a standby must not be crash-recovered locally");
         assert!(
@@ -565,6 +603,125 @@ async fn archive_recovery_state_is_refused_without_touching_anything() {
         assert_eq!(fx.read("pg-ha-test.state").as_deref(), Some(state));
     }
 }
+/// The primary left timeline 1 at 0/3000000 for timeline 2.
+const HISTORY_2_AT_3000000: &str = "1\t0/3000000\tno recovery target specified\n";
+/// A standby in archive recovery on timeline 1 whose WAL is known to reach
+/// 0/5000000, and a primary on timeline 2 that forked off at 0/3000000: the
+/// standby is ahead of the fork, so `pg_rewind` sees the divergence even after
+/// the end-of-recovery checkpoint of a local crash recovery.
+#[tokio::test]
+async fn archive_recovery_ahead_of_a_newer_timeline_fork_is_crash_recovered() {
+    let fx = CleanShutdownFixture::new("fork-ahead", Some("in archive recovery"), FAKE_SINGLE_OK);
+    fx.set_local_wal(1, "0/5000000", 1);
+    fx.put("standby.signal", "");
+    fx.put("recovery.signal", "rc");
+    let source = fx.source(2, HISTORY_2_AT_3000000);
+    fx.pg
+        .ensure_clean_shutdown_for_rewind(&source)
+        .await
+        .unwrap();
+    assert_eq!(
+        fx.calls(),
+        [
+            "controldata".to_string(),
+            fx.single_user_cmd(),
+            "controldata".to_string()
+        ]
+    );
+    assert_eq!(fx.read("standby.signal").as_deref(), Some(""));
+    assert_eq!(fx.read("recovery.signal").as_deref(), Some("rc"));
+    assert!(fx.asides().is_empty());
+    assert_eq!(fx.read("pg-ha-test.state").as_deref(), Some("shut down\n"));
+}
+/// Every case in which the fork is not proven to lie before the standby's
+/// WAL keeps the refusal: a local checkpoint there would sit on a timeline
+/// the primary shares, at a position the primary has other WAL at.
+#[tokio::test]
+async fn archive_recovery_without_a_proven_fork_is_refused() {
+    // (label, source timeline, source history, local min recovery point, local timeline)
+    let cases: [(&str, u64, &str, &str, u64); 8] = [
+        ("same-timeline", 1, "", "0/5000000", 1),
+        (
+            "same-timeline-with-history",
+            2,
+            "1\t0/3000000\tx\n",
+            "0/5000000",
+            2,
+        ),
+        (
+            "standby-before-the-fork",
+            2,
+            HISTORY_2_AT_3000000,
+            "0/2000000",
+            1,
+        ),
+        (
+            "standby-at-the-fork",
+            2,
+            HISTORY_2_AT_3000000,
+            "0/3000000",
+            1,
+        ),
+        (
+            "no-minimum-recovery-point",
+            2,
+            HISTORY_2_AT_3000000,
+            "0/0",
+            1,
+        ),
+        ("history-missing", 2, "", "0/5000000", 1),
+        (
+            "history-names-another-parent",
+            3,
+            "2\t0/3000000\tx\n",
+            "0/5000000",
+            1,
+        ),
+        ("history-garbage", 2, "not a history\n", "0/5000000", 1),
+    ];
+    for (label, source_tli, history, min_recovery, local_tli) in cases {
+        let fx = CleanShutdownFixture::new(label, Some("in archive recovery"), FAKE_SINGLE_OK);
+        fx.set_local_wal(local_tli, min_recovery, local_tli);
+        fx.put("standby.signal", "");
+        fx.put("recovery.signal", "rc");
+        let source = fx.source(source_tli, history);
+        let err = fx
+            .pg
+            .ensure_clean_shutdown_for_rewind(&source)
+            .await
+            .expect_err(label);
+        assert!(
+            err.to_string().contains("in archive recovery")
+                && err.to_string().contains("checkpoint"),
+            "{label}: {err}"
+        );
+        assert_eq!(fx.calls(), ["controldata"], "{label}: no postgres --single");
+        assert_eq!(fx.read("pg-ha-test.postgres_pid"), None, "{label}");
+        assert_eq!(fx.read("standby.signal").as_deref(), Some(""), "{label}");
+        assert_eq!(fx.read("recovery.signal").as_deref(), Some("rc"), "{label}");
+        assert!(fx.asides().is_empty(), "{label}");
+        assert_eq!(
+            fx.read("pg-ha-test.state").as_deref(),
+            Some("in archive recovery"),
+            "{label}"
+        );
+    }
+}
+/// A source that cannot be asked (psql fails) proves nothing.
+#[tokio::test]
+async fn archive_recovery_with_an_unreachable_source_is_refused() {
+    let fx = CleanShutdownFixture::new("no-source", Some("in archive recovery"), FAKE_SINGLE_OK);
+    fx.set_local_wal(1, "0/5000000", 1);
+    fx.put("standby.signal", "");
+    let err = fx
+        .pg
+        .ensure_clean_shutdown_for_rewind(NO_SOURCE)
+        .await
+        .expect_err("no answer from the source");
+    assert!(err.to_string().contains("in archive recovery"), "{err}");
+    assert_eq!(fx.calls(), ["controldata"]);
+    assert_eq!(fx.read("pg-ha-test.postgres_pid"), None);
+}
 #[tokio::test]
 async fn absent_signal_files_stay_absent() {
     let only_recovery =
@@ -572,7 +729,7 @@ async fn absent_signal_files_stay_absent() {
     only_recovery.put("recovery.signal", "x");
     only_recovery
         .pg
-        .ensure_clean_shutdown_for_rewind()
+        .ensure_clean_shutdown_for_rewind(NO_SOURCE)
         .await
         .unwrap();
     assert!(!only_recovery.data.join("standby.signal").exists());
@@ -583,14 +740,18 @@ async fn absent_signal_files_stay_absent() {
     only_standby.put("standby.signal", "");
     only_standby
         .pg
-        .ensure_clean_shutdown_for_rewind()
+        .ensure_clean_shutdown_for_rewind(NO_SOURCE)
         .await
         .unwrap();
     assert!(!only_standby.data.join("recovery.signal").exists());
     assert!(only_standby.data.join("standby.signal").is_file());
 
     let neither = CleanShutdownFixture::new("neither", Some("in production"), FAKE_SINGLE_OK);
-    neither.pg.ensure_clean_shutdown_for_rewind().await.unwrap();
+    neither
+        .pg
+        .ensure_clean_shutdown_for_rewind(NO_SOURCE)
+        .await
+        .unwrap();
     assert!(!neither.data.join("standby.signal").exists());
     assert!(!neither.data.join("recovery.signal").exists());
     assert!(neither.asides().is_empty());
@@ -604,7 +765,7 @@ async fn single_user_failure_is_an_error_and_restores_signals() {
     fx.put("recovery.signal", "rc");
     let err = fx
         .pg
-        .ensure_clean_shutdown_for_rewind()
+        .ensure_clean_shutdown_for_rewind(NO_SOURCE)
         .await
         .expect_err("single-user failure must be an error");
     let text = err.to_string();
@@ -630,7 +791,7 @@ async fn single_user_timeout_kills_the_child_and_restores_signals() {
     let started = std::time::Instant::now();
     let err = fx
         .pg
-        .ensure_clean_shutdown_with_timeout(Duration::from_secs(2))
+        .ensure_clean_shutdown_with_timeout(Duration::from_secs(2), NO_SOURCE)
         .await
         .expect_err("a hanging single-user server must time out");
     assert!(
@@ -667,7 +828,7 @@ async fn state_that_is_still_not_clean_is_an_error() {
     fx.put("standby.signal", "");
     let err = fx
         .pg
-        .ensure_clean_shutdown_for_rewind()
+        .ensure_clean_shutdown_for_rewind(NO_SOURCE)
         .await
         .expect_err("post-check must reject");
     let text = err.to_string();
@@ -695,7 +856,7 @@ async fn refuses_while_a_postmaster_is_running() {
     assert!(fx.pg.is_running());
     let err = fx
         .pg
-        .ensure_clean_shutdown_for_rewind()
+        .ensure_clean_shutdown_for_rewind(NO_SOURCE)
         .await
         .expect_err("must refuse");
     assert!(err.to_string().contains("a postmaster is running"), "{err}");
@@ -713,7 +874,10 @@ async fn refuses_while_a_postmaster_is_running() {
 async fn unreadable_controldata_leaves_the_check_to_pg_rewind() {
     let fx = CleanShutdownFixture::new("no-controldata", None, FAKE_SINGLE_OK);
     fx.put("standby.signal", "");
-    fx.pg.ensure_clean_shutdown_for_rewind().await.unwrap();
+    fx.pg
+        .ensure_clean_shutdown_for_rewind(NO_SOURCE)
+        .await
+        .unwrap();
     assert_eq!(
         fx.read("pg-ha-test.postgres_pid"),
         None,
@@ -730,7 +894,10 @@ async fn leftover_aside_files_of_a_dead_run_are_restored() {
     // recovery.signal: parked copy is stale, the original is newer -> original wins.
     fx.put("recovery.signal.pg-ha-aside", "stale");
     fx.put("recovery.signal", "newer");
-    fx.pg.ensure_clean_shutdown_for_rewind().await.unwrap();
+    fx.pg
+        .ensure_clean_shutdown_for_rewind(NO_SOURCE)
+        .await
+        .unwrap();
     assert_eq!(fx.read("standby.signal").as_deref(), Some("parked"));
     assert_eq!(fx.read("recovery.signal").as_deref(), Some("newer"));
     assert!(fx.asides().is_empty());
