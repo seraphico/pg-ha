@@ -2905,8 +2905,25 @@ impl Postgresql {
         &self.config
     }
 
-    /// Remove the data directory (used when reinitializing)
+    /// Refuse a deletion of PGDATA while a postmaster for it runs: the pid
+    /// file names a live process that is a postgres (a stale pid file, left
+    /// by a crash or a reused pid, does not block).
+    pub fn check_wipe_allowed(&self) -> Result<()> {
+        if self.is_running() {
+            return Err(Error::Postgres(
+                "refusing to remove the data directory while PostgreSQL is running (postmaster.pid is alive)"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+    /// Remove the data directory contents (used when reinitializing). Refuses
+    /// while a postmaster runs.
     pub fn remove_data_directory(&self) -> Result<()> {
+        self.check_wipe_allowed()?;
+        self.remove_data_directory_contents()
+    }
+    fn remove_data_directory_contents(&self) -> Result<()> {
         let path = &self.config.data_dir;
         if path.exists() {
             for entry in std::fs::read_dir(path)? {
@@ -2922,8 +2939,47 @@ impl Postgresql {
         }
         Ok(())
     }
+    /// Delete the contents of PGDATA for a reinitialize, a rebuild, a heal of
+    /// an interrupted clone or the cleanup of a failed bootstrap. The single
+    /// choke point for these deletions:
+    ///
+    /// 1. refuse while a postmaster runs (nothing is touched);
+    /// 2. write the clone-in-progress marker, so a wipe that stops half way is
+    ///    itself healed on the next cycle;
+    /// 3. remove this node's state files (they describe the data about to
+    ///    vanish: a crash in between leaves data without state, never state
+    ///    without data); when that fails PGDATA is untouched and the marker
+    ///    is removed again;
+    /// 4. remove the contents;
+    /// 5. remove the marker (PGDATA is empty; a failure here only logs).
+    ///
+    /// A failed deletion keeps the marker.
+    pub fn wipe_data_directory(&self, state_dir: &std::path::Path) -> Result<()> {
+        self.check_wipe_allowed()?;
+        crate::node_state::mark_clone_in_progress(state_dir).map_err(|e| {
+            Error::Postgres(format!(
+                "could not record the wipe in the state directory: {e}"
+            ))
+        })?;
+        let untouched = |e: Error| {
+            if let Err(re) = crate::node_state::clear_clone_marker(state_dir) {
+                warn!("Could not remove the clone marker after a refused wipe: {re}");
+            }
+            e
+        };
+        crate::node_state::clear_state_files(state_dir).map_err(|e| {
+            untouched(Error::Postgres(format!(
+                "could not remove this node's state files: {e}"
+            )))
+        })?;
+        self.check_wipe_allowed().map_err(untouched)?;
+        self.remove_data_directory_contents()?;
+        if let Err(e) = crate::node_state::clear_clone_marker(state_dir) {
+            warn!("PGDATA is empty but the clone marker could not be removed: {e}");
+        }
+        Ok(())
+    }
 }
-
 #[cfg(test)]
 #[path = "postgresql_tests.rs"]
 mod tests;

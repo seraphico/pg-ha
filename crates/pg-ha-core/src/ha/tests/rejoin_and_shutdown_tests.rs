@@ -446,7 +446,7 @@ async fn test_reinitialize_clears_hold() {
         Arc::new(MockDcs::with_leader("node1")),
         Some(true),
         true,
-        None,
+        Some(fake_pg_bin(FakeBin::PgCtlStopOk)),
     );
     put_hold(&dir);
     ha.rewind_hold = true;

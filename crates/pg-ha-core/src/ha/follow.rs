@@ -522,7 +522,7 @@ impl Ha {
     /// D5 with `remove_data_directory_on_rewind_failure: true`: delete the
     /// data directory and clone it again from the leader, then start as a
     /// standby. `failed` names the step that failed ("rewind" or "start").
-    async fn rebuild_from_leader(
+    pub(super) async fn rebuild_from_leader(
         &mut self,
         leader_name: &str,
         leader_connstr: &str,
@@ -537,7 +537,17 @@ impl Ha {
             error!("Failed to remove data directory for fresh clone: {re}");
             return CycleResult::Error(format!("Rejoin failed: {failed}={e}, cleanup={re}"));
         }
+        // The marker stays until the clone, its generation stamp and the
+        // standby configuration are in place: a clone that is interrupted
+        // is wiped and cloned again (see `heal_interrupted_clone`).
+        if let Err(me) = crate::node_state::mark_clone_in_progress(&self.config.state_dir()) {
+            return CycleResult::Error(format!(
+                "Rejoin failed: {failed}={e}, marker={me} (the clone was not started)"
+            ));
+        }
         if let Err(be) = self.postgresql.basebackup(leader_connstr).await {
+            // PGDATA is a partial copy; the marker stays, so the next cycle
+            // wipes and clones again.
             return CycleResult::Error(format!("Rejoin failed: {failed}={e}, basebackup={be}"));
         }
         info!("pg_basebackup fallback succeeded");
@@ -561,6 +571,14 @@ impl Ha {
             );
             return CycleResult::Error(format!(
                 "Rejoin: not starting PostgreSQL, standby configuration could not be written: {e}"
+            ));
+        }
+        if let Err(me) = crate::node_state::clear_clone_marker(&self.config.state_dir()) {
+            error!(
+                "Failed to remove the clone marker after the clone: {me}; not starting PostgreSQL"
+            );
+            return CycleResult::Error(format!(
+                "Rejoin: not starting PostgreSQL, the clone marker could not be removed: {me}"
             ));
         }
         match self.postgresql.start().await {

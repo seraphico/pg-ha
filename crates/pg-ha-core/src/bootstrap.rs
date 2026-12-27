@@ -4,7 +4,7 @@
 //! - `bootstrap_new_cluster()` — initdb with options from config, write pg config, start PG, run post-bootstrap SQL
 //! - `clone_from_member()` — pg_basebackup from the best clone source (prefer clonefrom tagged members)
 //! - `custom_bootstrap()` — run a user-supplied command instead of initdb
-//! - `cleanup_on_failure()` — remove partial data directory
+//! - `cleanup_on_failure()` — remove partial data directory (through the guarded wipe: never while a postmaster runs)
 //! - `select_clone_source()` — pick best member (clonefrom tag > primary)
 //!
 //! The Bootstrap module is used by the HA engine's `handle_empty_data_dir()` to
@@ -160,6 +160,17 @@ impl<'a> Bootstrap<'a> {
             return BootstrapResult::Failed(format!("Clone from {} failed: {e}", source.name));
         }
 
+        // The marker stays until the clone, its generation stamp and the
+        // standby configuration are in place. A clone that is interrupted (a
+        // kill, a power loss) or whose cleanup failed leaves it behind, and
+        // the next cycle wipes PGDATA and clones again.
+        if let Err(e) = node_state::mark_clone_in_progress(&self.config.state_dir()) {
+            error!("Clone from {} not started: {e}", source.name);
+            return BootstrapResult::Failed(format!(
+                "Clone from {} failed: could not record the clone in the state directory: {e}",
+                source.name
+            ));
+        }
         match self.postgresql.basebackup(&source.conn_url).await {
             Ok(()) => {
                 // Write replication config for standby
@@ -171,6 +182,15 @@ impl<'a> Bootstrap<'a> {
                     self.cleanup_on_failure();
                     return BootstrapResult::Failed(format!(
                         "Standby configuration after clone failed: {e}"
+                    ));
+                }
+                if let Err(e) = node_state::clear_clone_marker(&self.config.state_dir()) {
+                    // A replica must not start with a marker that would have
+                    // it wiped on the next cycle.
+                    error!("Clone marker could not be removed after the clone: {e}");
+                    self.cleanup_on_failure();
+                    return BootstrapResult::Failed(format!(
+                        "Clone marker could not be removed after the clone: {e}"
                     ));
                 }
                 info!(source = %source.name, "Configured as streaming standby");
@@ -392,37 +412,30 @@ impl<'a> Bootstrap<'a> {
 
     /// Clean up partial data directory on bootstrap failure.
     ///
-    /// Removes the data directory so the next HA cycle can retry cleanly.
+    /// Removes the data directory contents through the guarded wipe, so the
+    /// next HA cycle can retry cleanly. It refuses while a postmaster for the
+    /// data directory runs (a start after bootstrap that failed may have left
+    /// one) and then leaves PGDATA as it is. When the deletion fails, the
+    /// clone-in-progress marker of a clone stays, and the next cycle wipes
+    /// again.
     pub fn cleanup_on_failure(&self) {
-        // State files first: a stale one is ignored once PGDATA holds no
-        // database, so a failure here is logged and the cleanup goes on.
-        if let Err(e) = self.clear_state_files() {
-            error!("Cleanup after bootstrap failure: {e}");
-        }
         let data_dir = &self.config.postgresql.data_dir;
-        if data_dir.exists() {
-            info!(path = %data_dir.display(), "Cleaning up partial data directory after bootstrap failure");
-            match std::fs::read_dir(data_dir) {
-                Ok(entries) => {
-                    for entry in entries.flatten() {
-                        let path = entry.path();
-                        let result = if path.is_dir() {
-                            std::fs::remove_dir_all(&path)
-                        } else {
-                            std::fs::remove_file(&path)
-                        };
-                        if let Err(e) = result {
-                            error!(path = %path.display(), error = %e, "Failed to remove item during cleanup");
-                        }
-                    }
-                }
-                Err(e) => {
-                    error!(path = %data_dir.display(), error = %e, "Failed to read data directory for cleanup");
-                }
+        if !data_dir.exists() {
+            // Nothing to delete; a state file that described the old data
+            // still goes.
+            if let Err(e) = self.clear_state_files() {
+                error!("Cleanup after bootstrap failure: {e}");
             }
+            return;
+        }
+        info!(path = %data_dir.display(), "Cleaning up partial data directory after bootstrap failure");
+        if let Err(e) = self
+            .postgresql
+            .wipe_data_directory(&self.config.state_dir())
+        {
+            error!(path = %data_dir.display(), error = %e, "Cleanup after bootstrap failure did not remove the data directory");
         }
     }
-
     // ─────────────────── Helper functions ───────────────────
 
     /// Parse InitdbOption list into command-line argument strings.

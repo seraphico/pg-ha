@@ -69,7 +69,7 @@ async fn reinitialize_clears_the_state_files_and_the_data() {
         Arc::new(MockDcs::with_leader("node1")),
         Some(true),
         true,
-        None,
+        Some(fake_pg_bin(FakeBin::PgCtlStopOk)),
     );
     plant_state_files(&dir);
     ha.rewind_hold = true;
@@ -94,7 +94,7 @@ async fn reinitialize_keeps_the_data_when_the_state_files_cannot_be_cleared() {
         Arc::new(MockDcs::with_leader("node1")),
         Some(true),
         true,
-        None,
+        Some(fake_pg_bin(FakeBin::PgCtlStopOk)),
     );
     std::fs::write(dir.join("PG_VERSION"), "16").unwrap();
     // A non-empty directory under the hold's name cannot be removed as a file.
@@ -122,7 +122,11 @@ async fn rebuild_clears_the_state_files_before_pg_basebackup_starts() {
     let _ = ha.rejoin_as_replica("node1").await;
     let seen = std::fs::read_to_string(dir.join("pg-ha-test.state_at_basebackup"))
         .expect("pg_basebackup ran");
-    assert_eq!(seen, "", "state directory at pg_basebackup time: {seen:?}");
+    assert_eq!(
+        seen.trim(),
+        "pg-ha.clone_in_progress",
+        "state directory at pg_basebackup time: {seen:?}"
+    );
     assert_no_state_files(&dir);
     assert!(dir.join("global").join("pg_control").is_file());
     assert!(
@@ -151,7 +155,11 @@ async fn clone_into_an_empty_data_directory_clears_stale_state_files_first() {
     let _ = ha.handle_empty_data_dir().await;
     let seen = std::fs::read_to_string(dir.join("pg-ha-test.state_at_basebackup"))
         .expect("pg_basebackup ran");
-    assert_eq!(seen, "", "state directory at pg_basebackup time: {seen:?}");
+    assert_eq!(
+        seen.trim(),
+        "pg-ha.clone_in_progress",
+        "state directory at pg_basebackup time: {seen:?}"
+    );
     assert_no_state_files(&dir);
     assert!(dir.join("standby.signal").is_file(), "cloned as a standby");
     let _ = std::fs::remove_dir_all(&dir);

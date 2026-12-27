@@ -1132,17 +1132,86 @@ impl Ha {
         }
     }
 
-    /// Delete the contents of PGDATA for a reinitialize or a rebuild. This
-    /// node's own state files go first (they describe the data about to
-    /// vanish), then the data: a crash in between leaves data without state,
-    /// never state without data. When the state files cannot be removed,
-    /// PGDATA is left as it is.
+    /// Delete the contents of PGDATA for a reinitialize, a rebuild or the
+    /// heal of an interrupted clone: [`Postgresql::wipe_data_directory`]
+    /// with this node's state directory. It refuses while a postmaster for
+    /// PGDATA runs, and leaves PGDATA as it is when the state files cannot be
+    /// removed.
     pub(super) fn wipe_data_directory(&self) -> std::result::Result<(), String> {
-        node_state::clear_state_files(&self.config.state_dir())
-            .map_err(|e| format!("could not remove this node's state files: {e}"))?;
         self.postgresql
-            .remove_data_directory()
+            .wipe_data_directory(&self.config.state_dir())
             .map_err(|e| e.to_string())
+    }
+    /// Heal a data directory whose clone was interrupted (a SIGTERM, a kill or
+    /// a power loss during pg_basebackup). Returns `None` when there is
+    /// nothing to do or nothing may be done; after a wipe it also returns
+    /// `None`, so the same cycle goes on to clone into the empty directory.
+    ///
+    /// Evidence ([`node_state::interrupted_clone_evidence`]): the
+    /// clone-in-progress marker without `global/pg_control`; a
+    /// `backup_label` without `global/pg_control` (a half copy of an older
+    /// version, before the marker existed); the marker with a complete
+    /// directory only when a clone source exists (it could be the last copy
+    /// of the data). A directory without `pg_control`, without marker and
+    /// without `backup_label` is never touched, nor is one with `pg_control`
+    /// and no marker.
+    ///
+    /// Nothing is wiped on a node that is paused, shutting down, holds the
+    /// leader lock or runs a postmaster, nor when the cluster has nothing to
+    /// clone from and no initialization yet (the empty directory would start
+    /// a new cluster).
+    pub(super) async fn heal_interrupted_clone(&mut self) -> Option<CycleResult> {
+        use node_state::CloneEvidence;
+        let state_dir = self.config.state_dir();
+        let data_dir = self.config.postgresql.data_dir.clone();
+        let evidence = node_state::interrupted_clone_evidence(&state_dir, &data_dir);
+        let (what, needs_source) = match evidence {
+            CloneEvidence::None | CloneEvidence::Ambiguous => return None,
+            CloneEvidence::MarkerWithoutDatabase => {
+                ("clone-in-progress marker without global/pg_control", false)
+            }
+            CloneEvidence::BackupLabelWithoutDatabase => {
+                ("backup_label without global/pg_control", false)
+            }
+            CloneEvidence::MarkerWithDatabase => (
+                "clone-in-progress marker with a complete data directory",
+                true,
+            ),
+        };
+        if self.is_paused || self.shutting_down || self.is_leader || self.is_lock_owner() {
+            warn!(
+                "Interrupted clone ({what}) left alone: the node is paused, shutting down or holds the leader lock"
+            );
+            return None;
+        }
+        if self.postgresql.is_running() {
+            error!("Interrupted clone ({what}) left alone: PostgreSQL is running");
+            return None;
+        }
+        let has_source =
+            crate::bootstrap::Bootstrap::select_clone_source(&self.cluster, &self.config.name)
+                .is_some();
+        if needs_source && !has_source {
+            warn!(
+                "Interrupted clone ({what}) left alone: no member to clone from, the data directory could be the last copy"
+            );
+            return None;
+        }
+        if !has_source && self.cluster.is_unlocked() && self.cluster.initialize.is_none() {
+            warn!(
+                "Interrupted clone ({what}) left alone: the cluster is not initialized, an empty data directory would start a new one"
+            );
+            return None;
+        }
+        warn!("Interrupted clone found ({what}): removing the data directory to clone again");
+        if let Err(e) = self.wipe_data_directory() {
+            error!("Could not remove the data directory of the interrupted clone: {e}");
+            return Some(CycleResult::Error(format!(
+                "interrupted clone: removing the data directory failed: {e}"
+            )));
+        }
+        self.clear_rewind_hold();
+        None
     }
     /// The history generation member `name` publishes (0 when it publishes
     /// no evidence or is not in the cluster snapshot): what a clone from it

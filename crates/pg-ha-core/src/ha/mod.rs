@@ -496,7 +496,11 @@ impl Ha {
             let _ = self.touch_member().await;
         }
 
-        // Step 3: Check data directory
+        // Step 3: Check data directory. A clone that was interrupted is
+        // wiped first, so the node clones again below.
+        if let Some(result) = self.heal_interrupted_clone().await {
+            return result;
+        }
         match self.postgresql.data_directory_empty() {
             Ok(true) => return self.handle_empty_data_dir().await,
             Ok(false) => {} // continue

@@ -890,7 +890,7 @@ async fn test_reinitialize_of_standby_still_removes_data() {
         Arc::new(MockDcs::with_leader("node1")),
         Some(true),
         true,
-        None,
+        Some(fake_pg_bin(FakeBin::PgCtlStopOk)),
     );
     std::fs::write(dir.join("PG_VERSION"), "16").unwrap();
 
@@ -902,6 +902,57 @@ async fn test_reinitialize_of_standby_still_removes_data() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[tokio::test]
+async fn test_reinitialize_of_standby_keeps_data_when_stop_fails() {
+    let (mut ha, dir, tx) = identity_test_ha_with_cmd(
+        "node2",
+        "c2-reinit-standby-stopfail",
+        Arc::new(MockDcs::with_leader("node1")),
+        Some(true),
+        true,
+        Some(fake_pg_bin(FakeBin::PgCtlStopFails)),
+    );
+    std::fs::write(dir.join("PG_VERSION"), "16").unwrap();
+    put_marker(&dir);
+    put_hold(&dir);
+    let resp = send_cmd(&mut ha, &tx, ManagementCommand::Reinitialize).await;
+    assert_eq!(resp.status, CommandStatus::Error, "{}", resp.message);
+    assert!(
+        resp.message
+            .starts_with("Reinitialize: stopping PostgreSQL failed"),
+        "{}",
+        resp.message
+    );
+    assert!(dir.join("PG_VERSION").is_file(), "data directory kept");
+    assert!(dir.join("postmaster.pid").is_file());
+    assert!(dir.join("global").join("pg_control").is_file());
+    assert!(
+        state_of(&dir).join(REWIND_CHECK_MARKER).is_file()
+            && state_of(&dir).join(REWIND_HOLD_FILE).is_file(),
+        "the state files of the node are kept"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(state_of(&dir));
+}
+#[tokio::test]
+async fn reinitialize_of_a_stopped_replica_still_removes_data() {
+    // No pid file and no usable bin_dir: nothing to stop, the wipe goes on.
+    let (mut ha, dir, tx) = identity_test_ha_with_cmd(
+        "node2",
+        "c2-reinit-stopped",
+        Arc::new(MockDcs::with_leader("node1")),
+        Some(true),
+        true,
+        None,
+    );
+    std::fs::remove_file(dir.join("postmaster.pid")).unwrap();
+    std::fs::write(dir.join("PG_VERSION"), "16").unwrap();
+    let resp = send_cmd(&mut ha, &tx, ManagementCommand::Reinitialize).await;
+    assert_eq!(resp.status, CommandStatus::Accepted, "{}", resp.message);
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(state_of(&dir));
+}
 #[tokio::test]
 async fn test_shutdown_fences_running_primary() {
     let (mut ha, dir) = identity_test_ha(

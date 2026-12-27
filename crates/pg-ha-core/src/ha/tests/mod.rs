@@ -17,6 +17,7 @@ mod restartpoint_wiring_tests;
 mod state_files_tests;
 mod stop_bounded_tests;
 mod stuck_replay_tests;
+mod wipe_guard_tests;
 use super::*;
 use crate::cluster::{
     ClusterTimeline, Failover, Leader, Member, MemberRole, MemberState, TimelineRecord,
