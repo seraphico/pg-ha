@@ -2870,3 +2870,18 @@ fn cmdline_is_postmaster_for_matches_only_a_server_of_this_data_dir() {
         dir
     ));
 }
+
+#[test]
+fn tool_source_logs_the_added_options_and_hides_the_password() {
+    let (full, logged) = tool_source("host=peer user=r password=hunter2 connect_timeout=3");
+    assert!(full.contains("password=hunter2"), "{full}");
+    assert!(!logged.contains("hunter2"), "{logged}");
+    assert!(logged.contains("password=***"), "{logged}");
+    // The user's own value stays and is not repeated; the rest is added.
+    assert!(logged.contains("connect_timeout=3"), "{logged}");
+    assert_eq!(logged.matches("connect_timeout").count(), 1, "{logged}");
+    assert!(logged.contains("keepalives_count=3"), "{logged}");
+    let (_, logged) = tool_source("postgresql://r@peer:5432/postgres");
+    assert!(logged.contains("connect_timeout=10"), "{logged}");
+    assert!(logged.contains("keepalives_idle=30"), "{logged}");
+}

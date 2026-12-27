@@ -239,6 +239,13 @@ pub(crate) fn cmdline_is_postmaster_for(args: &[&str], data_dir: &Path) -> bool 
     })
 }
 
+/// The connection string the tool really gets (with the added options) and
+/// its redacted copy for the log.
+pub(crate) fn tool_source(connstr: &str) -> (String, String) {
+    let full = with_tool_connection_options(connstr);
+    let logged = redact_connstr(&full);
+    (full, logged)
+}
 /// How a tool run ended when it was not stopped by the watchdog.
 enum ToolResult {
     Done,
@@ -1835,8 +1842,9 @@ impl Postgresql {
     }
     /// Clone from another node using pg_basebackup
     pub async fn basebackup(&self, source_connstr: &str) -> Result<()> {
-        info!(source = %redact_connstr(source_connstr), "Running pg_basebackup");
-        let source_connstr = &with_tool_connection_options(source_connstr);
+        let (source_connstr, logged) = tool_source(source_connstr);
+        info!(source = %logged, "Running pg_basebackup");
+        let source_connstr = &source_connstr;
 
         let mut command = Command::new(self.pg_basebackup_bin());
         command.args([
@@ -1866,8 +1874,9 @@ impl Postgresql {
 
     /// Run pg_rewind to resync a diverged former primary
     pub async fn rewind(&self, source_connstr: &str) -> Result<()> {
-        info!(source = %redact_connstr(source_connstr), "Running pg_rewind");
-        let source_connstr = &with_tool_connection_options(source_connstr);
+        let (source_connstr, logged) = tool_source(source_connstr);
+        info!(source = %logged, "Running pg_rewind");
+        let source_connstr = &source_connstr;
 
         let mut command = Command::new(self.pg_rewind_bin());
         command.args([
