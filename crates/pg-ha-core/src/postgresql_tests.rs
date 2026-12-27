@@ -2743,3 +2743,145 @@ fn tool_connection_options_are_added_without_overriding_the_user() {
     );
     assert!(!got.contains("connect_timeout=10"), "{got}");
 }
+
+/// Body of a fake tool that forks a child which keeps writing to
+/// `<dir>/child_marker` (the WAL receiver `pg_basebackup` forks) and then
+/// waits.
+const WRITER_CHILD: &str = "( while true; do echo x >> \"$(dirname \"$0\")/child_marker\"; sleep 0.1; done ) &\necho $! > \"$(dirname \"$0\")/child_pid\"\nexec sleep 300";
+fn kill_pid_file(dir: &std::path::Path, name: &str) {
+    if let Ok(pid) = std::fs::read_to_string(dir.join(name)) {
+        let _ = std::process::Command::new("kill")
+            .args(["-9", pid.trim()])
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+}
+/// After the call returned (or was dropped) the forked child must not write
+/// any more and must be gone. Always removes the child it finds.
+async fn assert_forked_child_is_gone(dir: &std::path::Path) {
+    let marker = dir.join("child_marker");
+    let size = || std::fs::metadata(&marker).map_or(0, |m| m.len());
+    let child_alive = || {
+        let Ok(pid) = std::fs::read_to_string(dir.join("child_pid")) else {
+            return false;
+        };
+        std::process::Command::new("kill")
+            .args(["-0", pid.trim()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let before = size();
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let after = size();
+    let alive = child_alive();
+    kill_pid_file(dir, "child_pid");
+    kill_pid_file(dir, "pid");
+    assert!(before > 0, "the fake child never wrote");
+    assert_eq!(before, after, "the forked child kept writing");
+    assert!(!alive, "the forked child is still running");
+}
+#[tokio::test]
+async fn stalled_basebackup_leaves_no_child_writing() {
+    let (pg, dir) = fake_tool_pg("stall-bb-child", "pg_basebackup", WRITER_CHILD);
+    let result = pg.basebackup(SOURCE).await;
+    assert!(result.is_err());
+    assert_forked_child_is_gone(&dir).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+#[tokio::test]
+async fn stalled_rewind_leaves_no_child_writing() {
+    let (pg, dir) = fake_tool_pg("stall-rw-child", "pg_rewind", WRITER_CHILD);
+    let result = pg.rewind(SOURCE).await;
+    assert!(result.is_err());
+    assert_forked_child_is_gone(&dir).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+#[tokio::test]
+async fn dropping_basebackup_leaves_no_child_writing() {
+    let (pg, dir) = fake_tool_pg("drop-bb-child", "pg_basebackup", WRITER_CHILD);
+    let got = tokio::time::timeout(Duration::from_millis(700), pg.basebackup(SOURCE)).await;
+    assert!(got.is_err(), "the fake tool runs until it is stopped");
+    assert_forked_child_is_gone(&dir).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+#[tokio::test]
+async fn dropping_rewind_leaves_no_child_writing() {
+    let (pg, dir) = fake_tool_pg("drop-rw-child", "pg_rewind", WRITER_CHILD);
+    let got = tokio::time::timeout(Duration::from_millis(700), pg.rewind(SOURCE)).await;
+    assert!(got.is_err(), "the fake tool runs until it is stopped");
+    assert_forked_child_is_gone(&dir).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+/// `pg_ctl start` is cancelled by the restart's start bound: the dropped
+/// call must not leave pg_ctl (or anything it forked) running.
+#[tokio::test]
+async fn dropping_pg_ctl_start_leaves_no_child_writing() {
+    let (mut pg, dir) = fake_tool_pg("drop-start-child", "pg_ctl", WRITER_CHILD);
+    let got = tokio::time::timeout(Duration::from_millis(700), pg.start()).await;
+    assert!(got.is_err(), "the fake pg_ctl runs until it is stopped");
+    assert_forked_child_is_gone(&dir).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+#[tokio::test]
+async fn dropping_initdb_leaves_no_child_writing() {
+    let (pg, dir) = fake_tool_pg("drop-initdb-child", "initdb", WRITER_CHILD);
+    let got = tokio::time::timeout(Duration::from_millis(700), pg.initdb(&[])).await;
+    assert!(got.is_err(), "the fake initdb runs until it is stopped");
+    assert_forked_child_is_gone(&dir).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cmdline_is_postmaster_for_matches_only_a_server_of_this_data_dir() {
+    let dir = std::path::Path::new("/var/lib/pg/data");
+    assert!(cmdline_is_postmaster_for(
+        &[
+            "/usr/lib/postgresql/18/bin/postgres",
+            "-D",
+            "/var/lib/pg/data"
+        ],
+        dir
+    ));
+    assert!(cmdline_is_postmaster_for(
+        &["postgres", "-D/var/lib/pg/data", "-c", "x=1"],
+        dir
+    ));
+    assert!(cmdline_is_postmaster_for(
+        &["sh", "/tmp/fake/postgres", "-D", "/var/lib/pg/data"],
+        dir
+    ));
+    assert!(!cmdline_is_postmaster_for(
+        &["postgres", "-D", "/other"],
+        dir
+    ));
+    assert!(!cmdline_is_postmaster_for(
+        &["postgres:", "checkpointer"],
+        dir
+    ));
+    assert!(!cmdline_is_postmaster_for(
+        &["psql", "-D", "/var/lib/pg/data"],
+        dir
+    ));
+    assert!(!cmdline_is_postmaster_for(
+        &["pg_ctl", "start", "-D", "/var/lib/pg/data"],
+        dir
+    ));
+}
+
+#[test]
+fn tool_source_logs_the_added_options_and_hides_the_password() {
+    let (full, logged) = tool_source("host=peer user=r password=hunter2 connect_timeout=3");
+    assert!(full.contains("password=hunter2"), "{full}");
+    assert!(!logged.contains("hunter2"), "{logged}");
+    assert!(logged.contains("password=***"), "{logged}");
+    // The user's own value stays and is not repeated; the rest is added.
+    assert!(logged.contains("connect_timeout=3"), "{logged}");
+    assert_eq!(logged.matches("connect_timeout").count(), 1, "{logged}");
+    assert!(logged.contains("keepalives_count=3"), "{logged}");
+    let (_, logged) = tool_source("postgresql://r@peer:5432/postgres");
+    assert!(logged.contains("connect_timeout=10"), "{logged}");
+    assert!(logged.contains("keepalives_idle=30"), "{logged}");
+}

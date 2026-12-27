@@ -411,8 +411,10 @@ impl Ha {
         }
         let started = match tokio::time::timeout(start_wait, self.postgresql.start()).await {
             Ok(r) => r.map_err(|e| e.to_string()),
-            // The dropped `pg_ctl start` may leave a postmaster that is still
-            // coming up; the fence below stops it.
+            // The dropped `pg_ctl start` is killed with its process group,
+            // but a postmaster it already forked runs on (it has a session
+            // of its own) and may not have written postmaster.pid yet;
+            // `restart_start_failed` looks for it before the lock is given up.
             Err(_) => Err(format!(
                 "PostgreSQL did not start within {}s",
                 start_wait.as_secs()
@@ -440,12 +442,24 @@ impl Ha {
     /// release the lock so a normal failover can happen.
     async fn restart_start_failed(&mut self, cause: &str) -> CommandResponse {
         error!("Restart of the leader failed to start PostgreSQL: {cause}");
+        if !self.postgresql.is_running() && !self.postgresql.postmaster_processes().is_empty() {
+            // A postmaster that has not written its pid file yet: give the
+            // file a short bounded time, otherwise stop it by signal.
+            let bound = std::time::Duration::from_secs(1).min(self.lease_remaining() / 2);
+            if !self.postgresql.wait_for_postmaster_pid_file(bound).await {
+                self.postgresql.quit_postmasters(bound).await;
+            }
+        }
         if self.postgresql.is_running() {
             let _ = self
                 .fence_primary("immediate", RESTART_START_FAILED_REASON, None)
                 .await;
         }
-        if self.release_leader_lock_if_stopped().await {
+        // The lock is given up only when no postmaster of this data
+        // directory exists, pid file or not.
+        if self.postgresql.postmaster_processes().is_empty()
+            && self.release_leader_lock_if_stopped().await
+        {
             self.set_leader_lease(None);
             self.reconcile_watchdog().await;
             CommandResponse::error(format!(

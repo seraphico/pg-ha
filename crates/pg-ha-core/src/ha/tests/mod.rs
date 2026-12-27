@@ -1281,6 +1281,7 @@ impl FakeBin {
                    exit 0;;\n\
                  start) echo start >> \"$d/pg-ha-test.pg_ctl_calls\"\n\
                    [ -e \"$d/pg-ha-test.start_fails\" ] && exit 1\n\
+                   [ -e \"$d/pg-ha-test.start_hangs_early\" ] && exec sleep 30\n\
                    pid ready\n\
                    [ -e \"$d/pg-ha-test.start_hangs\" ] && exec sleep 30\n\
                    exit 0;;\n\

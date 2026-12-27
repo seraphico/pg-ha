@@ -159,6 +159,110 @@ async fn a_start_that_outlasts_its_bound_fences_and_releases_the_lock() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A fake postmaster that comes up late, on its own process group (as the
+/// postmaster `pg_ctl start` forks does with `setsid`): after `delay` it
+/// writes `postmaster.pid` and runs until the file is gone. SIGQUIT or SIGTERM
+/// remove the file and end it, as an immediate shutdown would.
+fn spawn_late_postmaster(
+    dir: &std::path::Path,
+    delay: &str,
+    ignore_quit: bool,
+) -> std::process::Child {
+    use std::os::unix::process::CommandExt;
+    let script = dir.join("postgres");
+    let trap = if ignore_quit {
+        "trap '' QUIT TERM\n"
+    } else {
+        "trap 'rm -f \"$d/postmaster.pid\"; exit 0' QUIT TERM\n"
+    };
+    std::fs::write(
+        &script,
+        format!(
+            "d=\"$2\"\n{trap}sleep {delay} &\nwait $!\n\
+             printf '%s\\n%s\\n1\\n5432\\n/tmp\\n*\\n1\\nready\\n' \"$$\" \"$d\" > \"$d/postmaster.pid\"\n\
+             while [ -e \"$d/postmaster.pid\" ]; do sleep 0.1 & wait $!; done\n"
+        ),
+    )
+    .unwrap();
+    std::process::Command::new("sh")
+        .arg(&script)
+        .args(["-D"])
+        .arg(dir)
+        .process_group(0)
+        .spawn()
+        .unwrap()
+}
+/// SIGKILL and reap the fake postmaster.
+fn reap_late_postmaster(mut child: std::process::Child) -> bool {
+    let was_alive = child.try_wait().unwrap().is_none();
+    let _ = child.kill();
+    let _ = child.wait();
+    was_alive
+}
+/// `pg_ctl start` that never gets to start the postmaster before the start
+/// bound, while a postmaster for the data directory appears afterwards. The
+/// lock must not be released while such a postmaster can still come up.
+#[tokio::test]
+async fn a_start_timeout_with_a_late_postmaster_does_not_release_the_lock_while_it_comes_up() {
+    let (mut ha, dir, tx, dcs) = restart_holder("rl-late-postmaster");
+    touch(&dir, "pg-ha-test.fast_works");
+    touch(&dir, "pg-ha-test.start_hangs_early");
+    // The start bound is 2.25 s; the pid file appears just after it.
+    let postmaster = spawn_late_postmaster(&dir, "2.5", false);
+    let resp = send_cmd(&mut ha, &tx, ManagementCommand::Restart).await;
+    assert_eq!(resp.status, CommandStatus::Error, "{}", resp.message);
+    // Let a late postmaster finish coming up.
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    let lock_held = lock_held_by(&dcs).as_deref() == Some("test_node");
+    let pid_file = dir.join("postmaster.pid").exists();
+    let alive = reap_late_postmaster(postmaster);
+    assert!(
+        lock_held || (!alive && !pid_file),
+        "lock released (held: {lock_held}) while a postmaster is up (alive: {alive}, pid file: {pid_file}): {}",
+        resp.message
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+/// A postmaster that never writes a pid file is stopped by signal, then the
+/// lock is released.
+#[tokio::test]
+async fn a_postmaster_without_a_pid_file_is_stopped_before_the_lock_is_released() {
+    let (mut ha, dir, tx, dcs) = restart_holder("rl-no-pid-file");
+    touch(&dir, "pg-ha-test.fast_works");
+    touch(&dir, "pg-ha-test.start_hangs_early");
+    let postmaster = spawn_late_postmaster(&dir, "30", false);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let resp = send_cmd(&mut ha, &tx, ManagementCommand::Restart).await;
+    let alive = reap_late_postmaster(postmaster);
+    assert_eq!(resp.status, CommandStatus::Error, "{}", resp.message);
+    assert!(!alive, "the postmaster was not stopped");
+    assert!(
+        resp.message.contains("leader lock was released"),
+        "{}",
+        resp.message
+    );
+    assert_eq!(lock_held_by(&dcs), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+/// A postmaster that cannot be stopped keeps the lock.
+#[tokio::test]
+async fn a_postmaster_that_cannot_be_stopped_keeps_the_leader_lock() {
+    let (mut ha, dir, tx, dcs) = restart_holder("rl-unstoppable");
+    touch(&dir, "pg-ha-test.fast_works");
+    touch(&dir, "pg-ha-test.start_hangs_early");
+    let postmaster = spawn_late_postmaster(&dir, "30", true);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let resp = send_cmd(&mut ha, &tx, ManagementCommand::Restart).await;
+    reap_late_postmaster(postmaster);
+    assert_eq!(resp.status, CommandStatus::Error, "{}", resp.message);
+    assert!(
+        resp.message.contains("could not be released"),
+        "{}",
+        resp.message
+    );
+    assert_eq!(lock_held_by(&dcs).as_deref(), Some("test_node"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
 #[tokio::test]
 async fn a_failed_renewal_before_the_stop_does_not_restart_postgresql() {
     let (mut ha, dir, tx, dcs) = restart_holder("rl-renew-before");
