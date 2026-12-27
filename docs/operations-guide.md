@@ -179,7 +179,7 @@ Basic Auth 现在用常量时间比较用户名和密码。没有文档说明的
 |---|---|---|
 | `POST /switchover` | 202 | 旧主库已停库并释放 leader 锁；候选还没有晋升 |
 | `POST /failover` | 202 | failover 请求已写入 DCS |
-| `POST /reinitialize` | 202 | 数据目录已删除；下一个 HA 循环再 clone |
+| `POST /reinitialize` | 202 | 数据目录已删除；下一个 HA 循环再 clone。PostgreSQL 在运行却停不掉（或 `postmaster.pid` 仍指向存活的 postgres）时返回错误，数据目录保留 |
 | `POST /restart` | 200 | PostgreSQL 已停止并重新启动（持锁节点全程续锁，不会发生故障转移） |
 | `POST /cluster/restart` | 202 | 滚动重启的计划已写入 DCS，在后台运行；没有要重启的节点时返回 200，`dry_run` 只返回计划（见「集群级滚动重启」） |
 | `DELETE /switchover` | 200 | 已完成 |
@@ -2120,7 +2120,9 @@ PG_HA_USERNAME=admin PG_HA_PASSWORD=secret pg-ha-ctl \
   pause
 ```
 
-`reinitialize` 对应 `POST /reinitialize`：拒绝在 leader 上执行；在副本上会 `pg_ctl stop -m immediate` 并删掉数据目录（先清掉本节点 `state_dir` 里的 `pg-ha.rewind_check`、`pg-ha.rewind_failed`、`pg-ha.accept_timeline_loss`、`pg-ha.generation`），下一个 HA cycle 再 clone。成功响应是 HTTP 202 加 `{"message": "Node reinitialized, will clone on next cycle"}`（clone 在回复之后进行）。它是 pg_rewind 失败后的标准处理（见「场景 3」）。节点上的 PostgreSQL 正以主库运行（不持锁）时，pg-ha 先写 `standby.signal` 和标记再停库；停库失败则返回错误 `Reinitialize: stopping PostgreSQL failed: <错误>; data directory not removed (pg-ha keeps fencing it)`，不删除数据目录。
+`reinitialize` 对应 `POST /reinitialize`：拒绝在 leader 上执行；在副本上，PostgreSQL 在运行时先 `pg_ctl stop -m immediate`（已经停着就不再停），然后删掉数据目录（先清掉本节点 `state_dir` 里的 `pg-ha.rewind_check`、`pg-ha.rewind_failed`、`pg-ha.accept_timeline_loss`、`pg-ha.generation`），下一个 HA cycle 再 clone。成功响应是 HTTP 202 加 `{"message": "Node reinitialized, will clone on next cycle"}`（clone 在回复之后进行）。它是 pg_rewind 失败后的标准处理（见「场景 3」）。节点上的 PostgreSQL 正以主库运行（不持锁）时，pg-ha 先写 `standby.signal` 和标记再停库；停库失败则返回错误 `Reinitialize: stopping PostgreSQL failed: <错误>; data directory not removed (pg-ha keeps fencing it)`，不删除数据目录。副本停库失败时同样返回错误 `Reinitialize: stopping PostgreSQL failed: <错误>; data directory not removed`，数据目录和状态文件都保留。所有删除 PGDATA 的路径（reinitialize、重建、清理失败的 clone、下面的中断 clone 自愈）还有一道检查：`postmaster.pid` 指向一个存活的 postgres 进程时拒绝删除，什么都不动（旧的、进程已不存在的 `postmaster.pid` 不挡路）。
+
+**clone 被中断后自愈。** pg-ha 在 pg_basebackup 开始之前在 `state_dir` 写 `pg-ha.clone_in_progress`，在 clone、代文件和备库配置都完成之后才删除。pg_basebackup 期间节点被 SIGTERM、被 kill 或掉电，数据目录只有一半（没有 `global/pg_control`），标记留在原处。下一个 HA cycle 看到节点没有运行 PostgreSQL、没有持有 leader lock、没有暂停，就删掉这个数据目录（WARN `Interrupted clone found (...)`）并重新 clone，不需要 `POST /reinitialize`。标记在、数据目录却完整（`pg_control` 存在）时，只有集群里有可以克隆的成员才会删除，否则保留（它可能是最后一份数据）并记 WARN。旧版本留下的半个 clone（没有标记、没有 `global/pg_control`、有 `backup_label`）同样处理。pg-ha **不会**自动处理：没有标记、没有 `backup_label`、没有 `global/pg_control` 的目录（来源不明），以及有 `pg_control` 的目录；这些情况用 `POST /reinitialize`。
 
 `GET /history` 读 DCS 的 `/history` key，返回 JSON 数组，最旧的在前，所有节点返回同样的内容，节点重启后仍在。每条：`timestamp`（Unix 秒）、`event_type`（`failover`、`switchover` 或 `quorum_recovery`；枚举里还有 `promote`，当前不使用）、`old_leader`（switchover 取意图里的旧主，其他取 `/timeline` 记录的上一个主，不知道则为 null）、`new_leader`、`reason`、`timeline` 和 `lsn`（新主创建的 timeline 及其起点 LSN，即 promote LSN；旧条目或读不到时缺失为 null）。最多保留 100 条，超出时丢最旧的。
 

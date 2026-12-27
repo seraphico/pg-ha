@@ -14,6 +14,14 @@
 //! - `pg-ha.accept_timeline_loss`: operator override for a forced election.
 //! - `pg-ha.generation`: the history generation of the data in PGDATA (see
 //!   below).
+//! - `pg-ha.clone_in_progress`: PGDATA is being replaced by a pg_basebackup
+//!   clone (or is being wiped for one) and is not a usable database until the
+//!   marker is gone. It is written before the data is touched and removed
+//!   last, after the clone's generation and standby configuration are in
+//!   place. A marker found on a node that is not running means the clone or
+//!   the wipe was interrupted: the node wipes PGDATA and clones again. It is
+//!   deliberately not removed by [`clear_state_files`], which runs before the
+//!   data is deleted: a crash in between must not lose it.
 //!
 //! The generation counts operator-forced elections. A forced election reuses a
 //! timeline number, so only a counter can tell the two histories apart. It
@@ -49,6 +57,8 @@ pub(crate) const ACCEPT_TIMELINE_LOSS_FILE: &str = "pg-ha.accept_timeline_loss";
 
 /// History generation of the data in PGDATA (see the module comment).
 pub(crate) const GENERATION_FILE: &str = "pg-ha.generation";
+/// Clone-in-progress marker (see the module comment).
+pub(crate) const CLONE_IN_PROGRESS_FILE: &str = "pg-ha.clone_in_progress";
 const GENERATION_TMP_FILE: &str = "pg-ha.generation.tmp";
 /// Key of the system identifier line in the generation file.
 const SYSTEM_IDENTIFIER_KEY: &str = "system_identifier:";
@@ -234,7 +244,10 @@ pub(crate) fn clear_rewind_markers(state_dir: &Path) -> std::io::Result<()> {
 /// Remove every file that describes the database in PGDATA: the markers, the
 /// operator override and the generation. Run before PGDATA is deleted or replaced, state
 /// files first, so a crash in between leaves data without state (safe), never
-/// state without data. Every file is tried; the first error is returned.
+/// state without data. Every file is tried; the first error is returned. The
+/// clone-in-progress marker is not in the list: it must outlive the data it
+/// guards, so it is written before and removed after (see
+/// [`mark_clone_in_progress`]).
 pub(crate) fn clear_state_files(state_dir: &Path) -> std::io::Result<()> {
     let mut first = None;
     for name in [
@@ -254,6 +267,65 @@ pub(crate) fn clear_state_files(state_dir: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Create `state_dir/pg-ha.clone_in_progress` (content: UTC time), fsync the
+/// file and the directory. Idempotent (overwrites). Written before PGDATA is
+/// wiped or a pg_basebackup starts.
+pub(crate) fn mark_clone_in_progress(state_dir: &Path) -> std::io::Result<()> {
+    write_file(
+        state_dir,
+        CLONE_IN_PROGRESS_FILE,
+        &format!("created: {}\n", now_utc()),
+    )
+}
+/// Whether the clone-in-progress marker exists as a regular file.
+pub(crate) fn clone_in_progress(state_dir: &Path) -> bool {
+    is_file(&state_dir.join(CLONE_IN_PROGRESS_FILE))
+}
+/// Remove the clone-in-progress marker once PGDATA is empty or the clone is
+/// complete. A missing file is fine.
+pub(crate) fn clear_clone_marker(state_dir: &Path) -> std::io::Result<()> {
+    remove_file(state_dir, CLONE_IN_PROGRESS_FILE)
+}
+/// What the state directory and PGDATA say about an interrupted clone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CloneEvidence {
+    /// Marker, and PGDATA has no `global/pg_control`: a half copy, certain.
+    MarkerWithoutDatabase,
+    /// Marker, and PGDATA has a `global/pg_control` (a crash after the copy,
+    /// before the marker was removed, or a wipe that stopped half way).
+    MarkerWithDatabase,
+    /// No marker, no `global/pg_control`, but a `backup_label` file:
+    /// pg_basebackup writes `backup_label` first and `pg_control` last, so
+    /// this is a copy of an older pg-ha that stopped half way.
+    BackupLabelWithoutDatabase,
+    /// No marker, no `global/pg_control`, no `backup_label`: not known to be
+    /// a clone (hand-damaged or foreign data). Never wiped automatically.
+    Ambiguous,
+    /// No marker and a database: nothing to heal.
+    None,
+}
+/// Classify PGDATA (see [`CloneEvidence`]). Anything of the name
+/// `global/pg_control` (a directory, a symlink) or a `pg_control` that cannot
+/// be inspected counts as a database: only a missing file is evidence that
+/// there is none.
+pub(crate) fn interrupted_clone_evidence(state_dir: &Path, data_dir: &Path) -> CloneEvidence {
+    let database = has_database(data_dir)
+        || std::fs::symlink_metadata(data_dir.join("global").join("pg_control")).is_ok();
+    if clone_in_progress(state_dir) {
+        return if database {
+            CloneEvidence::MarkerWithDatabase
+        } else {
+            CloneEvidence::MarkerWithoutDatabase
+        };
+    }
+    if database {
+        CloneEvidence::None
+    } else if is_file(&data_dir.join("backup_label")) {
+        CloneEvidence::BackupLabelWithoutDatabase
+    } else {
+        CloneEvidence::Ambiguous
+    }
+}
 /// Whether the operator override file exists as a regular file.
 pub(crate) fn has_accept_timeline_loss(state_dir: &Path) -> bool {
     is_file(&state_dir.join(ACCEPT_TIMELINE_LOSS_FILE))
@@ -507,6 +579,90 @@ mod tests {
         std::fs::create_dir_all(dir.join("global")).unwrap();
         std::fs::write(dir.join("global").join("pg_control"), [0u8; 16]).unwrap();
         dir
+    }
+
+    #[test]
+    fn the_clone_marker_is_private_and_removal_is_idempotent() {
+        let state = temp("clone-marker");
+        assert!(!clone_in_progress(&state));
+        mark_clone_in_progress(&state).unwrap();
+        mark_clone_in_progress(&state).unwrap();
+        assert!(clone_in_progress(&state));
+        let mode = std::fs::metadata(state.join(CLONE_IN_PROGRESS_FILE))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+        clear_clone_marker(&state).unwrap();
+        clear_clone_marker(&state).unwrap();
+        assert!(!clone_in_progress(&state));
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn clear_state_files_leaves_the_clone_marker() {
+        let state = temp("clone-marker-kept");
+        mark_clone_in_progress(&state).unwrap();
+        write_rewind_hold(&state, "pg_rewind", "x").unwrap();
+        clear_state_files(&state).unwrap();
+        assert!(clone_in_progress(&state));
+        assert!(!state.join(REWIND_HOLD_FILE).exists());
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn a_directory_in_place_of_the_marker_is_not_a_marker() {
+        let state = temp("clone-marker-dir");
+        std::fs::create_dir(state.join(CLONE_IN_PROGRESS_FILE)).unwrap();
+        assert!(!clone_in_progress(&state));
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn clone_evidence_follows_the_table() {
+        let state = temp("evidence-state");
+        let data = temp("evidence-data");
+        let pg_control = data.join("global").join("pg_control");
+        let ev = || interrupted_clone_evidence(&state, &data);
+        // Empty PGDATA, no marker, no label.
+        assert_eq!(ev(), CloneEvidence::Ambiguous);
+        // Half copy with a label, no marker.
+        std::fs::write(data.join("backup_label"), "x").unwrap();
+        assert_eq!(ev(), CloneEvidence::BackupLabelWithoutDatabase);
+        // A directory named backup_label is not a label.
+        std::fs::remove_file(data.join("backup_label")).unwrap();
+        std::fs::create_dir(data.join("backup_label")).unwrap();
+        assert_eq!(ev(), CloneEvidence::Ambiguous);
+        std::fs::remove_dir(data.join("backup_label")).unwrap();
+        // Marker, no database.
+        mark_clone_in_progress(&state).unwrap();
+        assert_eq!(ev(), CloneEvidence::MarkerWithoutDatabase);
+        // Marker and a database.
+        std::fs::create_dir_all(data.join("global")).unwrap();
+        std::fs::write(&pg_control, [0u8; 16]).unwrap();
+        assert_eq!(ev(), CloneEvidence::MarkerWithDatabase);
+        // pg_control that is a directory counts as a database.
+        std::fs::remove_file(&pg_control).unwrap();
+        std::fs::create_dir(&pg_control).unwrap();
+        assert_eq!(ev(), CloneEvidence::MarkerWithDatabase);
+        std::fs::remove_dir(&pg_control).unwrap();
+        // pg_control that cannot be inspected counts as a database.
+        std::fs::write(&pg_control, [0u8; 16]).unwrap();
+        std::fs::set_permissions(data.join("global"), std::fs::Permissions::from_mode(0o000))
+            .unwrap();
+        let unreadable = ev();
+        std::fs::set_permissions(data.join("global"), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+        if unsafe { libc::geteuid() } != 0 {
+            assert_eq!(unreadable, CloneEvidence::MarkerWithDatabase);
+        }
+        // No marker and a database: nothing to heal, even with a label.
+        clear_clone_marker(&state).unwrap();
+        std::fs::write(data.join("backup_label"), "x").unwrap();
+        assert_eq!(ev(), CloneEvidence::None);
+        let _ = std::fs::remove_dir_all(&state);
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     #[test]

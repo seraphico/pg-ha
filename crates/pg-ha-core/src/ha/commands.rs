@@ -485,8 +485,15 @@ impl Ha {
                     "Reinitialize: stopping PostgreSQL failed: {e}; data directory not removed (pg-ha keeps fencing it)"
                 ));
             }
-        } else {
-            let _ = self.postgresql.stop("immediate").await;
+        } else if self.postgresql.is_running() {
+            // A stopped node has nothing to stop (pg_ctl stop would fail
+            // without a postmaster); a running one that cannot be stopped
+            // keeps its data.
+            if let Err(e) = self.postgresql.stop("immediate").await {
+                return CommandResponse::error(format!(
+                    "Reinitialize: stopping PostgreSQL failed: {e}; data directory not removed"
+                ));
+            }
         }
         if let Err(e) = self.wipe_data_directory() {
             return CommandResponse::error(format!("Remove data dir failed: {e}"));

@@ -890,7 +890,7 @@ async fn test_reinitialize_of_standby_still_removes_data() {
         Arc::new(MockDcs::with_leader("node1")),
         Some(true),
         true,
-        None,
+        Some(fake_pg_bin(FakeBin::PgCtlStopOk)),
     );
     std::fs::write(dir.join("PG_VERSION"), "16").unwrap();
 
