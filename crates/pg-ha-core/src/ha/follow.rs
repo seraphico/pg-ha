@@ -522,7 +522,7 @@ impl Ha {
     /// D5 with `remove_data_directory_on_rewind_failure: true`: delete the
     /// data directory and clone it again from the leader, then start as a
     /// standby. `failed` names the step that failed ("rewind" or "start").
-    async fn rebuild_from_leader(
+    pub(super) async fn rebuild_from_leader(
         &mut self,
         leader_name: &str,
         leader_connstr: &str,
