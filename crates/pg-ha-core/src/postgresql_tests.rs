@@ -2833,3 +2833,40 @@ async fn dropping_initdb_leaves_no_child_writing() {
     assert_forked_child_is_gone(&dir).await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cmdline_is_postmaster_for_matches_only_a_server_of_this_data_dir() {
+    let dir = std::path::Path::new("/var/lib/pg/data");
+    assert!(cmdline_is_postmaster_for(
+        &[
+            "/usr/lib/postgresql/18/bin/postgres",
+            "-D",
+            "/var/lib/pg/data"
+        ],
+        dir
+    ));
+    assert!(cmdline_is_postmaster_for(
+        &["postgres", "-D/var/lib/pg/data", "-c", "x=1"],
+        dir
+    ));
+    assert!(cmdline_is_postmaster_for(
+        &["sh", "/tmp/fake/postgres", "-D", "/var/lib/pg/data"],
+        dir
+    ));
+    assert!(!cmdline_is_postmaster_for(
+        &["postgres", "-D", "/other"],
+        dir
+    ));
+    assert!(!cmdline_is_postmaster_for(
+        &["postgres:", "checkpointer"],
+        dir
+    ));
+    assert!(!cmdline_is_postmaster_for(
+        &["psql", "-D", "/var/lib/pg/data"],
+        dir
+    ));
+    assert!(!cmdline_is_postmaster_for(
+        &["pg_ctl", "start", "-D", "/var/lib/pg/data"],
+        dir
+    ));
+}

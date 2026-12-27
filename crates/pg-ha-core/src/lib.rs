@@ -13,6 +13,7 @@
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub mod bootstrap;
 pub mod cascading;
+pub(crate) mod child_process;
 pub mod cluster;
 pub mod commands;
 pub mod config;

@@ -8,7 +8,7 @@ use crate::config::PostgresqlConfig;
 use crate::error::{Error, Result};
 use crate::pg_conn::{PG_CALL_TIMEOUT, PgClient, connect_pg};
 use crate::standby_config::libpq_quote;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::process::Command;
 use tracing::{debug, error, info, warn};
@@ -166,6 +166,79 @@ pub(crate) fn with_tool_connection_options(connstr: &str) -> String {
     out
 }
 
+/// `(pid, arguments)` of every process. Linux reads `/proc`; elsewhere
+/// `ps` is used and arguments are split at whitespace.
+fn process_command_lines() -> Vec<(i32, Vec<String>)> {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return Vec::new();
+        };
+        entries
+            .flatten()
+            .filter_map(|e| {
+                let pid = e.file_name().to_str()?.parse::<i32>().ok()?;
+                let raw = std::fs::read(e.path().join("cmdline")).ok()?;
+                let args = raw
+                    .split(|b| *b == 0)
+                    .filter(|a| !a.is_empty())
+                    .map(|a| String::from_utf8_lossy(a).into_owned())
+                    .collect();
+                Some((pid, args))
+            })
+            .collect()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let Ok(out) = std::process::Command::new("ps")
+            .args(["-axww", "-o", "pid=,command="])
+            .stdin(std::process::Stdio::null())
+            .output()
+        else {
+            return Vec::new();
+        };
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|line| {
+                let mut parts = line.split_whitespace();
+                let pid = parts.next()?.parse::<i32>().ok()?;
+                Some((pid, parts.map(str::to_string).collect()))
+            })
+            .collect()
+    }
+}
+
+/// True when the command line is a postmaster for `data_dir`: some argument
+/// is the `postgres` (or `postmaster`) program, possibly behind an
+/// interpreter, and a `-D <dir>` or `-D<dir>` names the data directory.
+pub(crate) fn cmdline_is_postmaster_for(args: &[&str], data_dir: &Path) -> bool {
+    let same_dir = |a: &str| {
+        let a = Path::new(a);
+        a == data_dir
+            || matches!(
+                (std::fs::canonicalize(a), std::fs::canonicalize(data_dir)),
+                (Ok(x), Ok(y)) if x == y
+            )
+    };
+    let is_server = |a: &&str| {
+        matches!(
+            Path::new(a).file_name().and_then(|n| n.to_str()),
+            Some("postgres" | "postmaster")
+        )
+    };
+    if !args.iter().any(is_server) {
+        return false;
+    }
+    args.iter().enumerate().any(|(i, a)| {
+        if *a == "-D" {
+            args.get(i + 1).is_some_and(|d| same_dir(d))
+        } else {
+            a.strip_prefix("-D")
+                .is_some_and(|d| !d.is_empty() && same_dir(d))
+        }
+    })
+}
+
 /// How a tool run ended when it was not stopped by the watchdog.
 enum ToolResult {
     Done,
@@ -180,21 +253,23 @@ const TOOL_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Run a long child tool (`pg_rewind`, `pg_basebackup`) to completion.
 ///
-/// The child is killed when this future is dropped. There is no total time
-/// limit, because a healthy copy of a large database takes as long as it
+/// The tool runs in its own process group (`pg_basebackup` forks a WAL
+/// receiver that writes into the new data directory). The whole group is
+/// killed when this future is dropped. There is no total time limit, because a healthy copy of a large database takes as long as it
 /// takes. Instead a watchdog kills the child when it writes nothing to
 /// stdout or stderr for `stall` (both tools are started with
-/// `--progress`, which prints about once a second while data moves). On a stall the child is killed and waited for before this
-/// returns, so nothing writes to PGDATA afterwards.
+/// `--progress`, which prints about once a second while data moves). On a
+/// stall the group is killed and waited for before this returns, and a group
+/// member that outlives the tool's own exit is killed too, so nothing writes
+/// to PGDATA afterwards.
 async fn run_tool(mut command: Command, name: &str, stall: Duration) -> Result<ToolResult> {
     use std::process::Stdio;
     use tokio::io::AsyncReadExt;
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    let mut child = command.spawn()?;
+        .stderr(Stdio::piped());
+    let (mut child, mut group) = crate::child_process::spawn_in_group(&mut command)?;
     let mut out = child.stdout.take().expect("stdout is piped");
     let mut err = child.stderr.take().expect("stderr is piped");
     let mut tail: Vec<u8> = Vec::new();
@@ -224,8 +299,8 @@ async fn run_tool(mut command: Command, name: &str, stall: Duration) -> Result<T
             },
             _ = tokio::time::sleep_until(deadline) => {
                 warn!(tool = name, ?stall, "No output from the tool; killing it");
-                // kill() sends SIGKILL and waits for the exit.
-                let _ = child.kill().await;
+                group.kill_and_wait().await;
+                let _ = child.wait().await;
                 return Err(Error::Postgres(format!(
                     "{name} made no progress for {}s and was killed",
                     stall.as_secs()
@@ -233,6 +308,9 @@ async fn run_tool(mut command: Command, name: &str, stall: Duration) -> Result<T
             }
         }
     };
+    // A helper the tool left behind (a failed pg_basebackup's WAL receiver)
+    // must not keep writing; this also closes the pipes it holds.
+    group.kill_and_wait().await;
     // Output written just before the exit is still in the pipes.
     let _ = tokio::time::timeout(TOOL_DRAIN_TIMEOUT, async {
         while err_open {
@@ -1252,6 +1330,62 @@ impl Postgresql {
         }
     }
 
+    /// Pids of the postmaster processes running for this data directory,
+    /// found by their command line (`postgres -D <data_dir>`), not through
+    /// `postmaster.pid`: a postmaster that is still coming up has not
+    /// written its pid file yet. This process is excluded.
+    pub fn postmaster_processes(&self) -> Vec<i32> {
+        let own = std::process::id() as i32;
+        process_command_lines()
+            .into_iter()
+            .filter(|(pid, args)| {
+                *pid != own && {
+                    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                    cmdline_is_postmaster_for(&args, &self.config.data_dir)
+                }
+            })
+            .map(|(pid, _)| pid)
+            .collect()
+    }
+
+    /// Wait up to `bound` for a live `postmaster.pid`. True when it appeared.
+    pub async fn wait_for_postmaster_pid_file(&self, bound: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + bound;
+        loop {
+            if self.is_running() {
+                return true;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Immediate shutdown (SIGQUIT) of the postmasters of this data
+    /// directory that have no pid file, for up to `bound`. True when none
+    /// is left.
+    pub async fn quit_postmasters(&self, bound: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + bound;
+        loop {
+            let pids = self.postmaster_processes();
+            if pids.is_empty() {
+                return true;
+            }
+            for pid in pids {
+                warn!(pid, "Stopping a postmaster that has no pid file (SIGQUIT)");
+                // SAFETY: plain kill(2) on a pid found by command line.
+                unsafe {
+                    libc::kill(pid, libc::SIGQUIT);
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return self.postmaster_processes().is_empty();
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
     /// Verify that a PID belongs to a PostgreSQL process.
     /// On Linux: checks /proc/{pid}/cmdline for "postgres".
     /// On other platforms: returns true (conservative — PID existence is sufficient).
@@ -1392,7 +1526,9 @@ impl Postgresql {
                 .collect();
             cmd.arg("-o").arg(opts.join(" "));
         }
-        let output = cmd.stdin(std::process::Stdio::null()).output().await?;
+        // Own process group: when the caller's time bound drops this call,
+        // pg_ctl is killed and cannot fork a postmaster afterwards.
+        let output = crate::child_process::run_captured(cmd, None).await?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             let stdout = String::from_utf8_lossy(&output.stdout);
@@ -1671,7 +1807,7 @@ impl Postgresql {
             cmd.arg(format!("--{opt}"));
         }
 
-        let output = cmd.output().await?;
+        let output = crate::child_process::run_captured(cmd, None).await?;
 
         if output.status.success() {
             info!("initdb completed successfully");
@@ -2075,10 +2211,8 @@ impl Postgresql {
             .args(["--single", "-F", "-D", self.data_dir_str(), "template1"])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true);
-        let mut child = command
-            .spawn()
+            .stderr(std::process::Stdio::piped());
+        let (mut child, mut group) = crate::child_process::spawn_in_group(&mut command)
             .map_err(|e| Error::Postgres(format!("could not start postgres --single: {e}")))?;
         async fn drain<R: tokio::io::AsyncRead + Unpin>(pipe: Option<R>) -> String {
             let mut buf = Vec::new();
@@ -2092,10 +2226,10 @@ impl Postgresql {
         let waited = tokio::time::timeout(timeout, child.wait()).await;
         let timed_out = waited.is_err();
         if timed_out {
-            // kill() also waits, so the child is reaped.
-            if let Err(e) = child.kill().await {
-                warn!("Could not kill the timed-out postgres --single: {e}");
-            }
+            group.kill_and_wait().await;
+            let _ = child.wait().await;
+        } else {
+            group.kill_and_wait().await;
         }
         let collect = |task: tokio::task::JoinHandle<String>| async move {
             tokio::time::timeout(SINGLE_USER_OUTPUT_GRACE, task)

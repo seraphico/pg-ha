@@ -223,6 +223,46 @@ async fn a_start_timeout_with_a_late_postmaster_does_not_release_the_lock_while_
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+/// A postmaster that never writes a pid file is stopped by signal, then the
+/// lock is released.
+#[tokio::test]
+async fn a_postmaster_without_a_pid_file_is_stopped_before_the_lock_is_released() {
+    let (mut ha, dir, tx, dcs) = restart_holder("rl-no-pid-file");
+    touch(&dir, "pg-ha-test.fast_works");
+    touch(&dir, "pg-ha-test.start_hangs_early");
+    let postmaster = spawn_late_postmaster(&dir, "30", false);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let resp = send_cmd(&mut ha, &tx, ManagementCommand::Restart).await;
+    let alive = reap_late_postmaster(postmaster);
+    assert_eq!(resp.status, CommandStatus::Error, "{}", resp.message);
+    assert!(!alive, "the postmaster was not stopped");
+    assert!(
+        resp.message.contains("leader lock was released"),
+        "{}",
+        resp.message
+    );
+    assert_eq!(lock_held_by(&dcs), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+/// A postmaster that cannot be stopped keeps the lock.
+#[tokio::test]
+async fn a_postmaster_that_cannot_be_stopped_keeps_the_leader_lock() {
+    let (mut ha, dir, tx, dcs) = restart_holder("rl-unstoppable");
+    touch(&dir, "pg-ha-test.fast_works");
+    touch(&dir, "pg-ha-test.start_hangs_early");
+    let postmaster = spawn_late_postmaster(&dir, "30", true);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let resp = send_cmd(&mut ha, &tx, ManagementCommand::Restart).await;
+    reap_late_postmaster(postmaster);
+    assert_eq!(resp.status, CommandStatus::Error, "{}", resp.message);
+    assert!(
+        resp.message.contains("could not be released"),
+        "{}",
+        resp.message
+    );
+    assert_eq!(lock_held_by(&dcs).as_deref(), Some("test_node"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
 #[tokio::test]
 async fn a_failed_renewal_before_the_stop_does_not_restart_postgresql() {
     let (mut ha, dir, tx, dcs) = restart_holder("rl-renew-before");

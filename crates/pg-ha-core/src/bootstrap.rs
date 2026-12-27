@@ -266,12 +266,13 @@ impl<'a> Bootstrap<'a> {
             .to_string_lossy()
             .to_string();
 
-        let output = Command::new("sh")
-            .args(["-c", command])
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", command])
             .env("PGDATA", &data_dir)
-            .env("PG_DATA_DIR", &data_dir)
-            .output()
-            .await?;
+            .env("PG_DATA_DIR", &data_dir);
+        // Its own process group, killed with the call: the script creates
+        // PGDATA and may fork helpers that write to it.
+        let output = crate::child_process::run_captured(cmd, None).await?;
 
         if output.status.success() {
             // Validate the data directory was created
