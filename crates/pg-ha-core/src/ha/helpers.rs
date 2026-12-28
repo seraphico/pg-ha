@@ -309,19 +309,33 @@ impl Ha {
 
     // ─── Watchdog (W2) ───
 
+    /// Whole seconds the watchdog may run and still fire before this lease ends.
+    fn watchdog_timeout_secs(&self) -> Option<u64> {
+        let lease = self.leader_lease?;
+        if lease.is_expired() {
+            return None;
+        }
+        crate::watchdog::timeout_secs_within(lease.remaining())
+    }
+
     /// W2: arm the watchdog before this node acts as a writable primary
     /// (before `pg_ctl promote`, and in Hold when it is not armed yet).
-    /// Timeout = `dcs.ttl() − safety_margin`. Err only in `required` mode
-    /// when the device cannot be armed.
+    /// Timeout is the current lease time left, not a fresh `ttl − safety_margin`.
+    /// Err when the device cannot be armed in `required` mode, or when an
+    /// already armed device cannot be given a timeout inside the lease.
     pub(super) fn arm_watchdog(&mut self) -> std::result::Result<(), String> {
-        if self.watchdog.is_active() {
+        if !self.watchdog.is_enabled() {
             return Ok(());
         }
-        let timeout = self
-            .dcs
-            .ttl()
-            .saturating_sub(self.config.watchdog.safety_margin)
-            .max(1);
+        let Some(timeout) = self.watchdog_timeout_secs() else {
+            return Err("the leader lease has no time left for the watchdog".into());
+        };
+        if self.watchdog.is_active() {
+            if self.watchdog.set_timeout(timeout) {
+                return Ok(());
+            }
+            return Err("the watchdog timeout could not be set inside the leader lease".into());
+        }
         if self.watchdog.activate(timeout) {
             Ok(())
         } else {
@@ -359,7 +373,21 @@ impl Ha {
             self.is_paused,
             lease_valid,
         ) {
-            identity::WatchdogAction::Pet => self.watchdog.keepalive(),
+            identity::WatchdogAction::Pet => {
+                let remaining = self
+                    .leader_lease
+                    .map(|lease| lease.remaining())
+                    .unwrap_or(std::time::Duration::ZERO);
+                if !self.watchdog.keepalive(remaining) {
+                    error!(
+                        "Watchdog timeout could not be set inside the remaining leader lease; fencing PostgreSQL"
+                    );
+                    // Existing lease-loss fence: stop PostgreSQL now. A stale
+                    // longer watchdog timeout must not be the only backstop
+                    // after a slow renewal or a shortened ttl.
+                    let _ = Box::pin(self.fence_for_lost_lease()).await;
+                }
+            }
             identity::WatchdogAction::Hold => error!(
                 "Watchdog armed and no longer petted: PostgreSQL may be writable without a valid leader lease; the machine is reset unless PostgreSQL is confirmed stopped first"
             ),

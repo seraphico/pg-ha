@@ -44,8 +44,8 @@ fn test_keepalive_noop_when_inactive() {
         device: "/dev/watchdog".to_string(),
         safety_margin: 5,
     };
-    let wd = Watchdog::new(config);
-    wd.keepalive(); // Should not panic
+    let mut wd = Watchdog::new(config);
+    assert!(wd.keepalive(std::time::Duration::from_secs(25))); // Should not panic
 }
 
 #[test]
@@ -84,7 +84,7 @@ fn test_bug_condition_watchdog_keepalive_returns_early_when_inactive() {
 
     // Find the keepalive function body
     let keepalive_start = source
-        .find("pub fn keepalive(&self)")
+        .find("pub fn keepalive(&mut self, remaining: Duration)")
         .expect("keepalive() method not found");
     let keepalive_body = &source[keepalive_start..];
 
@@ -115,6 +115,33 @@ fn test_bug_condition_watchdog_keepalive_returns_early_when_inactive() {
              which writes to self.fd even when watchdog is not active.\n\
              Fix: change `if !self.is_active {{}}` to `if !self.is_active {{ return; }}`"
     );
+}
+
+#[test]
+fn timeout_is_strictly_inside_the_remaining_lease() {
+    use std::time::Duration;
+    assert_eq!(timeout_secs_within(Duration::from_secs(10)), Some(9));
+    assert_eq!(timeout_secs_within(Duration::from_millis(10_200)), Some(10));
+    assert_eq!(timeout_secs_within(Duration::from_secs(1)), None);
+    assert_eq!(timeout_secs_within(Duration::from_millis(1500)), Some(1));
+    assert_eq!(timeout_secs_within(Duration::from_millis(999)), None);
+    assert!(timeout_fits(9, Duration::from_secs(10)));
+    assert!(!timeout_fits(10, Duration::from_secs(10)));
+    assert!(timeout_fits(10, Duration::from_millis(10_200)));
+    assert!(!timeout_fits(11, Duration::from_millis(10_200)));
+}
+
+#[test]
+fn keepalive_resets_the_timeout_and_reads_it_back() {
+    let source = include_str!("watchdog.rs");
+    assert!(source.contains("WDIOC_GETTIMEOUT"));
+    assert!(source.contains("WDIOC_SETTIMEOUT"));
+    let keepalive = source
+        .find("pub fn keepalive(&mut self, remaining: Duration)")
+        .expect("keepalive");
+    let body = &source[keepalive..];
+    assert!(body.contains("timeout_secs_within(remaining)"));
+    assert!(body.contains("timeout_fits(self.timeout_secs, remaining)"));
 }
 
 #[test]
