@@ -107,7 +107,7 @@ impl Watchdog {
 
         #[cfg(target_os = "linux")]
         {
-            return self.apply_timeout_linux();
+            self.apply_timeout_linux()
         }
 
         #[cfg(not(target_os = "linux"))]
@@ -155,7 +155,7 @@ impl Watchdog {
 
         #[cfg(target_os = "linux")]
         {
-            return self.keepalive_linux();
+            self.keepalive_linux()
         }
 
         #[cfg(not(target_os = "linux"))]
