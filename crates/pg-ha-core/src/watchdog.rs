@@ -6,15 +6,45 @@
 //!
 //! On non-Linux or when disabled, this is a no-op.
 
+use std::time::Duration;
+
 use crate::config::{WatchdogConfig, WatchdogMode};
 #[allow(unused_imports)]
 use tracing::{debug, error, info, warn};
 
+/// Linux `WDIOC_GETTIMEOUT` (`_IOR('W', 7, int)`).
+#[cfg(target_os = "linux")]
+const WDIOC_GETTIMEOUT: libc::c_ulong = 0x8004_5707;
+/// Linux `WDIOC_SETTIMEOUT` (`_IOWR('W', 6, int)`).
+#[cfg(target_os = "linux")]
+const WDIOC_SETTIMEOUT: libc::c_ulong = 0xC004_5706;
+
+/// Whole seconds the watchdog may run and still fire strictly before `remaining`.
+///
+/// The kernel timeout is an integer number of seconds counted from the last
+/// successful pet. A timeout equal to a whole-second remainder would fire on
+/// the lease deadline, so that case uses one second less. `None` means the
+/// lease cannot cover even a one-second timeout.
+pub fn timeout_secs_within(remaining: Duration) -> Option<u64> {
+    let floor = remaining.as_secs();
+    let timeout = if remaining.subsec_nanos() == 0 {
+        floor.checked_sub(1)?
+    } else {
+        floor
+    };
+    (timeout >= 1).then_some(timeout)
+}
+
+/// True when the device timeout is at least one second and strictly shorter
+/// than the lease time left.
+pub fn timeout_fits(actual_secs: u64, remaining: Duration) -> bool {
+    actual_secs >= 1 && Duration::from_secs(actual_secs) < remaining
+}
+
 /// Watchdog device handler
 pub struct Watchdog {
     config: WatchdogConfig,
-    /// Kernel watchdog timeout in seconds (`ttl − safety_margin` when armed
-    /// for the leader lease).
+    /// Kernel watchdog timeout in seconds last requested for the leader lease.
     timeout_secs: u64,
     /// File descriptor for the watchdog device (Linux only)
     #[cfg(target_os = "linux")]
@@ -35,10 +65,15 @@ impl Watchdog {
         }
     }
 
+    /// Whether this node is configured to use a watchdog.
+    pub fn is_enabled(&self) -> bool {
+        self.config.mode != WatchdogMode::Off
+    }
+
     /// Activate the watchdog (open the device) with the given timeout.
-    /// `timeout_secs` should be `dcs.ttl() − safety_margin` so a hung HA
-    /// loop is rebooted before another node can promote over a writable
-    /// primary (W2 / L5).
+    /// `timeout_secs` must be strictly shorter than the current leader lease
+    /// so a hung HA loop is rebooted before another node can promote over a
+    /// writable primary (W2 / L5).
     pub fn activate(&mut self, timeout_secs: u64) -> bool {
         if self.config.mode == WatchdogMode::Off {
             debug!("Watchdog is disabled");
@@ -62,18 +97,70 @@ impl Watchdog {
         }
     }
 
-    /// Pet (keepalive) the watchdog. Must be called every HA loop cycle
-    /// while this node is the primary.
-    // Off Linux the cfg block below is gone and the early return looks needless.
-    #[cfg_attr(not(target_os = "linux"), allow(clippy::needless_return))]
-    pub fn keepalive(&self) {
+    /// Set the device timeout to `timeout_secs` and confirm the value the
+    /// device actually adopted. Does not pet.
+    pub fn set_timeout(&mut self, timeout_secs: u64) -> bool {
         if !self.is_active {
-            return;
+            return true;
         }
+        self.timeout_secs = timeout_secs.max(1);
 
         #[cfg(target_os = "linux")]
         {
-            self.keepalive_linux();
+            return self.apply_timeout_linux();
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            true
+        }
+    }
+
+    /// Pet (keepalive) the watchdog after setting a timeout strictly inside
+    /// `remaining`, the leader lease time left.
+    ///
+    /// Returns false when the lease cannot cover a one-second timeout, the
+    /// device cannot be given a timeout that still fits the lease, or the pet
+    /// write fails. The caller must then use the existing fence path: a stale
+    /// longer timeout would otherwise outlive a shortened lease.
+    // Off Linux the cfg block below is gone and the early return looks needless.
+    #[cfg_attr(not(target_os = "linux"), allow(clippy::needless_return))]
+    pub fn keepalive(&mut self, remaining: Duration) -> bool {
+        if !self.is_active {
+            return true;
+        }
+        let Some(timeout_secs) = timeout_secs_within(remaining) else {
+            warn!(
+                remaining_ms = remaining.as_millis() as u64,
+                "Leader lease is too short for a watchdog timeout"
+            );
+            return false;
+        };
+        if !self.set_timeout(timeout_secs) {
+            return false;
+        }
+        if !timeout_fits(self.timeout_secs, remaining) {
+            warn!(
+                timeout_secs = self.timeout_secs,
+                remaining_ms = remaining.as_millis() as u64,
+                "Watchdog timeout is outside the remaining leader lease"
+            );
+            return false;
+        }
+        debug!(
+            timeout_secs = self.timeout_secs,
+            remaining_ms = remaining.as_millis() as u64,
+            "Watchdog pet"
+        );
+
+        #[cfg(target_os = "linux")]
+        {
+            return self.keepalive_linux();
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            true
         }
     }
 
@@ -131,10 +218,11 @@ impl Watchdog {
         use std::ffi::CString;
 
         let path = CString::new(self.config.device.as_str()).unwrap();
-        // O_CLOEXEC: PostgreSQL and every tool pg-ha starts must not inherit
-        // the device; a child holding it keeps it open after disarm (the
-        // kernel stops the timer only when the last descriptor closes).
-        let fd = unsafe { libc::open(path.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC) };
+        // O_RDWR so the adopted timeout can be read back. O_CLOEXEC:
+        // PostgreSQL and every tool pg-ha starts must not inherit the device;
+        // a child holding it keeps it open after disarm (the kernel stops the
+        // timer only when the last descriptor closes).
+        let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
 
         if fd < 0 {
             let err = std::io::Error::last_os_error();
@@ -147,13 +235,27 @@ impl Watchdog {
             }
         }
 
-        // Set watchdog timeout via ioctl (WDIOC_SETTIMEOUT = 0xC0045706).
-        let timeout: libc::c_int = self.timeout_secs as libc::c_int;
-        unsafe {
-            libc::ioctl(fd, 0xC004_5706, &timeout);
+        self.fd = Some(fd);
+        if !self.apply_timeout_linux() {
+            // The device is open, so the timer is running. Close it safely:
+            // this node is not yet a confirmed writable primary.
+            self.disarm_linux();
+            if self.config.mode == WatchdogMode::Required {
+                error!(
+                    device = %self.config.device,
+                    timeout_secs = self.timeout_secs,
+                    "Watchdog timeout could not be set or verified"
+                );
+                return false;
+            }
+            warn!(
+                device = %self.config.device,
+                timeout_secs = self.timeout_secs,
+                "Watchdog timeout could not be set or verified"
+            );
+            return true;
         }
 
-        self.fd = Some(fd);
         self.is_active = true;
         info!(
             device = %self.config.device,
@@ -163,15 +265,51 @@ impl Watchdog {
         true
     }
 
+    /// Program the timeout and read back what the device adopted.
     #[cfg(target_os = "linux")]
-    fn keepalive_linux(&self) {
-        if let Some(fd) = self.fd {
-            let byte: [u8; 1] = *b"1";
-            let ret = unsafe { libc::write(fd, byte.as_ptr() as *const libc::c_void, 1) };
-            if ret < 0 {
-                warn!("Watchdog keepalive write failed");
-            }
+    fn apply_timeout_linux(&mut self) -> bool {
+        let Some(fd) = self.fd else {
+            return false;
+        };
+        let mut requested: libc::c_int = self.timeout_secs as libc::c_int;
+        let set_rc = unsafe { libc::ioctl(fd, WDIOC_SETTIMEOUT, &mut requested) };
+        if set_rc < 0 {
+            let err = std::io::Error::last_os_error();
+            warn!(device = %self.config.device, "Watchdog SETTIMEOUT failed: {err}");
+            return false;
         }
+        let mut actual: libc::c_int = 0;
+        let get_rc = unsafe { libc::ioctl(fd, WDIOC_GETTIMEOUT, &mut actual) };
+        if get_rc < 0 {
+            let err = std::io::Error::last_os_error();
+            warn!(device = %self.config.device, "Watchdog GETTIMEOUT failed: {err}");
+            return false;
+        }
+        if actual <= 0 || (actual as u64) > self.timeout_secs {
+            warn!(
+                device = %self.config.device,
+                requested = self.timeout_secs,
+                actual,
+                "Watchdog adopted a timeout outside the requested lease window"
+            );
+            return false;
+        }
+        self.timeout_secs = actual as u64;
+        true
+    }
+
+    #[cfg(target_os = "linux")]
+    fn keepalive_linux(&self) -> bool {
+        let Some(fd) = self.fd else {
+            return false;
+        };
+        let byte: [u8; 1] = *b"1";
+        let ret = unsafe { libc::write(fd, byte.as_ptr() as *const libc::c_void, 1) };
+        if ret < 0 {
+            warn!("Watchdog keepalive write failed");
+            return false;
+        }
+        true
     }
 
     #[cfg(target_os = "linux")]

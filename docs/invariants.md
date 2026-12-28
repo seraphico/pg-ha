@@ -331,10 +331,10 @@
 
 **W2 实现**：`Ha` 持有 `Watchdog`。
 - **能否当主**：`required` 模式下设备不存在或不可写（不打开设备检查，打开即装填；非 Linux 一律不可用）时，本节点不竞选初始化、不参选（INFO/ERROR `Not taking part in the election: the watchdog is required but cannot be used on this node`），并在成员记录发布 `watchdog_failed: true`；其他节点不让位给它，`POST /switchover`、`POST /failover` 拒绝它作为 candidate（409，`Candidate '<c>' cannot use its required watchdog`）。D6 强制参选（`pg-ha.accept_timeline_loss`）不能绕过这一条。
-- **装填**：`pg_ctl promote` 之前（也在写 D6 pending 之前）装填，超时 `ttl − safety_margin`；`required` 下装填失败就不 promote，PostgreSQL 仍是备库，立即释放锁。Hold 时（例如 pg-ha 在主库运行中重启）尚未装填则装填，`required` 下失败则按租约丢失围栏。
-- **喂狗与解除**（`reconcile_watchdog`，每轮结束、每次租约围栏后、关停的每一步调用，唯一的喂狗/解除点）：持锁且租约有效 → 喂狗（含 `stop_pending` 重试停库期间）；PostgreSQL 已停或观测在 recovery → 解除；pause → 解除（W1）；其余情况（PostgreSQL 可能可写而租约已失效，例如围栏停库失败）→ **不喂、不解除**，停库没在超时内完成时由内核重置机器。本轮的启动 / 停库让观测失效时，先实时观测一次（有超时）再判断，不把刚以备库启动的 PostgreSQL 当作可能可写；停库确认成功后立刻判断，在之后的启动之前解除。设备以 `O_CLOEXEC` 打开：PostgreSQL 和 pg-ha 启动的其他进程不继承它，否则子进程持有设备，解除后内核计时也不会停。降级、租约围栏、关停开始时都不再提前解除。
+- **装填**：`pg_ctl promote` 之前（也在写 D6 pending 之前）装填，超时取当前租约剩余时间里严格更短的整秒；`required` 下装填失败就不 promote，PostgreSQL 仍是备库，立即释放锁。Hold 时（例如 pg-ha 在主库运行中重启）尚未装填则装填，`required` 下失败则按租约丢失围栏。已装填时再次装填会按当前剩余租约重设超时。
+- **喂狗与解除**（`reconcile_watchdog`，每轮结束、每次租约围栏后、关停的每一步调用，唯一的喂狗/解除点）：持锁且租约有效 → 先按当前租约剩余时间重设超时，读回设备实际采用的值，确认它严格短于剩余租约后再喂狗（含 `stop_pending` 重试停库期间）。这样慢续锁和动态缩短 `ttl` 都会在下一次喂狗时收紧超时。设置失败、读回失败、或实际超时不在安全窗口内 → 不喂狗，走现有租约丢失围栏。PostgreSQL 已停或观测在 recovery → 解除；pause → 解除（W1）；其余情况（PostgreSQL 可能可写而租约已失效，例如围栏停库失败）→ **不喂、不解除**，停库没在超时内完成时由内核重置机器。本轮的启动 / 停库让观测失效时，先实时观测一次（有超时）再判断，不把刚以备库启动的 PostgreSQL 当作可能可写；停库确认成功后立刻判断，在之后的启动之前解除。设备以 `O_RDWR | O_CLOEXEC` 打开：既能读回超时，PostgreSQL 和 pg-ha 启动的其他进程也不继承它，否则子进程持有设备，解除后内核计时也不会停。降级、租约围栏、关停开始时都不再提前解除。
 - **退出**：`Watchdog` 没有会解除的 `Drop`；HA 引擎 panic 或进程未经解除退出时，设备在没有 magic 字符的情况下关闭，内核到期重置。优雅关停只在 PostgreSQL 已停（或是不持锁的备库）时解除后退出。
-- 默认 `mode: off`。`watchdog.safety_margin` 同时用于 leader 租约（L5）。已知不闭合：超时从喂狗时刻起算而不是从续锁锚点起算，见第 9 节。
+- 默认 `mode: off`。`watchdog.safety_margin` 同时用于 leader 租约（L5）。超时从喂狗时刻起算，但每次喂狗都按当时剩余租约重设，因此 HA 循环卡住后的重置早于本节点租约到期。
 
 **相关**：运维暂停与维护；架构 / 代码 `watchdog.rs`。
 
@@ -379,7 +379,7 @@
 | ~~带标记、等待 rewind 检查的备库对外是健康副本~~ | H2 / S4 | **已闭合（2026-10-30）**：带 `pg-ha.rewind_check` 时 `/replica` 503（H2）；节点仍可只读运行并等待 rewind，但不经 Proxy RO 对外服务 |
 | 分区节点重新加入 Raft 会引发 Raft 重选 | L4 / L5 | openraft 0.9 没有 pre-vote：分区节点的 term 在分区期间上涨，重新连上后迫使集群重选 Raft leader；重选期间当前锁持有者的续锁在租约剩余时间内重试，新 leader 及时出现就不降级；超时才降级（多一次 failover，timeline +1）。任务 3 在 docker 集群上复现分区场景时每次都出现，不在任务 3 处理 |
 | ~~watchdog 未接入租约~~ | W2 / L5 | **已闭合（2026-10-30）**：见 W2；默认仍 `mode: off`，生产建议 `automatic` 或 `required` |
-| watchdog 超时从喂狗时刻起算 | W2 / L5 | 超时设为 `ttl − safety_margin`，从喂狗时刻起算；租约从续锁开始前的锚点起算，喂狗晚于锚点（最多一个 `retry_timeout`）。所以只有在「续锁耗时 + 墙钟偏差 < safety_margin」时，HA 循环卡死后的机器重置才保证早于其他节点可以抢锁。另外 `WDIOC_SETTIMEOUT` 的返回值和设备实际超时没有读回；装填后动态改小 `ttl` 不会更新超时。候选修法：每次喂狗按租约剩余时间重设超时 |
+| ~~watchdog 超时从喂狗时刻起算~~ | W2 / L5 | **已闭合（2026-12-28）**：每次喂狗按当前租约剩余时间重设超时，并读回设备实际采用的值；实际超时必须严格短于剩余租约。设置失败、读回失败或超出安全窗口时不喂狗，走现有租约丢失围栏。慢续锁和动态缩短 `ttl` 都在下一次喂狗时收紧超时 |
 | ~~动态修改 `ttl` 不改变写入锁的 TTL~~ | L5 / C1 | **已闭合（2026-10-30）**：`process_dynamic_config` 在应用 HA 参数后调用 `DcsAdapter::set_lock_timing`；`RaftDcs` 用原子值更新锁 TTL 与写超时，租约继续读 `dcs.ttl()` |
 | TTL 过期仍受 Raft leader 墙钟影响 | L5 | 写入日志前由 Raft leader 用自己的时钟覆盖 `now`（`stamp_leader_time`），发起节点的时钟不再决定锁是否过期。本地读取仍用读取节点的墙钟，所以时钟快的节点可能在本地视图里认为锁已过期，但抢锁要经过 leader 的 `now`，在 leader 认为锁还在时会失败。Raft leader 的时钟比锁持有者快超过 `safety_margin`（减去约 0.1 秒）时，新主仍可能在旧主围栏前出现 |
 | ~~Raft RPC 的身份检查尚未实现~~ | P6 | **已闭合（2026-12-03）**：每个 Raft RPC 都要带目标 ID 和 `cluster_id` 头，缺头、目标 ID 不符、`cluster_id` 不符一律 409；启动时与可达对端比对 `cluster_id`，并检查本节点地址在成员表里；丢了数据目录的节点不再采纳 leader 的 `cluster_id`，它的 identify 发现集群已存在而自己不在成员表里后退出。此前登记的两个过渡风险（丢了数据目录的节点可能采纳 leader 的 `cluster_id`；持有别的 `cluster_id` 的节点仍处理别的集群的 RPC）都已闭合 |
@@ -394,6 +394,7 @@
 
 | 日期 | PR | 说明 |
 |------|----|------|
+| 2026-12-28 | — | W2 / L5：每次喂狗按当前租约剩余时间重设 watchdog 超时，并读回设备实际采用的值；实际超时必须严格短于剩余租约。设置失败、读回失败或超出安全窗口时不喂狗，走现有租约丢失围栏。慢续锁和动态缩短 `ttl` 都在下一次喂狗时收紧超时。 |
 | 2026-12-27 | #185 | 副本 `POST /reinitialize` 在 PostgreSQL 运行时先停库，停库失败返回错误并保留数据；所有删除 PGDATA 的路径（reinitialize、重建、清理失败的 clone、中断 clone 的自愈）经过同一个入口，`postmaster.pid` 指向存活的 postgres 进程时拒绝。新增 `pg-ha.clone_in_progress`：pg_basebackup 开始前写，clone 完成后删；被中断的 clone（标记在且没有 `global/pg_control`，或没有标记但有 `backup_label` 且没有 `pg_control`）在节点不运行、不持锁、不暂停时自动删除并重新 clone。 |
 | 2026-12-25 | #182 | pg-ha 自己生成的四个文件（`pg-ha.rewind_check`、`pg-ha.rewind_failed`、`pg-ha.accept_timeline_loss`、`pg-ha.generation`）从 PGDATA 移到新的 `state_dir`（默认 `raft.data_dir` 所在目录下的 `state`），不再被 pg_basebackup、pg_rewind 复制，也不再随 PGDATA 被删除或替换；每条删除或替换 PGDATA 的路径先显式清掉本节点的状态文件；PGDATA 里没有数据库时保持文件不起作用。历史代文件绑定数据库的系统标识符（不符时按 0 并 WARN），clone 和重建后写入克隆源在 pg_basebackup 之前发布的代，pg_rewind 不改变它。启动时一次性把旧位置的文件迁到 `state_dir`（两边都有时 `state_dir` 优先，代取较大者）。PostgreSQL 定义的文件（`standby.signal`、`postgresql.auto.conf` 等）仍留在 PGDATA，`standby.signal` 使用数据目录的文件权限，新建的 `postgresql.auto.conf` 为 0600。 |
 | 2026-12-23 | #173 | 因 `max_connections`、`max_prepared_transactions`、`max_locks_per_transaction`、`max_wal_senders` 或 `max_worker_processes` 低于主库而被 PostgreSQL 拒绝启动的备库，用「配置值和要求值中较高者」启动（要求值来自 `pg_controldata`，WAL 里有 `PARAMETER_CHANGE` 记录时来自日志里的拒绝信息；`pg_ctl start -o "-c name=value"`，不保存）。没有任何一次启动能解决的拒绝，不算启动失败，不进入 rejoin、`pg_rewind` 或重建（`remove_data_directory_on_rewind_failure: true` 时同样不会）；`/replica`、`/sync`、`/async` 返回 503 `insufficient_parameters`，排在 `replay_stuck` 和 `pg_not_running` 之前。`/node` 和 `GET /cluster` 的成员显示 `parameter_overrides`，调高生效期间 `pending_restart` 为 true，`/node` 有 `next_step`。选举、投票和锁的规则不变。容器测试 `tests/e2e/test_insufficient_parameters.sh` |
